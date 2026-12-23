@@ -43,6 +43,7 @@
 #include "core/link_probe.h"
 #include "core/nvtx.h"
 #include "core/paged_kv_cache.h"
+#include "core/paged_kv_storage.h"
 #include "core/pinned_upload.h"
 #include "core/power_throttling.h"
 #include "core/tensor.h"
@@ -463,6 +464,8 @@ ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
     return out;
 }
 
+constexpr KvCacheStorage kKvStorage = KvCacheStorage::Int8Group64;
+
 // The paged INT8-G64 KV of every attention layer and the block table, each plane page-major so
 // pages [0, n) are a prefix of every plane: K and V codes, their FP16 group scales and the pooled
 // index keys. Planes start on chunk boundaries, so the elastic pool maps each plane's prefix.
@@ -482,17 +485,17 @@ struct KvLayout {
     static KvLayout plan(const TextConfig& c, std::uint32_t pages, std::uint32_t layers, std::size_t table_words) {
         KvLayout out;
         out.pages = pages;
-        const std::size_t D = c.attention.head_dim, Hkv = c.attention.kv_heads;
+        const PagedKVStorageLayout stored = paged_kv_storage_layout(kKvStorage, dim(c.attention.head_dim));
+        const std::size_t head_page = std::size_t(kPagedKVPageSize) * c.attention.kv_heads; // one page's vectors
         const std::size_t pooled = c.qsa.index_head_dim / c.qsa.compress_ratio;
-        const std::size_t codes  = D * kPagedKVPageSize * Hkv;
-        const std::size_t scales = (D / 64) * kPagedKVPageSize * Hkv * 2;
         const std::size_t keys   = pooled * kPagedKVPageSize * 2;
         out.table_bytes          = table_words * 4;
         std::size_t at           = align(out.table_bytes, kKvChunkBytes);
         out.table                = 0;
         for (std::uint32_t l = 0; l < layers; ++l) {
             std::array<Plane, 5> planes{};
-            const std::size_t per_page[5] = {codes, codes, scales, scales, keys};
+            const std::size_t per_page[5] = {stored.key.data_bytes() * head_page, stored.value.data_bytes() * head_page,
+                                             stored.key.scale_bytes() * head_page, stored.value.scale_bytes() * head_page, keys};
             for (int p = 0; p < 5; ++p) {
                 planes[p] = {at, per_page[p]};
                 at        = align(at + per_page[p] * pages, kKvChunkBytes);
@@ -1548,16 +1551,20 @@ public:
         // Lane s's block table is column s: its logical pages' pool pages, written at its binding.
         kv.block_tables     = Tensor(kv_base_ + plan_.kv.table, DType::I32, {dim(plan_.pages), slots});
         kv.max_visible_keys = plan_.pages * kPagedKVPageSize;
+        const PagedKVStorageLayout stored = paged_kv_storage_layout(kKvStorage, D);
+        const auto plane = [&](std::size_t offset, DType dtype, std::int32_t extent) {
+            return Tensor(kv_base_ + offset, dtype, {extent, kPagedKVPageSize, Hkv, P});
+        };
         std::optional<execution::ForwardRowsMtp> drafter;
         for (const auto& planes : plan_.kv.layers) {
             PagedKVLayerView view;
-            view.k_pages       = Tensor(kv_base_ + planes[0].offset, DType::I8, {D, kPagedKVPageSize, Hkv, P});
-            view.v_pages       = Tensor(kv_base_ + planes[1].offset, DType::I8, {D, kPagedKVPageSize, Hkv, P});
-            view.k_scale_pages = Tensor(kv_base_ + planes[2].offset, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, P});
-            view.v_scale_pages = Tensor(kv_base_ + planes[3].offset, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, P});
+            view.k_pages       = plane(planes[0].offset, stored.key.data_dtype, stored.key.data_leading_extent);
+            view.v_pages       = plane(planes[1].offset, stored.value.data_dtype, stored.value.data_leading_extent);
+            view.k_scale_pages = plane(planes[2].offset, stored.key.scale_dtype, stored.key.scale_leading_extent);
+            view.v_scale_pages = plane(planes[3].offset, stored.value.scale_dtype, stored.value.scale_leading_extent);
             view.head_dim      = D;
             view.num_kv_heads  = Hkv;
-            view.storage       = KvCacheStorage::Int8Group64;
+            view.storage       = kKvStorage;
             const Tensor pooled(kv_base_ + planes[4].offset, DType::BF16, {di / r, kPagedKVPageSize, 1, P});
             if (kv.layers.size() < c_.attention_layers) {
                 kv.layers.push_back(view);
@@ -3748,7 +3755,7 @@ public:
         out.kv_capacity                  = plan_.pool_pages * kPagedKVPageSize;
         out.kv_capacity_page_groups      = plan_.pool_pages;
         out.kv_capacity_max_page_groups  = plan_.pool_pages;
-        out.kv_cache                     = KvCacheStorage::Int8Group64;
+        out.kv_cache                     = kKvStorage;
         out.kv_payload_bytes             = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
         out.workspace_logical_peak_bytes = plan_.work + plan_.bytes.shared_expert_workspace;
         out.cuda_graph_allowance_bytes   = kGraphExecutableBytes * plan_.bytes.graph_bound;

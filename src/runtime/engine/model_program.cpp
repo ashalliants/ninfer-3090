@@ -6,11 +6,29 @@
 #include "models/nanbeige/model.h"
 #include "models/nemochonk/model.h"
 #include "models/qwen4_exp/model.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/types.h"
 #include "runtime/engine/nemochonk_plan.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+
 namespace ninfer::runtime {
 namespace {
+
+constexpr auto kEveryKvFormat = [] {
+    std::array<KvCacheStorage, kKvFormats.size()> out{};
+    for (std::size_t i = 0; i < out.size(); ++i) { out[i] = kKvFormats[i].storage; }
+    return out;
+}();
+constexpr std::array kBf16Kv{KvCacheStorage::BFloat16};
+constexpr std::array kInt8Kv{KvCacheStorage::Int8Group64};
+// Lossy codings of its global rings, beside the rings' own FP16 and FP32 forms (KvRings).
+constexpr std::array kInkling2Kv{KvCacheStorage::Int8Group64, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+                                 KvCacheStorage::RotatedLloyd4KeyInt4Value};
 
 // Qwen3.5-family startup refines its limit (rounds above eight lanes must draft nothing).
 constexpr ModelTraits kQwen3_5{
@@ -20,6 +38,7 @@ constexpr ModelTraits kQwen3_5{
     .draft_model         = false,
     .kv_value_means      = true,
     .graft_checkpoints   = true,
+    .kv_formats          = kEveryKvFormat,
 };
 // Its plan caps the lanes at eight. A graft is a refusal-steering vector: no KV to install.
 constexpr ModelTraits kQwen4Exp{
@@ -29,6 +48,7 @@ constexpr ModelTraits kQwen4Exp{
     .draft_model         = true,
     .kv_value_means      = false,
     .graft_checkpoints   = false,
+    .kv_formats          = kInt8Kv,
 };
 // A graft is a per-visit ablation (models/inkling2/program/adapters.h): no KV to install.
 constexpr ModelTraits kInkling2{
@@ -38,6 +58,7 @@ constexpr ModelTraits kInkling2{
     .draft_model         = true,
     .kv_value_means      = true,
     .graft_checkpoints   = false,
+    .kv_formats          = kInkling2Kv,
 };
 constexpr ModelTraits kDsv4{
     .max_concurrency     = kMaximumDraftingConcurrency,
@@ -46,6 +67,7 @@ constexpr ModelTraits kDsv4{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .kv_formats          = kBf16Kv,
 };
 constexpr ModelTraits kNemoChonk{
     .max_concurrency     = kMaximumDraftingConcurrency,
@@ -54,6 +76,7 @@ constexpr ModelTraits kNemoChonk{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .kv_formats          = kBf16Kv,
 };
 // Its plan refuses more than one lane.
 constexpr ModelTraits kNanbeige{
@@ -63,6 +86,7 @@ constexpr ModelTraits kNanbeige{
     .draft_model         = false,
     .kv_value_means      = false,
     .graft_checkpoints   = true,
+    .kv_formats          = kBf16Kv,
 };
 
 } // namespace
@@ -89,6 +113,25 @@ const ModelTraits& model_traits(ModelProgram program) noexcept {
     case ModelProgram::Qwen3_5: break;
     }
     return kQwen3_5;
+}
+
+void check_kv_format(const EngineOptions& options, ModelProgram program) {
+    // The models that cannot score say so themselves, which is the more useful answer.
+    if (options.purpose == EnginePurpose::CausalScoring && program != ModelProgram::Qwen3_5) { return; }
+    const std::span<const KvCacheStorage> formats = model_traits(program).kv_formats;
+    const bool stored = std::find(formats.begin(), formats.end(), options.kv_cache) != formats.end();
+    // Inkling-2's rings are FP16 or FP32 unless a format was named: only then does kv_cache say anything.
+    const bool has_rings = program == ModelProgram::Inkling2;
+    const bool rings     = has_rings && options.kv_cache == KvCacheStorage::BFloat16 && !options.kv_cache_explicit;
+    if (rings || (stored && (options.kv_rings == KvRings::Default || (has_rings && options.kv_rings == KvRings::FP16)))) { return; }
+    std::string asked = kv_format_name(options.kv_cache);
+    if (has_rings && options.kv_rings == KvRings::FP32) {
+        asked += " with fp32 rings";
+    } else if (!has_rings && options.kv_rings != KvRings::Default) {
+        asked = options.kv_rings == KvRings::FP32 ? "fp32" : "fp16";
+    }
+    throw std::invalid_argument(options.artifact_path.filename().string() + ": its KV cache cannot be " + asked + ": use --kv-dtype " +
+                                (has_rings ? "fp16 (the default), fp32, or the lossy " : "") + kv_format_names(formats));
 }
 
 } // namespace ninfer::runtime

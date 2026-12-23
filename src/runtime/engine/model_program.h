@@ -7,8 +7,11 @@
 // Options only one implementation reads are checked against its ModelProgram where they are used, or in its
 // own plan; a trait is for an answer several implementations share.
 
+#include "ninfer/types.h"
+
 #include <cstdint>
 #include <filesystem>
+#include <span>
 
 namespace ninfer::runtime {
 
@@ -30,11 +33,17 @@ struct ModelTraits {
     bool draft_model;      // --draft-model names its DFlash2 drafter
     bool kv_value_means;   // reads a --kv-value-means file
     bool graft_checkpoints; // a direct --graft holds a pinned context-cache checkpoint
+    // The --kv-dtype formats its KV cache can store (check_kv_format). Qwen3.5-family models take them all here; which
+    // of them the artifact's head width has is known, and checked, once its config is read.
+    std::span<const KvCacheStorage> kv_formats;
 };
 
 // Qwen3_5 when the artifact is none of the others or cannot be read: that construction reports why.
 [[nodiscard]] ModelProgram identify_model_program(const std::filesystem::path& artifact) noexcept;
 
 [[nodiscard]] const ModelTraits& model_traits(ModelProgram program) noexcept;
+
+// Throws std::invalid_argument, naming the formats to use, when the program cannot store the KV format options ask for.
+void check_kv_format(const EngineOptions& options, ModelProgram program);
 
 } // namespace ninfer::runtime

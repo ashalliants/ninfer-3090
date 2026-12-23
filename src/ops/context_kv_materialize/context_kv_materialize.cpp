@@ -2,8 +2,8 @@
 #include "ninfer/ops/context_kv_materialize.h"
 
 #include "core/layout.h"
+#include "core/paged_kv_storage.h"
 #include "ops/context_kv_materialize/launch.h"
-#include "ops/kv_cache/d256_profile.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -98,16 +98,16 @@ void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded,
         cache.lane_capacity != lane_capacity || padded < kCapacity || lane_capacity <= 0) {
         throw std::invalid_argument("context_kv_materialize: invalid cyclic cache geometry");
     }
-    // Both plane dtypes come from d256_kv_cache_profile rather than being named here. This Op
+    // Both plane dtypes come from paged_kv_storage_layout rather than being named here. This Op
     // arrived from upstream restating them -- BF16 for K, FP16 for V -- which is how the value
     // plane's width got out of step with the rest of the fork and made DFlash2 fail at startup
-    // with "invalid cache V". kv_cache_append has always derived its dtypes from the profile and
-    // has never drifted; this now matches. The head dimension stays local because this cache is
-    // DFlash2's 128-wide cyclic cache, not the D256 paged layout.
-    constexpr auto kProfile = d256_kv_cache_profile(KvCacheStorage::BFloat16);
-    require_tensor(cache.k, kProfile.key_code_dtype, kHeadDim, padded, kKVHeads, lane_capacity, 16,
+    // with "invalid cache V". kv_cache_append has always derived its dtypes from the table and
+    // has never drifted; this now matches. The cache itself is DFlash2's 128-wide cyclic
+    // one, not a paged cache.
+    constexpr auto kLayout = paged_kv_storage_layout(KvCacheStorage::BFloat16, kHeadDim);
+    require_tensor(cache.k, kLayout.key.data_dtype, kHeadDim, padded, kKVHeads, lane_capacity, 16,
                    "cache K");
-    require_tensor(cache.v, kProfile.value_code_dtype, kHeadDim, padded, kKVHeads, lane_capacity,
+    require_tensor(cache.v, kLayout.value.data_dtype, kHeadDim, padded, kKVHeads, lane_capacity,
                    16, "cache V");
 }
 

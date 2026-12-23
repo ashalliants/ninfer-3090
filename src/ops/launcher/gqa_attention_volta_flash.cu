@@ -27,6 +27,7 @@
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/kv_format.h"
 #include "ops/softmax_attention/common/causal_geometry.h"
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/hadamard_d128.cuh"
@@ -685,9 +686,7 @@ void volta_flash_launch_impl(const Tensor& q, const Tensor& k, const Tensor& v,
 
     // Rotated keys (the D256 INT8 family) live in the normalized-Hadamard basis, so Q
     // crosses it too (section 3). k8i4 keys are unrotated, as in the BF16 route.
-    const bool rotated_keys = cache.storage == KvCacheStorage::Int8Group64 ||
-                              cache.storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
-                              cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    const bool rotated_keys = is_int8_family_kv_format(cache.storage);
 
     // 1. Append this call's K/V for the whole width. The cached form (null K) attends over keys
     //    already in the cache.
