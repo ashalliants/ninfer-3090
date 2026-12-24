@@ -376,6 +376,14 @@ constexpr std::array kNewGeometries{
     Geometry{64, 2048, {1, 8, 12, 48}, ColumnDomain::Text, true},
     // Muse Glimmer 1.5's DFlash2 candidate selector [rank 256, H 6656].
     Geometry{256, 6656, {1, 8, 12, 16, 48, 128}, ColumnDomain::Text, true},
+    // Its vision tower: the patch projection (K not a multiple of 16, so no GEMV tier), a layer's packed QKV
+    // and MLP, and the projector.
+    Geometry{1536, 1176, {1, 4, 8, 9, 48, 128, 1024}, ColumnDomain::Text, true},
+    Geometry{4608, 1536, {4, 8, 48, 128, 1024}, ColumnDomain::Text, true},
+    Geometry{8960, 1536, {4, 8, 48, 128}, ColumnDomain::Text, true},
+    Geometry{1536, 8960, {4, 8, 48, 128}, ColumnDomain::Text, true},
+    Geometry{4096, 6144, {1, 8, 48, 128}, ColumnDomain::Text, true},
+    Geometry{6656, 4096, {1, 8, 48, 128}, ColumnDomain::Text, true},
     // NemoChonk (shapes/nemochonk_ladder.cuh): its projections of the hidden state (K 3072) and back to it (N 3072).
     // The tiers end at 16 (decode) and 64.
     Geometry{18528, 3072, {16, 64}, ColumnDomain::Text, false, kNemochonkDecodeColumns},

@@ -354,7 +354,8 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     VisionParameters out = host;
     const GroupRebase prelude(block_, layout_.prelude, prelude_);
     prelude(out.patch_embedding);
-    prelude(out.patch_embedding_bias);
+    if (out.patch_embedding_bias.data != nullptr) { prelude(out.patch_embedding_bias); }
+    if (out.pre_norm) { prelude(*out.pre_norm); }
     prelude(out.position_embedding);
     for (std::size_t index = 0; index < out.layers.size(); ++index) {
         const GroupRebase rebase(block_, layout_.layers[index], slot_[index % 2]);
@@ -374,8 +375,9 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     merger(out.merger_norm);
     merger(out.merger_fc1);
     merger(out.merger_fc2);
-    merger(out.merger_fc1_bias);
-    merger(out.merger_fc2_bias);
+    if (out.merger_fc1_bias.data != nullptr) { merger(out.merger_fc1_bias); }
+    if (out.merger_fc2_bias.data != nullptr) { merger(out.merger_fc2_bias); }
+    if (out.projection) { merger(*out.projection); }
     return out;
 }
 

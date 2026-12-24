@@ -83,15 +83,17 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPromptData&& prompt,
         prompt.media_payloads.size() != prompt.vision_items.size()) {
         throw std::invalid_argument("prepared prompt media payload is incomplete");
     }
+    if (prompt.has_media() && !vision_enabled) {
+        throw std::invalid_argument("Vision is disabled for this Engine");
+    }
+    const std::uint64_t patch_width =
+        prompt.has_media() ? parameters.model.config().vision.value().patch_width() : 0;
     for (std::size_t i = 0; i < prompt.media_payloads.size(); ++i) {
         if (!prompt.media_payloads[i] ||
             prompt.media_payloads[i]->patch_elements !=
-                prompt.vision_items[i].patch_count * kPreparedVisionPatchFeatures) {
+                prompt.vision_items[i].patch_count * patch_width) {
             throw std::invalid_argument("prepared prompt media item payload has an invalid shape");
         }
-    }
-    if (prompt.has_media() && !vision_enabled) {
-        throw std::invalid_argument("Vision is disabled for this Engine");
     }
     validate_sampling(options.sampling);
     if (const auto& rewrite = prompt.identity.rewrite_checkpoint;

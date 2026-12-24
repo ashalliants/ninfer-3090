@@ -602,8 +602,7 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 if (const auto region = unique_output_region(output, origin.part_tags[part]))
                     return region->end;
             } else if (origin.part_media[part]) {
-                return layout.media_placeholders[*origin.part_media[part]].bytes.end +
-                       std::string_view("<|vision_end|>").size();
+                return layout.media_placeholders[*origin.part_media[part]].part_end;
             }
         }
         return std::nullopt;

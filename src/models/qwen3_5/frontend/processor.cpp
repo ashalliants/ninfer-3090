@@ -41,14 +41,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int kPatch                              = 16;
 constexpr int kTemporal                           = 2;
 constexpr int kMerge                              = 2;
-constexpr int kFactor                             = kPatch * kMerge;
-constexpr int kPatchFeatures                      = 3 * kTemporal * kPatch * kPatch;
 constexpr std::uint64_t kMinimumRawPatchesPerItem = kMerge * kMerge;
-constexpr std::string_view kImagePad              = "<|image_pad|>";
-constexpr std::string_view kVideoPad              = "<|video_pad|>";
 constexpr std::string_view kVisionStart           = "<|vision_start|>";
 constexpr std::string_view kVisionEnd             = "<|vision_end|>";
 
@@ -62,7 +57,7 @@ struct Prepared {
     std::shared_ptr<qwen3_5::PreparedMediaPayload> payload;
 };
 
-static_assert(kPatchFeatures == static_cast<int>(kPreparedVisionPatchFeatures));
+static_assert(kRawPatchesPerVisionToken == kMerge * kMerge);
 
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view label) {
     if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) {
@@ -73,40 +68,83 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
 
 int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
 
-Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels) {
+// Muse Glimmer's grid: of the grids around the image's own size in tokens (scaled down to
+// `max_tokens` when it is larger), the one whose shape is nearest the image's. Two grids can be
+// equally near (every square image has two); the reference then takes whichever its hash set yields
+// first, this takes the larger.
+Size nearest_aspect_resize(int height, int width, int factor, std::uint64_t max_tokens) {
+    double rows = static_cast<double>(height) / factor;
+    double cols = static_cast<double>(width) / factor;
+    if (rows * cols > static_cast<double>(max_tokens)) {
+        const double ratio = cols / rows;
+        rows               = std::sqrt(static_cast<double>(max_tokens) / ratio);
+        cols               = rows * ratio;
+    }
+    const double target = static_cast<double>(height) / width;
+    Size best;
+    double best_distance = std::numeric_limits<double>::infinity();
+    for (const double h : {std::ceil(rows), std::floor(rows)}) {
+        for (const double w : {std::ceil(cols), std::floor(cols)}) {
+            if (h < 1.0 || w < 1.0 || h * w > static_cast<double>(max_tokens)) { continue; }
+            const double distance = std::abs(h / w - target);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best          = {static_cast<int>(h), static_cast<int>(w)};
+            }
+        }
+    }
+    if (best.h == 0) {
+        // One side is under a token and the other already at the limit.
+        const auto limit = static_cast<int>(max_tokens);
+        best             = {std::clamp(round_even(rows), 1, limit), std::clamp(round_even(cols), 1, limit)};
+    }
+    return {best.h * factor, best.w * factor};
+}
+
+Size smart_resize_image(int height, int width, const ProcessorOptions& options) {
+    const std::uint64_t min_pixels = options.image_min_pixels;
+    const std::uint64_t max_pixels = options.image_max_pixels;
+    const int factor              = options.profile.factor();
+    if (height > 0 && width > 0 && options.profile.nearest_aspect_grid) {
+        return nearest_aspect_resize(height, width, factor,
+                                     std::max<std::uint64_t>(
+                                         1, max_pixels / (std::uint64_t(factor) * factor)));
+    }
     if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
         throw std::invalid_argument("invalid image resize configuration");
     }
     if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
         throw std::invalid_argument("image aspect ratio must be at most 200");
     }
-    int h                    = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                    = round_even(static_cast<double>(width) / kFactor) * kFactor;
+    int h                    = round_even(static_cast<double>(height) / factor) * factor;
+    int w                    = round_even(static_cast<double>(width) / factor) * factor;
     const std::uint64_t area = checked_mul(std::max(h, 0), std::max(w, 0), "image area");
     if (area > max_pixels) {
         const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
+        h = std::max(factor, static_cast<int>(std::floor(height / beta / factor)) * factor);
+        w = std::max(factor, static_cast<int>(std::floor(width / beta / factor)) * factor);
     } else if (area < min_pixels) {
         const double beta =
             std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
-        h = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
+        h = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+        w = static_cast<int>(std::ceil(width * beta / factor)) * factor;
     }
     return {h, w};
 }
 
-Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
-                        std::uint64_t max_pixels) {
-    if (frames <= 0 || height < kFactor || width < kFactor || min_pixels == 0 ||
+Size smart_resize_video(int frames, int height, int width, const ProcessorOptions& options) {
+    const std::uint64_t min_pixels = options.video_min_pixels;
+    const std::uint64_t max_pixels = options.video_max_pixels;
+    const int factor              = options.profile.factor();
+    if (frames <= 0 || height < factor || width < factor || min_pixels == 0 ||
         max_pixels < min_pixels) {
         throw std::invalid_argument("invalid video resize configuration");
     }
     if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
         throw std::invalid_argument("video aspect ratio must be at most 200");
     }
-    int h                      = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                      = round_even(static_cast<double>(width) / kFactor) * kFactor;
+    int h                      = round_even(static_cast<double>(height) / factor) * factor;
+    int w                      = round_even(static_cast<double>(width) / factor) * factor;
     const int padded_frames    = ((frames + kTemporal - 1) / kTemporal) * kTemporal;
     const std::uint64_t volume = checked_mul(
         static_cast<std::uint64_t>(padded_frames),
@@ -119,13 +157,13 @@ Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pix
     if (volume > max_pixels) {
         const double beta =
             std::sqrt(static_cast<double>(padded_frames) * height * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
+        h = std::max(factor, static_cast<int>(std::floor(height / beta / factor)) * factor);
+        w = std::max(factor, static_cast<int>(std::floor(width / beta / factor)) * factor);
     } else if (volume < min_pixels) {
         const double beta = std::sqrt(static_cast<double>(min_pixels) /
                                       (static_cast<double>(padded_frames) * height * width));
-        h                 = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w                 = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
+        h                 = static_cast<int>(std::ceil(height * beta / factor)) * factor;
+        w                 = static_cast<int>(std::ceil(width * beta / factor)) * factor;
     }
     return {h, w};
 }
@@ -139,19 +177,38 @@ double cubic(double x) {
     return 0.0;
 }
 
+double lanczos3(double x) {
+    // Pillow's LANCZOS: sinc(x) sinc(x / 3) over three lobes.
+    constexpr double pi = 3.14159265358979323846;
+    x                   = std::abs(x);
+    if (x >= 3.0) { return 0.0; }
+    if (x == 0.0) { return 1.0; }
+    const double a = pi * x;
+    return 3.0 * std::sin(a) * std::sin(a / 3.0) / (a * a);
+}
+
+struct Filter {
+    double (*kernel)(double);
+    double support;
+};
+
+Filter resize_filter(const MediaProfile& profile) {
+    return profile.lanczos ? Filter{lanczos3, 3.0} : Filter{cubic, 2.0};
+}
+
 struct Coefficients {
     std::vector<int> starts;
     std::vector<int> offsets;
     std::vector<float> weights;
 };
 
-Coefficients coefficients(int input, int output) {
+Coefficients coefficients(int input, int output, const Filter& filter) {
     Coefficients out;
     out.starts.resize(static_cast<std::size_t>(output));
     out.offsets.resize(static_cast<std::size_t>(output + 1));
     const double scale    = static_cast<double>(input) / output;
     const double invscale = scale >= 1.0 ? 1.0 / scale : 1.0;
-    const double support  = 2.0 * (scale >= 1.0 ? scale : 1.0);
+    const double support  = filter.support * (scale >= 1.0 ? scale : 1.0);
     for (int dst = 0; dst < output; ++dst) {
         const double center = scale * (dst + 0.5);
         const int begin     = std::max(static_cast<int>(center - support + 0.5), 0);
@@ -160,11 +217,11 @@ Coefficients coefficients(int input, int output) {
         out.offsets[static_cast<std::size_t>(dst)] = static_cast<int>(out.weights.size());
         double sum                                 = 0.0;
         for (int j = 0; j < size; ++j) {
-            const double weight = cubic((j + begin - center + 0.5) * invscale);
+            const double weight = filter.kernel((j + begin - center + 0.5) * invscale);
             out.weights.push_back(static_cast<float>(weight));
             sum += weight;
         }
-        if (sum == 0.0) { throw std::runtime_error("bicubic resize produced zero weights"); }
+        if (sum == 0.0) { throw std::runtime_error("image resize produced zero weights"); }
         const int first = out.offsets[static_cast<std::size_t>(dst)];
         for (std::size_t i = static_cast<std::size_t>(first); i < out.weights.size(); ++i) {
             out.weights[i] = static_cast<float>(out.weights[i] / sum);
@@ -174,10 +231,11 @@ Coefficients coefficients(int input, int output) {
     return out;
 }
 
-void resize_bicubic(media::decode::Image& input, Size size, const PreparationControl& control) {
+void resize_image(media::decode::Image& input, Size size, const Filter& filter,
+                  const PreparationControl& control) {
     if (input.width == size.w && input.height == size.h) { return; }
-    const Coefficients horizontal = coefficients(input.width, size.w);
-    const Coefficients vertical   = coefficients(input.height, size.h);
+    const Coefficients horizontal = coefficients(input.width, size.w, filter);
+    const Coefficients vertical   = coefficients(input.height, size.h, filter);
     std::vector<std::uint8_t> temp(static_cast<std::size_t>(input.height) * size.w * 3);
     for (int y = 0; y < input.height; ++y) {
         if (y % 16 == 0) { check_preparation_control(control); }
@@ -251,8 +309,9 @@ const std::array<std::uint16_t, 256>& normalization_lut() {
 }
 
 void append_patch(const std::vector<const media::decode::Image*>& frames, int grid_y, int grid_x,
-                  std::span<std::uint16_t> out, std::size_t& cursor) {
-    if (cursor > out.size() || out.size() - cursor < kPatchFeatures) {
+                  int patch, std::span<std::uint16_t> out, std::size_t& cursor) {
+    if (cursor > out.size() ||
+        out.size() - cursor < std::size_t{3} * kTemporal * patch * patch) {
         throw std::logic_error("Vision patch writer exceeded its allocation");
     }
     const auto& lut            = normalization_lut();
@@ -261,14 +320,14 @@ void append_patch(const std::vector<const media::decode::Image*>& frames, int gr
     for (int channel = 0; channel < 3; ++channel) {
         for (int temporal = 0; temporal < kTemporal; ++temporal) {
             const media::decode::Image& frame = *frames[static_cast<std::size_t>(temporal)];
-            for (int y = 0; y < kPatch; ++y) {
+            for (int y = 0; y < patch; ++y) {
                 const std::uint8_t* source =
                     frame.rgb.data() +
-                    (static_cast<std::size_t>(grid_y * kPatch + y) * frame.width +
-                     grid_x * kPatch) *
+                    (static_cast<std::size_t>(grid_y * patch + y) * frame.width +
+                     grid_x * patch) *
                         3 +
                     channel;
-                for (int x = 0; x < kPatch; ++x) {
+                for (int x = 0; x < patch; ++x) {
                     destination[local++] = lut[source[static_cast<std::size_t>(x) * 3]];
                 }
             }
@@ -305,10 +364,10 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
                        const media::decode::Policy& policy, MediaPreprocessCache& cache,
                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
     media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const Size size = smart_resize_image(image.height, image.width, options.image_min_pixels,
-                                         options.image_max_pixels);
-    const int gh    = size.h / kPatch;
-    const int gw    = size.w / kPatch;
+    const Size size = smart_resize_image(image.height, image.width, options);
+    const int patch = options.profile.patch;
+    const int gh    = size.h / patch;
+    const int gw    = size.w / patch;
     Prepared out;
     out.item.modality = Modality::Image;
     out.item.grid     = {1, gh, gw};
@@ -316,9 +375,9 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
     add_budget(item_stats, out.item);
     enforce_media_item_resource_limits(item_stats);
     request_budget.claim(out.item);
-    const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
+    const std::size_t elements = static_cast<std::size_t>(gh) * gw * options.profile.patch_features();
     out.payload                = cache.allocate_payload(elements, control);
-    resize_bicubic(image, size, control);
+    resize_image(image, size, resize_filter(options.profile), control);
     std::size_t cursor = 0;
     const std::vector<const media::decode::Image*> frames{&image, &image};
     for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
@@ -327,7 +386,7 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
             for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
                 for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
                     append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                 out.payload->mutable_span(), cursor);
+                                 patch, out.payload->mutable_span(), cursor);
                 }
             }
         }
@@ -359,11 +418,12 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
     const Size size =
         smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
-                           options.video_min_pixels, options.video_max_pixels);
+                           options);
+    const int patch        = options.profile.patch;
     const bool pad_temporal = video.frames.size() % kTemporal != 0;
     const int gt            = static_cast<int>((video.frames.size() + kTemporal - 1) / kTemporal);
-    const int gh            = size.h / kPatch;
-    const int gw            = size.w / kPatch;
+    const int gh            = size.h / patch;
+    const int gw            = size.w / patch;
     Prepared out;
     out.item.modality = Modality::Video;
     out.item.grid     = {gt, gh, gw};
@@ -371,9 +431,11 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     add_budget(item_stats, out.item);
     enforce_media_item_resource_limits(item_stats);
     request_budget.claim(out.item);
-    const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
+    const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * options.profile.patch_features();
     out.payload                = cache.allocate_payload(elements, control);
-    for (media::decode::Image& frame : video.frames) { resize_bicubic(frame, size, control); }
+    for (media::decode::Image& frame : video.frames) {
+        resize_image(frame, size, resize_filter(options.profile), control);
+    }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps = video_timestamps(video.indices, gt, video.fps);
     std::size_t cursor  = 0;
@@ -387,7 +449,7 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
                 for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
                     for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
                         append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                     out.payload->mutable_span(), cursor);
+                                     patch, out.payload->mutable_span(), cursor);
                     }
                 }
             }
@@ -434,6 +496,13 @@ void validate_media_item_count(std::span<ChatPart* const> parts, const Processor
 
 std::size_t validate_media_inputs(std::span<ChatPart* const> parts,
                                   const ProcessorOptions& options) {
+    if (!options.profile.video &&
+        std::any_of(parts.begin(), parts.end(),
+                    [](const ChatPart* part) { return part->kind == ChatPartKind::Video; })) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                             "this model's video input is not supported: send images instead, for "
+                             "example frames taken from the video");
+    }
     std::size_t remaining = options.max_encoded_media_bytes;
     for (const ChatPart* part : parts) {
         if (part->media.bytes.size() > remaining) {
@@ -446,11 +515,11 @@ std::size_t validate_media_inputs(std::span<ChatPart* const> parts,
 }
 
 VisionItem image_item_for_extent(int height, int width, const ProcessorOptions& options) {
-    const Size size = smart_resize_image(height, width, options.image_min_pixels,
-                                         options.image_max_pixels);
+    const Size size  = smart_resize_image(height, width, options);
+    const int patch = options.profile.patch;
     VisionItem item;
     item.modality = Modality::Image;
-    item.grid     = {1, size.h / kPatch, size.w / kPatch};
+    item.grid     = {1, size.h / patch, size.w / patch};
     return item;
 }
 
@@ -459,11 +528,12 @@ VisionItem inspect_video_item(std::span<const std::uint8_t> bytes, const Process
     const media::decode::VideoInfo video = media::decode::inspect_video(
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
     const Size size = smart_resize_video(video.sampled_frames, video.height, video.width,
-                                         options.video_min_pixels, options.video_max_pixels);
+                                         options);
+    const int patch = options.profile.patch;
     const int gt    = (video.sampled_frames + kTemporal - 1) / kTemporal;
     VisionItem item;
     item.modality   = Modality::Video;
-    item.grid       = {gt, size.h / kPatch, size.w / kPatch};
+    item.grid       = {gt, size.h / patch, size.w / patch};
     item.timestamps = video_timestamps(video.indices, gt, video.fps);
     return item;
 }
@@ -513,8 +583,9 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         return;
     }
     const auto [width, height] = probe_image_extent(part, cache, policy, digests);
-    const int aligned_h        = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    const int aligned_w        = round_even(static_cast<double>(width) / kFactor) * kFactor;
+    const int factor          = options.profile.factor();
+    const int aligned_h        = round_even(static_cast<double>(height) / factor) * factor;
+    const int aligned_w        = round_even(static_cast<double>(width) / factor) * factor;
     const std::uint64_t area =
         checked_mul(std::max(aligned_h, 0), std::max(aligned_w, 0), "image area");
     if (area > options.image_max_pixels) {
@@ -549,7 +620,7 @@ MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptio
     // The most any item can take: the per-item enforcement holds every item to 16,384 tokens and
     // the request's aggregate claim to its context, before any payload is allocated.
     const std::uint64_t largest_item_bytes =
-        std::min(kMaximumVisionItemRawPatches, options.max_raw_patches) * kPatchFeatures *
+        std::min(kMaximumVisionItemRawPatches, options.max_raw_patches) * options.profile.patch_features() *
         sizeof(std::uint16_t);
     MediaDemand demand;
     for (const ChatPart* part : parts) {
@@ -562,7 +633,7 @@ MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptio
         const auto [width, height] = probe_image_extent(*part, cache, policy, digests);
         const std::uint64_t tokens = item_vision_tokens(image_item_for_extent(height, width, options));
         demand.image_tokens += tokens;
-        demand.patch_bytes += tokens * kPreparedPatchBytesPerVisionToken;
+        demand.patch_bytes += tokens * options.profile.patch_bytes_per_token();
         ++demand.images;
     }
     // When that worst case would not fit the live capacity (a small --media-live-mib beside a small
@@ -575,7 +646,7 @@ MediaDemand measure_media(std::span<ChatPart* const> parts, const ProcessorOptio
             const std::uint64_t tokens =
                 item_vision_tokens(inspect_video_item(part->media.bytes, options, policy));
             demand.video_tokens += tokens;
-            demand.patch_bytes += tokens * kPreparedPatchBytesPerVisionToken;
+            demand.patch_bytes += tokens * options.profile.patch_bytes_per_token();
         }
         demand.videos_scanned = true;
     }
@@ -617,7 +688,7 @@ void check_media_fits_live(const MediaDemand& demand, const MediaPreprocessCache
     if (demand.patch_bytes <= cache.live_capacity_bytes()) { return; }
     throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
                          "the request's media needs " + mib_text(demand.patch_bytes) +
-                             " MiB of prepared patches at once (12 KiB per Vision token), more "
+                             " MiB of prepared patches at once, more "
                              "than the server's media live capacity of " +
                              mib_text(cache.live_capacity_bytes()) +
                              " MiB (--media-live-mib): send less media, or raise "
@@ -645,11 +716,15 @@ void append_media_token_run(std::string& out, std::string_view pad, std::uint64_
 }
 
 void append_placeholder(std::string& out, const VisionItem& item, std::size_t item_index,
+                        const MediaProfile& profile,
                         std::vector<MediaTokenRunByteSpec>& runs) {
     const std::uint64_t frame_tokens =
         static_cast<std::uint64_t>(item.grid.h / kMerge) * (item.grid.w / kMerge);
     if (item.modality == Modality::Image) {
-        append_media_token_run(out, kImagePad, frame_tokens, Modality::Image, item_index, 0, runs);
+        out += profile.image_open;
+        append_media_token_run(out, profile.image_pad, frame_tokens, Modality::Image, item_index, 0,
+                               runs);
+        out += profile.image_close;
         return;
     }
     if (item.timestamps.size() != static_cast<std::size_t>(item.grid.t)) {
@@ -660,7 +735,7 @@ void append_placeholder(std::string& out, const VisionItem& item, std::size_t it
         time << '<' << std::fixed << std::setprecision(1) << item.timestamps[frame] << " seconds>";
         out += time.str();
         out += kVisionStart;
-        append_media_token_run(out, kVideoPad, frame_tokens, Modality::Video, item_index, frame,
+        append_media_token_run(out, profile.video_pad, frame_tokens, Modality::Video, item_index, frame,
                                runs);
         out += kVisionEnd;
     }
@@ -691,7 +766,8 @@ std::size_t map_expanded_boundary(std::size_t boundary, std::size_t source_size,
     return completed.rendered_end + boundary - completed.source_end;
 }
 
-RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<VisionItem>& items) {
+RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<VisionItem>& items,
+                                 const MediaProfile& profile) {
     if (!rendered.media_token_runs.empty()) {
         throw std::logic_error("rendered chat media placeholders were already expanded");
     }
@@ -710,14 +786,15 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
         if (placeholder.item_index != index || placeholder.modality != item.modality) {
             throw std::invalid_argument("chat media order does not match rendered placeholders");
         }
-        const std::string_view needle = item.modality == Modality::Image ? kImagePad : kVideoPad;
+        const std::string_view needle = item.modality == Modality::Image ? profile.image_pad
+                                                                          : profile.video_pad;
         if (placeholder.bytes.begin < source_cursor || placeholder.bytes.end > source.size() ||
             placeholder.bytes.end - placeholder.bytes.begin != needle.size() ||
             source.compare(placeholder.bytes.begin, needle.size(), needle) != 0) {
             throw std::logic_error("rendered media placeholder metadata does not match its text");
         }
         expanded.append(source, source_cursor, placeholder.bytes.begin - source_cursor);
-        append_placeholder(expanded, item, index, rendered.media_token_runs);
+        append_placeholder(expanded, item, index, profile, rendered.media_token_runs);
         const std::size_t source_end = placeholder.bytes.end;
         expansions.push_back(PlaceholderExpansion{.source_begin = placeholder.bytes.begin,
                                                   .source_end   = source_end,
@@ -791,7 +868,8 @@ void enforce_media_resource_limits(const PreprocessStats& stats, const Processor
 }
 
 void assign_positions(ProcessedInput& output,
-                      std::span<const EncodedChat::MediaTokenRun> media_runs) {
+                      std::span<const EncodedChat::MediaTokenRun> media_runs,
+                      const MediaProfile& profile) {
     const std::size_t length = output.input_ids.size();
     output.positions.assign(length * 3, 0);
     output.token_types.assign(length, 0);
@@ -841,6 +919,11 @@ void assign_positions(ProcessedInput& output,
         std::fill(output.token_types.begin() + static_cast<std::ptrdiff_t>(run.tokens.begin),
                   output.token_types.begin() + static_cast<std::ptrdiff_t>(end),
                   static_cast<std::uint8_t>(run.modality));
+        cursor = end;
+        if (profile.sequential_positions) {
+            assign_text(run.tokens.begin, end);
+            continue;
+        }
         std::size_t index = run.tokens.begin;
         for (int y = 0; y < gh; ++y) {
             for (int x = 0; x < gw; ++x, ++index) {
@@ -851,7 +934,6 @@ void assign_positions(ProcessedInput& output,
             }
         }
         current += std::max(gh, gw);
-        cursor = end;
     }
     assign_text(cursor, length);
 
@@ -876,6 +958,20 @@ int media_token_id(const Tokenizer& tokenizer, std::string_view text) {
 
 } // namespace
 
+MediaProfile MediaProfile::muse_glimmer() {
+    MediaProfile out;
+    out.patch                = 14;
+    out.nearest_aspect_grid  = true;
+    out.lanczos              = true;
+    out.image_pad            = "<|patch|>";
+    out.video_pad            = "<|video|>";
+    out.image_open           = "<|image_start|>";
+    out.image_close          = "<|image_end|>";
+    out.sequential_positions = true;
+    out.video                = false;
+    return out;
+}
+
 std::string PreprocessStats::summary() const {
     std::ostringstream out;
     out << "media=" << media_items << " media_bytes=" << media_bytes
@@ -894,7 +990,7 @@ std::span<const std::int32_t> ProcessedInput::position_axis(int axis) const {
 }
 
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
-                                 std::size_t maximum_tokens) {
+                                 std::size_t maximum_tokens, const MediaProfile& profile) {
     if (!rendered.media_placeholders.empty()) {
         throw std::logic_error("rendered chat contains unexpanded media placeholders");
     }
@@ -991,7 +1087,8 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         const std::size_t token_begin = *begin.exact_frontier;
         const std::size_t token_end   = *end.exact_frontier;
         const int expected_token =
-            media_token_id(tokenizer, run.modality == Modality::Image ? kImagePad : kVideoPad);
+            media_token_id(tokenizer, run.modality == Modality::Image ? profile.image_pad
+                                                                      : profile.video_pad);
         if (!std::all_of(encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_begin),
                          encoded.input_ids.begin() + static_cast<std::ptrdiff_t>(token_end),
                          [expected_token](int token) { return token == expected_token; })) {
@@ -1025,8 +1122,12 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
         throw std::invalid_argument("processor budgets must be positive");
     }
     if (!media_cache_) { throw std::invalid_argument("processor media cache must not be null"); }
-    (void)media_token_id(tokenizer_, kImagePad);
-    (void)media_token_id(tokenizer_, kVideoPad);
+    (void)media_token_id(tokenizer_, options_.profile.image_pad);
+    if (options_.profile.video) { (void)media_token_id(tokenizer_, options_.profile.video_pad); }
+    for (const std::string_view wrapper :
+         {options_.profile.image_open, options_.profile.image_close}) {
+        if (!wrapper.empty()) { (void)media_token_id(tokenizer_, wrapper); }
+    }
 }
 
 std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
@@ -1075,14 +1176,17 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             items.push_back(std::move(item));
         }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
-    rendered                = expand_placeholders(std::move(rendered), items);
-    const std::size_t count = encode_rendered_chat(tokenizer_, rendered).input_ids.size();
+    rendered                = expand_placeholders(std::move(rendered), items, options_.profile);
+    const std::size_t count = encode_rendered_chat(tokenizer_, rendered, std::numeric_limits<std::size_t>::max(),
+                             options_.profile)
+            .input_ids.size();
     check_preparation_control(control, "tokenization");
     return count;
 }
 
 std::uint64_t nominal_item_vision_tokens(const ProcessorOptions& options) {
-    const std::uint64_t pixels_per_token = static_cast<std::uint64_t>(kFactor) * kFactor;
+    const auto factor                    = static_cast<std::uint64_t>(options.profile.factor());
+    const std::uint64_t pixels_per_token = factor * factor;
     const std::uint64_t image = (options.image_max_pixels + pixels_per_token - 1) / pixels_per_token;
     const std::uint64_t video = (options.video_max_pixels + pixels_per_token * kTemporal - 1) /
                                 (pixels_per_token * kTemporal);
@@ -1091,8 +1195,8 @@ std::uint64_t nominal_item_vision_tokens(const ProcessorOptions& options) {
 
 void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens) {
     if (merged_tokens == 0) { return; }
-    const auto factor_pixels =
-        static_cast<std::uint64_t>(kFactor) * static_cast<std::uint64_t>(kFactor);
+    const auto factor        = static_cast<std::uint64_t>(options.profile.factor());
+    const auto factor_pixels = factor * factor;
     if (merged_tokens > std::numeric_limits<std::uint64_t>::max() / (factor_pixels * kTemporal)) {
         return;
     }
@@ -1240,7 +1344,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             continue;
         }
         if (preparation_error) { continue; }
-        if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
+        if (!media.payload || media.payload->patch_elements % options_.profile.patch_features() != 0) {
             preparation_error = std::make_exception_ptr(
                 std::logic_error("preprocessed patch buffer is not row aligned"));
             stop_preparation.store(true, std::memory_order_relaxed);
@@ -1248,7 +1352,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         }
         VisionItem item  = media.item;
         item.patch_begin = patch_cursor;
-        item.patch_count = media.payload->patch_elements / kPatchFeatures;
+        item.patch_count = media.payload->patch_elements / options_.profile.patch_features();
         patch_cursor += item.patch_count;
         try {
             PreprocessStats item_stats;
@@ -1279,9 +1383,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     request_permit.reset();
 
     check_preparation_control(control);
-    rendered                    = expand_placeholders(std::move(rendered), items);
+    rendered                    = expand_placeholders(std::move(rendered), items, options_.profile);
     const auto tokenize_started = Clock::now();
-    EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, encode_limit);
+    EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, encode_limit, options_.profile);
     stats.tokenize_seconds +=
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
@@ -1309,7 +1413,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     stats.media_preprocess_seconds      = media_preprocess_seconds;
     stats.media_preprocess_work_seconds = cache_stats.build_seconds;
     output.vision_items                 = std::move(items);
-    assign_positions(output, encoded.media_token_runs);
+    assign_positions(output, encoded.media_token_runs, options_.profile);
     check_preparation_control(control);
     output.stats = stats;
     return output;

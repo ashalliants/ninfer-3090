@@ -87,8 +87,10 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                 int axis        = 0;
                 double exponent = 0.0;
                 if (geometry.axes == 2) {
-                    axis     = pair / 18;
-                    exponent = -2.0 * static_cast<double>(pair % 18) / 36.0;
+                    // Each axis turns half of the pairs, with its own frequencies.
+                    const int per_axis = geometry.rotary_dim / 4;
+                    axis               = pair / per_axis;
+                    exponent = -2.0 * static_cast<double>(pair % per_axis) / (2.0 * per_axis);
                 } else {
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
@@ -365,8 +367,8 @@ int run_single_case(DeviceExecutionView execution, const Geometry& geometry, int
     return failures;
 }
 
+template <int kHeadDim>
 int run_vision_packed_case(DeviceExecutionView execution) {
-    constexpr int kHeadDim = 72;
     constexpr int kHeads   = 16;
     constexpr int kTokens  = 11;
     constexpr int kPlane   = kHeadDim * kHeads;
@@ -498,7 +500,8 @@ int main() {
     failures +=
         run_single_case(execution, {"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
-    failures += run_vision_packed_case(execution);
+    failures += run_vision_packed_case<72>(execution);
+    failures += run_vision_packed_case<96>(execution);
 
     // DFlash proposal consumes 2..16 tokens; context append uses the single-K form.
     failures += run_pair_case(execution, {"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32,

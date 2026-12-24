@@ -325,6 +325,11 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
         // Windows.
         s.set("vram-headroom-mib", 1024U);
     }
+    if (a.vision && !given.dropped.contains("vision")) {
+        s.set("vision");
+        // The 3.6 GiB tower stays in host memory and borrows cold weights for each image.
+        s.set("vision-residency", "overlay");
+    }
     s.fit_context(many ? 16384U : 32768U);
 }
 

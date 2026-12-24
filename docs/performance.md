@@ -112,6 +112,26 @@ experts, the embedding and 4 GiB of headroom, `--ram-headroom-mib`), so close WS
 desktop; the second about 40. The startup logs which mode it chose and why
 ([nemochonk-model.md](maintainer/nemochonk-model.md)).
 
+## RTX 3090 (`sm_86`): Muse Glimmer 1.5, images (2026-12-24)
+
+Glimmer reads images through the shared vision encoder, its 3.6 GiB tower in pinned host memory (`--vision-residency
+overlay`, the tuned setting). One RTX 3090 at 315 W, native Windows 11, tuned settings (DFlash2, BF16 KV, 65,536
+tokens of context, one lane), one new image a request, served. Three passes; the throttle state was sampled every
+0.25 s and showed only idle and the power cap (peak 72 C).
+
+| Image | Prompt tokens, text included | Encode | First token |
+|---|---:|---:|---:|
+| 300 x 300 | 282 | **0.17 s** (0.17-0.18) | 0.44-0.48 s |
+| 640 x 480 | 552 | **0.25 s** (0.25-0.26) | 0.70-0.75 s |
+| 1280 x 720 | 1,357 | **0.85 s** (0.85-0.96) | 1.58-1.74 s |
+| 1920 x 1080 | 2,852 | **2.08 s** (2.08-2.16) | 3.41-3.58 s |
+| 4000 x 3000 (scaled to 4,096 tokens) | 4,176 | **3.24 s** (3.24-3.28) | 5.46-5.59 s |
+
+A repeated image comes from the prefix cache: 38 ms to the first token in a 895-token prompt. Text requests are not
+slower with vision on: the same three 1,024-token answers decoded at 162-197 tok/s with it and 162-196 without.
+Vision takes no context at one lane and 1,024 tokens of the shared pool at two and four (41,984 and 38,912 tokens
+left); without drafting it takes 1,024 of 134,144. The tower's matrices run on the untuned BF16 route, so encode time has not been optimised.
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at

@@ -10,7 +10,7 @@ rem   qwen38-27b-qad         the same model from NVIDIA's NVFP4 QAD weights: clo
 rem   qwen36-35b-a3b         Qwen3.6-35B-A3B
 rem   qwen38-flash-next      Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview; pins 33 GiB of RAM)
 rem   qwen38-flash-next-iq3  the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
-rem   glimmer15              Muse Glimmer 1.5 30B, text only
+rem   glimmer15              Muse Glimmer 1.5 30B, text and images
 rem   glimmer15-uncensored   the same model with an adapter that removes most refusals
 rem   nemochonk              NemoChonk-Nano-95B-A7B (Mistral 5 Nano), text only (preview; keep it on NVMe)
 rem
@@ -99,12 +99,12 @@ if /i "%MODEL_KEY%"=="qwen38-flash-next-iq3" (
   goto :model_known
 )
 if /i "%MODEL_KEY%"=="glimmer15" (
-  set "ARTIFACT=glimmer15.ninfer"
+  set "ARTIFACT=glimmer15-vision.ninfer"
   set "TITLE=Muse Glimmer 1.5 30B"
   goto :model_known
 )
 if /i "%MODEL_KEY%"=="glimmer15-uncensored" (
-  set "ARTIFACT=glimmer15.ninfer"
+  set "ARTIFACT=glimmer15-vision.ninfer"
   set "TITLE=Muse Glimmer 1.5 30B, uncensored"
   goto :model_known
 )
@@ -134,7 +134,7 @@ echo   2  Qwen3.6-35B-A3B
 echo   3  Qwen3.8-Flash-Next  (preview: needs 64 GB of RAM)
 echo   4  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS  (preview: better text, about half the speed, no images)
 echo   5  Qwen3.8-27B, NVIDIA NVFP4 QAD  (preview: closer to full precision, slower)
-echo   6  Muse Glimmer 1.5 30B  (text only)
+echo   6  Muse Glimmer 1.5 30B  (text and images)
 echo   7  Mistral 5 NemoChonk-Nano-95B-A7B  (preview: text only; keep the model on NVMe)
 echo   8  Muse Glimmer 1.5 30B, uncensored  (the same model with an adapter that removes most refusals)
 choice /c 12345678 /n /m "Choose 1-8: "
@@ -181,6 +181,13 @@ if /i not "%MODEL_KEY%"=="qwen38-flash-next" goto :flash_next_file_done
 if exist "%MODEL_DIR%\qwen4exp-iq2xs-mtp.ninfer" set "MODEL=%MODEL_DIR%\qwen4exp-iq2xs-mtp.ninfer"
 if exist "%MODEL_DIR%\qwen4exp-iq2xs-mtp-vision.ninfer" set "MODEL=%MODEL_DIR%\qwen4exp-iq2xs-mtp-vision.ninfer"
 :flash_next_file_done
+rem Glimmer: without the build with the vision tower, the older text-only download still runs.
+if /i not "%ARTIFACT%"=="glimmer15-vision.ninfer" goto :glimmer_file_done
+if exist "%MODEL%" goto :glimmer_file_done
+if not exist "%MODEL_DIR%\glimmer15.ninfer" goto :glimmer_file_done
+set "MODEL=%MODEL_DIR%\glimmer15.ninfer"
+if "%NINFER_MODEL%"=="" set "NOTE=This model file is text only. For images, get the new one: download-model.bat glimmer15"
+:glimmer_file_done
 if not "%NINFER_MODEL%"=="" set "MODEL=%NINFER_MODEL%"
 set "HOST=127.0.0.1"
 set "PORT=8080"
@@ -414,7 +421,7 @@ echo   qwen38-27b-qad         the same model from NVIDIA NVFP4 QAD weights: more
 echo   qwen36-35b-a3b         Qwen3.6-35B-A3B
 echo   qwen38-flash-next      Qwen3.8-Flash-Next (preview)
 echo   qwen38-flash-next-iq3  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS (preview)
-echo   glimmer15              Muse Glimmer 1.5 30B, text only
+echo   glimmer15              Muse Glimmer 1.5 30B, text and images
 echo   glimmer15-uncensored   the same model with an adapter that removes most refusals
 echo   nemochonk              NemoChonk-Nano-95B-A7B, text only (preview)
 exit /b 0

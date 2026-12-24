@@ -288,17 +288,50 @@ TextConfig text(const Json& value, bool mtp) {
     return out;
 }
 
-VisionConfig vision(const Json& value) {
+// Muse Glimmer 1.5's tower, written by tools/convert/glimmer.py.
+VisionConfig glimmer_vision(const Json& value) {
     require_members(value,
                     {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
                      "patch_size", "temporal_patch_size", "spatial_merge_size",
-                     "num_position_embeddings"},
+                     "num_position_embeddings", "layer_norm_eps", "rope_theta", "layer_types",
+                     "projector_hidden_size", "projector_norm_eps", "max_image_tokens"},
                     {}, "vision config");
-    if (value.at("model_type") != "qwen3_5_vision" &&
-        value.at("model_type") != "qwen3_5_moe_vision") {
-        throw ArtifactError("unknown Vision model_type");
-    }
     VisionConfig out;
+    out.layer_norm_eps       = positive_float(value, "layer_norm_eps");
+    out.rope_theta           = positive_float(value, "rope_theta");
+    out.patch_embedding_bias = false;
+    out.pre_norm             = true;
+    out.exact_gelu           = true;
+    out.swapped_rope_axes    = true;
+    out.position_sampling    = VisionPositionSampling::SwappedHalfPixelZeros;
+    out.adapter = VisionAdapterConfig{.hidden_size = dimension(value, "projector_hidden_size"),
+                                      .norm_eps    = positive_float(value, "projector_norm_eps")};
+    out.max_item_tokens = dimension(value, "max_image_tokens");
+    const Json& kinds = value.at("layer_types");
+    if (!kinds.is_array()) { throw ArtifactError("Vision layer_types must be an array"); }
+    for (const Json& kind : kinds) {
+        if (kind != "full_attention" && kind != "window_attention") {
+            throw ArtifactError("unknown Vision layer type");
+        }
+        out.full_attention.push_back(kind == "full_attention");
+    }
+    return out;
+}
+
+VisionConfig vision(const Json& value) {
+    const bool glimmer = value.is_object() && value.value("model_type", Json{}) == "muse_glimmer_vision";
+    if (!glimmer) {
+        require_members(value,
+                        {"model_type", "depth", "hidden_size", "intermediate_size", "num_heads",
+                         "patch_size", "temporal_patch_size", "spatial_merge_size",
+                         "num_position_embeddings"},
+                        {}, "vision config");
+        if (value.at("model_type") != "qwen3_5_vision" &&
+            value.at("model_type") != "qwen3_5_moe_vision") {
+            throw ArtifactError("unknown Vision model_type");
+        }
+    }
+    VisionConfig out            = glimmer ? glimmer_vision(value) : VisionConfig{};
     out.depth                   = dimension(value, "depth");
     out.hidden_size             = dimension(value, "hidden_size");
     out.intermediate_size       = dimension(value, "intermediate_size");
@@ -313,6 +346,13 @@ VisionConfig vision(const Json& value) {
         std::uint64_t(out.position_grid_side) * out.position_grid_side !=
             out.num_position_embeddings) {
         throw ArtifactError("invalid Vision head or square position geometry");
+    }
+    if (glimmer) {
+        // The windows are the position table's extent.
+        out.window_side = out.position_grid_side;
+        if (out.full_attention.size() != out.depth || out.window_side % out.spatial_merge_size != 0) {
+            throw ArtifactError("Vision layer_types or window geometry is invalid");
+        }
     }
     (void)out.patch_width();
     (void)out.merger_width();
@@ -411,6 +451,10 @@ std::uint64_t VisionConfig::merger_width() const {
                                  hidden_size, "merger width");
 }
 
+std::uint64_t VisionConfig::projector_width() const {
+    return adapter ? adapter->hidden_size : merger_width();
+}
+
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {
         if (options.purpose != EnginePurpose::Generation &&
@@ -433,9 +477,8 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
         if (out.text.architecture == Architecture::Glimmer) {
-            // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally DFlash2,
+            // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally Vision and DFlash2,
             // the artifact's own head and table, one device.
-            if (options.vision) { throw ArtifactError("Muse Glimmer's vision tower is not supported yet"); }
             if (options.speculative != SpeculativeBackend::None &&
                 options.speculative != SpeculativeBackend::DFlash2) {
                 throw ArtifactError("Muse Glimmer speculates with DFlash2 only");

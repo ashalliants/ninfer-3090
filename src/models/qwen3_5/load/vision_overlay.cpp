@@ -88,8 +88,11 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
                                           std::span<const BoundWeight> bound,
                                           std::span<const std::byte> pinned_block) {
     VisionOverlayLayout out;
-    const std::array prelude{weights.patch_embedding, weights.patch_embedding_bias,
-                             weights.position_embedding};
+    std::vector<WeightId> prelude{weights.patch_embedding, weights.position_embedding};
+    if (weights.patch_embedding_bias) { prelude.push_back(*weights.patch_embedding_bias); }
+    if (weights.pre_norm) {
+        prelude.insert(prelude.end(), {weights.pre_norm->weight, weights.pre_norm->bias});
+    }
     out.prelude = group_range(prelude, bound, pinned_block);
     out.layers.reserve(weights.layers.size());
     for (const VisionBlockWeights& layer : weights.layers) {
@@ -102,9 +105,11 @@ VisionOverlayLayout vision_overlay_layout(const VisionWeights& weights,
         out.layers.push_back(group_range(group, bound, pinned_block));
         out.slot_bytes = std::max(out.slot_bytes, out.layers.back().bytes);
     }
-    const std::array merger{weights.merger_norm.weight, weights.merger_norm.bias,
-                            weights.merger_fc1,         weights.merger_fc1_bias,
-                            weights.merger_fc2,         weights.merger_fc2_bias};
+    std::vector<WeightId> merger{weights.merger_norm.weight, weights.merger_norm.bias,
+                                 weights.merger_fc1, weights.merger_fc2};
+    for (const auto& id : {weights.merger_fc1_bias, weights.merger_fc2_bias, weights.projection}) {
+        if (id) { merger.push_back(*id); }
+    }
     out.merger        = group_range(merger, bound, pinned_block);
     out.staging_bytes = staging_align(out.prelude.bytes) + staging_align(out.merger.bytes) +
                         2 * staging_align(out.slot_bytes);

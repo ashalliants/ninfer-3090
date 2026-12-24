@@ -19,10 +19,7 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr int kDim     = 72;
-constexpr int kHeads   = 16;
-constexpr float kScale = 0.11785113019775792073F;
-constexpr ops::AttentionHeadGeometry kGeometry{kDim, kHeads, kHeads};
+constexpr int kHeads = 16;
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
@@ -30,42 +27,10 @@ constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .gross_relative_to_max_reference = kBf16GrossRelativeFloor,
 };
 
-std::size_t index_of(int token, int head, int d) {
-    return (static_cast<std::size_t>(token) * kHeads + static_cast<std::size_t>(head)) * kDim +
-           static_cast<std::size_t>(d);
-}
-
 std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) bits[i] = f32_to_bf16(values[i]);
     return bits;
-}
-
-void packed_attention_oracle(const std::vector<float>& q, const std::vector<float>& k,
-                             const std::vector<float>& v, const std::vector<int>& cu_seqlens,
-                             std::vector<double>& out) {
-    const double scale = 1.0 / std::sqrt(72.0);
-    out.assign(q.size(), 0.0);
-
-    for (std::size_t segment = 0; segment + 1 < cu_seqlens.size(); ++segment) {
-        const int begin = cu_seqlens[segment];
-        const int end   = cu_seqlens[segment + 1];
-        naive_dense_softmax_attention(
-            kGeometry, end - begin, end - begin, scale,
-            [&](int d, int head, int token) {
-                return static_cast<double>(q[index_of(begin + token, head, d)]);
-            },
-            [&](int d, int head, int token) {
-                return static_cast<double>(k[index_of(begin + token, head, d)]);
-            },
-            [&](int d, int head, int token) {
-                return static_cast<double>(v[index_of(begin + token, head, d)]);
-            },
-            [](int, int) { return true; },
-            [&](int d, int head, int token, double value) {
-                out[index_of(begin + token, head, d)] = value;
-            });
-    }
 }
 
 enum class StorageProfile {
@@ -111,7 +76,45 @@ const char* entry_name(PublicEntry entry) {
     return "unknown";
 }
 
-int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProfile storage_profile,
+// The head sizes of the registered profile: 72 (the Qwen towers) and 96 (Muse Glimmer's).
+template <int kDim>
+struct Suite {
+static constexpr float kScale = kDim == 72 ? 0.11785113019775792073F : 0.10206207261596575409F;
+static constexpr ops::AttentionHeadGeometry kGeometry{kDim, kHeads, kHeads};
+
+static std::size_t index_of(int token, int head, int d) {
+    return (static_cast<std::size_t>(token) * kHeads + static_cast<std::size_t>(head)) * kDim +
+           static_cast<std::size_t>(d);
+}
+
+static void packed_attention_oracle(const std::vector<float>& q, const std::vector<float>& k,
+                             const std::vector<float>& v, const std::vector<int>& cu_seqlens,
+                             std::vector<double>& out) {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kDim));
+    out.assign(q.size(), 0.0);
+
+    for (std::size_t segment = 0; segment + 1 < cu_seqlens.size(); ++segment) {
+        const int begin = cu_seqlens[segment];
+        const int end   = cu_seqlens[segment + 1];
+        naive_dense_softmax_attention(
+            kGeometry, end - begin, end - begin, scale,
+            [&](int d, int head, int token) {
+                return static_cast<double>(q[index_of(begin + token, head, d)]);
+            },
+            [&](int d, int head, int token) {
+                return static_cast<double>(k[index_of(begin + token, head, d)]);
+            },
+            [&](int d, int head, int token) {
+                return static_cast<double>(v[index_of(begin + token, head, d)]);
+            },
+            [](int, int) { return true; },
+            [&](int d, int head, int token, double value) {
+                out[index_of(begin + token, head, d)] = value;
+            });
+    }
+}
+
+static int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProfile storage_profile,
              PublicEntry entry, InputProfile input_profile = InputProfile::Random) {
     const int tokens              = cu_seqlens.back();
     const std::size_t token_plane = static_cast<std::size_t>(kHeads) * kDim;
@@ -235,7 +238,7 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
     }
     cuda_synchronize();
 
-    const std::string label = "packed_softmax_attention T=" + std::to_string(tokens) +
+    const std::string label = "packed_softmax_attention D=" + std::to_string(kDim) + " T=" + std::to_string(tokens) +
                               " S=" + std::to_string(cu_seqlens.size() - 1) + " " +
                               storage_name(storage_profile) + " " + entry_name(entry);
     const std::string qualified_label =
@@ -281,7 +284,7 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
 // an FP64 oracle on a sample of query rows: a full oracle would take minutes on the CPU. `segments`
 // equal segments split the tokens. On sm_70 a segment this long chunks its query rows (the
 // stream-K partials of a whole segment exceed the staging budget), so the sample spans chunks.
-int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
+static int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
     const int length = tokens / segments;
     const std::size_t token_plane = static_cast<std::size_t>(kHeads) * kDim;
     const std::size_t value_count = static_cast<std::size_t>(tokens) * token_plane;
@@ -296,7 +299,7 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
     for (int row = 0; row < tokens; row += tokens / 48) rows.push_back(row);
     rows.push_back(tokens - 1);
 
-    const double scale = 1.0 / std::sqrt(72.0);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(kDim));
     std::vector<double> reference(rows.size() * token_plane, 0.0);
     std::vector<double> logits(static_cast<std::size_t>(tokens));
     for (std::size_t r = 0; r < rows.size(); ++r) {
@@ -359,7 +362,7 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
             std::copy_n(all.begin() + static_cast<std::ptrdiff_t>(rows[r] * token_plane),
                         token_plane, sampled.begin() + static_cast<std::ptrdiff_t>(r * token_plane));
         }
-        const std::string label = "packed_softmax_attention T=" + std::to_string(tokens) +
+        const std::string label = "packed_softmax_attention D=" + std::to_string(kDim) + " T=" + std::to_string(tokens) +
                                   " S=" + std::to_string(segments) + " sampled rows " +
                                   (uniform ? "uniform-arena" : "cu-arena");
         failures += verify_reduction(label.c_str(), sampled, reference,
@@ -369,14 +372,7 @@ int run_long_segment_sampled(int tokens, std::uint32_t seed, int segments = 1) {
     return failures;
 }
 
-} // namespace
-
-int run_softmax_attention_plain_and_packed_tests() {
-    if (cuda_unavailable()) {
-        std::cout << "SKIP: CUDA device unavailable\n";
-        return 77;
-    }
-
+static int run() {
     int failures = 0;
     if (ops::packed_softmax_attention_workspace_capacity_bytes(kGeometry, 4, 194, 1, 1) != 0 ||
         ops::packed_softmax_attention_workspace_capacity_bytes(kGeometry, 4, 194, 1, 3) !=
@@ -434,6 +430,19 @@ int run_softmax_attention_plain_and_packed_tests() {
         ++failures;
     }
 
+    return failures;
+}
+}; // struct Suite
+
+} // namespace
+
+int run_softmax_attention_plain_and_packed_tests() {
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: CUDA device unavailable\n";
+        return 77;
+    }
+
+    const int failures = Suite<72>::run() + Suite<96>::run();
     if (failures != 0) {
         std::cerr << "packed_softmax_attention failures=" << failures << '\n';
         return 1;

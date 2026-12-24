@@ -118,11 +118,19 @@ struct VisionBlockParameters {
 
 struct VisionParameters {
     LinearParameters patch_embedding;
-    Tensor patch_embedding_bias, position_embedding;
+    Tensor patch_embedding_bias; // no data when the tower has none
+    Tensor position_embedding;
+    std::optional<NormParameters> pre_norm;
     std::vector<VisionBlockParameters> layers;
     NormParameters merger_norm;
     LinearParameters merger_fc1, merger_fc2;
-    Tensor merger_fc1_bias, merger_fc2_bias;
+    Tensor merger_fc1_bias, merger_fc2_bias; // no data with an adapter
+    std::optional<LinearParameters> projection;
+
+    // The projector's last matrix, whose rows are the text width.
+    [[nodiscard]] const LinearParameters& output() const noexcept {
+        return projection ? *projection : merger_fc2;
+    }
 };
 
 struct DynamicConvParameters {

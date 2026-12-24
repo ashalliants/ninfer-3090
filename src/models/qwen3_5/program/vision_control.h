@@ -21,6 +21,11 @@ struct VisionItemControl {
     std::vector<std::int32_t> scatter_indices;
     std::vector<std::int32_t> position_table_indices;
     std::vector<float> position_table_weights;
+    // A windowed tower (VisionConfig::window_side) runs its blocks on the merge blocks in window
+    // order, and `position_ids` are in that order; the position table's rows stay in prepared
+    // order. Merge block b of the prepared order takes slot window_slots[b], slot s holds merge
+    // block window_blocks[s], and window_offsets bounds the windows in patches. Empty otherwise.
+    std::vector<std::int32_t> window_slots, window_blocks, window_offsets;
 };
 
 struct VisionControl {
@@ -37,6 +42,9 @@ struct VisionItemControlPlan {
 struct VisionControlPlan {
     std::int32_t spatial_merge_size = 0;
     std::int32_t position_grid_side = 0;
+    std::int32_t window_side        = 0;
+    bool swapped_rope_axes          = false;
+    VisionPositionSampling position_sampling = VisionPositionSampling::AlignCorners;
     std::vector<VisionItemControlPlan> items;
 };
 

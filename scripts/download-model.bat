@@ -120,7 +120,7 @@ echo   8 = Qwen3.8-27B, NVIDIA NVFP4 QAD    qwen38-27b-qad   (higher accuracy, s
 echo   9 = Qwen4-35B-A3B                   qwen4-35b-a3b   (Tesla V100 under Linux only; needs 64 GB of RAM)
 echo   0 = Qwen4-35B-A3B UD-Q4_K_XL        qwen4-35b-a3b-q4-k-xl   (RTX 3090, needs 32 GB of RAM)
 echo   A = Qwen4-35B-A3B UD-IQ4_XS        qwen4-35b-a3b-iq4-xs   (RTX 3090, needs 32 GB of RAM; smaller and faster)
-echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text only)
+echo   B = Muse Glimmer 1.5 30B           glimmer15   (RTX 3090, text and images)
 echo   C = Mistral 5 NemoChonk 95B-A7B    nemochonk   (RTX 3090, preview, text only; 56 GiB, keep it on NVMe)
 echo   D = Muse Glimmer 1.5 30B, uncensored   glimmer15-uncensored   (the same model plus an 8 MB adapter that removes most refusals)
 echo.
@@ -326,18 +326,18 @@ set "TESTS_VARIABLE=NINFER_TEST_QWEN4EXP_ARTIFACT"
 goto :model_selected
 
 rem Meta's Muse Glimmer 1.5 30B (Apache-2.0) from its INT4 QAT checkpoint, with Meta's DFlash2 drafter
-rem converted in. Text only; served by run.bat glimmer15. Pinned to the revision that holds it.
+rem and vision tower converted in; served by run.bat glimmer15. Pinned to the revision that holds it.
 rem glimmer15-uncensored is the same file plus a LoRA adapter (:fetch_uncensored).
 :model_glimmer15_uncensored
 set "UNCENSORED=1"
 :model_glimmer15
-set "ARTIFACT=glimmer15.ninfer"
+set "ARTIFACT=glimmer15-vision.ninfer"
 set "OWNER=WarlaxZ"
 set "REPO=Muse-Glimmer-1.5-30B-NInfer-3090"
-set "REVISION=36da0f3a4783bcb8d763a2c7ba25631b739fd22f"
-set "EXPECTED_SIZE=19597438208"
-set "EXPECTED_SHA256=1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a"
-set "LABEL=the Muse Glimmer 1.5 30B model (18.3 GiB)"
+set "REVISION=4100f4710509a898dd6334d93e4192b214dd37da"
+set "EXPECTED_SIZE=23441319168"
+set "EXPECTED_SHA256=0f8ab7b69ca5d00c35ab3dace9a8822ed66ce3e533b814028c28451c234cbfc6"
+set "LABEL=the Muse Glimmer 1.5 30B model (21.8 GiB)"
 set "TESTS_VARIABLE="
 goto :model_selected
 

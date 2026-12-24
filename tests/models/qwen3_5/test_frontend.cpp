@@ -2429,6 +2429,128 @@ ninfer::PromptInput block_images_input(std::size_t count, std::size_t first = 0,
     return input;
 }
 
+// Muse Glimmer 1.5's image input: the shared media pipeline with MediaProfile::muse_glimmer().
+FrontendResources glimmer_resources() {
+    FrontendResources result = resources(
+        read_template_fixture(NINFER_SOURCE_DIR "/tests/fixtures/glimmer/chat_template.jinja"));
+    auto tokenizer = nlohmann::json::parse(result.tokenizer_json);
+    auto config    = nlohmann::json::parse(result.tokenizer_config_json);
+    int id         = 249000;
+    for (const char* text :
+         {"<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>",
+          "<|image_start|>", "<|image_end|>", "<|patch|>", "<|video|>"}) {
+        const nlohmann::json token = added(id, text, true);
+        tokenizer["added_tokens"].push_back(token);
+        config["added_tokens_decoder"][std::to_string(id)] = decoder_added(text, true);
+        ++id;
+    }
+    config["bos_token"]              = "<|begin_of_text|>";
+    result.tokenizer_json            = tokenizer.dump();
+    result.tokenizer_config_json     = config.dump();
+    const std::string geometry       = R"("patch_size":14,"temporal_patch_size":2,"merge_size":2,)"
+                                       R"("resample":1,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5])";
+    result.preprocessor_config_json  = "{" + geometry + R"(,"max_image_tokens":4096})";
+    result.video_preprocessor_config_json = "{" + geometry + "}";
+    return result;
+}
+
+Frontend glimmer_frontend(std::uint32_t max_merged = 0) {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture             = ninfer::models::Architecture::Glimmer;
+    options.max_context              = 65536;
+    options.vision_max_merged_tokens = max_merged;
+    return make_frontend(glimmer_resources(), options);
+}
+
+// The 300 x 200 picture of the Lanczos golden, tests/fixtures/glimmer/lanczos_300x200_to_112x84.rgb:
+// Image.fromarray(picture).resize((112, 84), Image.Resampling.LANCZOS) in Pillow.
+std::vector<std::uint8_t> glimmer_picture() {
+    const std::string header = "P6\n300 200\n255\n";
+    std::vector<std::uint8_t> ppm(header.begin(), header.end());
+    for (int y = 0; y < 200; ++y) {
+        for (int x = 0; x < 300; ++x) {
+            ppm.push_back(static_cast<std::uint8_t>((x * 2 + y) % 256));
+            ppm.push_back(static_cast<std::uint8_t>((x * y / 64) % 256));
+            ppm.push_back(static_cast<std::uint8_t>((x / 20 + y / 20) % 2 * 255));
+        }
+    }
+    return ppm;
+}
+
+int test_glimmer_image_prompt() {
+    int failures         = 0;
+    constexpr int kPatch = 249008;
+    // At twelve tokens the picture becomes 3 x 4 tokens, the grid nearest its 2:3 shape.
+    const Frontend frontend = glimmer_frontend(12);
+    // A literal placeholder in the text must stay text.
+    const auto prepared = frontend.prepare(
+        image_text_input(glimmer_picture(), "What is <|patch|> this?", "picture.ppm"));
+    const auto& data = FrontendFactory::inspect(prepared);
+    failures += check(data.vision_items.size() == 1 && data.vision_items[0].grid.temporal == 1 &&
+                          data.vision_items[0].grid.height == 6 && data.vision_items[0].grid.width == 8,
+                      "Glimmer did not pick the nearest-aspect grid");
+    if (failures != 0) { return failures; }
+    const auto span = data.vision_items[0].token_spans.at(0);
+    failures += check(span.count == 12 && data.token_ids[span.begin - 1] == 249006 &&
+                          data.token_ids[span.begin + span.count] == 249007 &&
+                          std::all_of(data.token_ids.begin() + static_cast<std::ptrdiff_t>(span.begin),
+                                      data.token_ids.begin() +
+                                          static_cast<std::ptrdiff_t>(span.begin + span.count),
+                                      [](int id) { return id == kPatch; }) &&
+                          std::count(data.token_ids.begin(), data.token_ids.end(), kPatch) == 12,
+                      "Glimmer image tokens are not one wrapped run of patches");
+    const std::size_t length = data.token_ids.size();
+    bool sequential          = data.rope_delta == 0 && data.positions.size() == 3 * length;
+    for (std::size_t i = 0; sequential && i < data.positions.size(); ++i) {
+        sequential = data.positions[i] == static_cast<std::int32_t>(i % length);
+    }
+    failures += check(sequential, "Glimmer positions are not the token positions");
+
+    // Patches: 2 x 2 blocks in raster order, (channel, frame, row, column) of the Lanczos resize.
+    const std::string golden =
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/glimmer/lanczos_300x200_to_112x84.rgb");
+    const auto patches = data.media_payloads.at(0)->span();
+    failures += check(golden.size() == 84 * 112 * 3 && patches.size() == 48 * 1176,
+                      "Glimmer patches have the wrong extent");
+    if (failures != 0) { return failures; }
+    int worst = 0;
+    for (std::size_t p = 0; p < 48; ++p) {
+        const std::size_t block = p / 4;
+        const std::size_t row   = block / 4 * 2 + p % 4 / 2;
+        const std::size_t col   = block % 4 * 2 + p % 2;
+        for (std::size_t i = 0; i < 1176; ++i) {
+            const std::size_t y = row * 14 + i % 196 / 14;
+            const std::size_t x = col * 14 + i % 14;
+            const int expected  = static_cast<std::uint8_t>(golden[(y * 112 + x) * 3 + i / 392]);
+            const int got = static_cast<int>(std::lround((bf16_value(patches[p * 1176 + i]) + 1.0F) * 127.5F));
+            worst = std::max(worst, std::abs(got - expected));
+        }
+    }
+    failures += check(worst <= 1, "Glimmer's Lanczos resize differs from Pillow's by more than one level");
+
+    // The checkpoint's own limit: a small picture keeps its size, a large one stops at 4096 tokens.
+    const Frontend full    = glimmer_frontend();
+    const auto tokens_of = [&](int width, int height) {
+        const auto prompt = full.prepare(image_text_input(block_ppm(width, height, 90), "x", "b.ppm"));
+        return FrontendFactory::inspect(prompt).prepare.vision_tokens;
+    };
+    failures += check(tokens_of(280, 140) == 50, "a small Glimmer image was resized");
+    failures += check(tokens_of(3000, 3000) == 4096, "a large Glimmer image is not bounded");
+    failures += check(tokens_of(3000, 4) == 108, "a very wide Glimmer image has the wrong grid");
+
+    // Video is refused in words, not decoded with Qwen's sampling.
+    auto video                             = image_text_input(glimmer_picture(), "x", "clip.mp4");
+    video.messages[0].parts[0].media.kind = ninfer::MediaKind::Video;
+    bool refused                           = false;
+    try {
+        (void)full.prepare(std::move(video));
+    } catch (const std::exception& error) {
+        refused = std::string_view(error.what()).find("send images instead") != std::string_view::npos;
+    }
+    failures += check(refused, "Glimmer accepted a video");
+    return failures;
+}
+
 // A screenshot-heavy agent session: 1120x1024 is 70x64 patches, 1,120 merged tokens, about what one
 // desktop screenshot costs. Sixty of them (67,200 tokens) are past the 32,768-token aggregate cap
 // this frontend once had, but well inside a 131,072-token context, so every one goes in at full
@@ -4505,6 +4627,7 @@ int main() {
     failures += test_automatic_message_boundary_fallback();
     failures += test_history_boundary_before_final_user_message();
     failures += test_media_admission_uses_aggregate_resources(frontend);
+    failures += test_glimmer_image_prompt();
     failures += test_screenshot_session_keeps_full_detail_within_context();
     failures += test_images_past_the_context_are_refused();
     failures += test_small_context_keeps_an_image_that_fits();

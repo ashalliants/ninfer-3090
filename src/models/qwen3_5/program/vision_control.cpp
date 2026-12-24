@@ -1,5 +1,7 @@
 #include "models/qwen3_5/program/vision_control.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -22,6 +24,58 @@ float coordinate(std::int32_t index, std::int32_t size, std::int32_t position_si
                            static_cast<float>(size - 1);
 }
 
+struct PositionTaps {
+    std::array<std::int32_t, 4> indices;
+    std::array<float, 4> weights;
+};
+
+PositionTaps align_corners_taps(std::int32_t y, std::int32_t x, std::int32_t h, std::int32_t w,
+                                std::int32_t side) {
+    const float yf        = coordinate(y, h, side);
+    const float xf        = coordinate(x, w, side);
+    const auto y0         = static_cast<std::int32_t>(yf);
+    const auto x0         = static_cast<std::int32_t>(xf);
+    const std::int32_t y1 = std::min(y0 + 1, side - 1);
+    const std::int32_t x1 = std::min(x0 + 1, side - 1);
+    const float wy        = yf - static_cast<float>(y0);
+    const float wx        = xf - static_cast<float>(x0);
+    return {{y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1},
+            {(1.0F - wy) * (1.0F - wx), (1.0F - wy) * wx, wy * (1.0F - wx), wy * wx}};
+}
+
+// VisionPositionSampling::SwappedHalfPixelZeros. The reference samples a w x h grid and adds its
+// raster to the h x w patches' raster, so on a frame that is not square patch (y, x) does not read
+// the point under it: raster index y*w + x is decoded with rows of h.
+PositionTaps swapped_half_pixel_taps(std::int32_t y, std::int32_t x, std::int32_t h, std::int32_t w,
+                                     std::int32_t side) {
+    const std::int32_t raster = y * w + x;
+    struct Axis {
+        std::array<std::int32_t, 2> tap;
+        std::array<float, 2> weight;
+    };
+    const auto axis = [side](std::int32_t index, std::int32_t size) {
+        const float source = (static_cast<float>(index) + 0.5F) * static_cast<float>(side) /
+                                 static_cast<float>(size) -
+                             0.5F;
+        const float below = std::floor(source);
+        Axis out;
+        for (std::int32_t i = 0; i < 2; ++i) {
+            const std::int32_t tap = static_cast<std::int32_t>(below) + i;
+            const bool inside      = tap >= 0 && tap < side;
+            out.tap[i]             = std::clamp(tap, 0, side - 1);
+            out.weight[i] =
+                inside ? 1.0F - std::abs(source - below - static_cast<float>(i)) : 0.0F;
+        }
+        return out;
+    };
+    const Axis row = axis(raster / h, w);
+    const Axis col = axis(raster % h, h);
+    return {{row.tap[0] * side + col.tap[0], row.tap[0] * side + col.tap[1],
+             row.tap[1] * side + col.tap[0], row.tap[1] * side + col.tap[1]},
+            {row.weight[0] * col.weight[0], row.weight[0] * col.weight[1],
+             row.weight[1] * col.weight[0], row.weight[1] * col.weight[1]}};
+}
+
 std::size_t checked_mul(std::size_t left, std::size_t right, const char* label) {
     if (left != 0 && right > std::numeric_limits<std::size_t>::max() / left) {
         throw std::overflow_error(std::string("vision control ") + label + " exceeds size_t");
@@ -41,7 +95,15 @@ VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
     if (prompt.token_ids.size() != prompt.token_types.size()) {
         throw std::invalid_argument("vision control token types must cover the prompt");
     }
-    VisionControlPlan plan{.spatial_merge_size = merge, .position_grid_side = position_side};
+    const auto window = checked_i32(config.window_side, "window side");
+    if (window % merge != 0) {
+        throw std::invalid_argument("Vision windows must hold whole merge blocks");
+    }
+    VisionControlPlan plan{.spatial_merge_size = merge,
+                           .position_grid_side = position_side,
+                           .window_side        = window,
+                           .swapped_rope_axes  = config.swapped_rope_axes,
+                           .position_sampling  = config.position_sampling};
     plan.items.reserve(prompt.vision_items.size());
     std::size_t patch_cursor    = 0;
     std::size_t token_cursor    = 0;
@@ -158,34 +220,64 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
             }
         }
 
+        if (plan.window_side != 0) {
+            // Windows in raster order within each frame, so a frame stays one contiguous segment.
+            const std::int32_t rows   = h / merge;
+            const std::int32_t cols   = w / merge;
+            const std::int32_t window = plan.window_side / merge;
+            control.window_slots.resize(input.merged_count);
+            control.window_blocks.reserve(input.merged_count);
+            control.window_offsets.push_back(0);
+            for (std::int32_t frame = 0; frame < t; ++frame) {
+                for (std::int32_t top = 0; top < rows; top += window) {
+                    for (std::int32_t left = 0; left < cols; left += window) {
+                        for (std::int32_t y = top; y < std::min(top + window, rows); ++y) {
+                            for (std::int32_t x = left; x < std::min(left + window, cols); ++x) {
+                                const std::int32_t block = (frame * rows + y) * cols + x;
+                                control.window_slots.at(static_cast<std::size_t>(block)) =
+                                    static_cast<std::int32_t>(control.window_blocks.size());
+                                control.window_blocks.push_back(block);
+                            }
+                        }
+                        control.window_offsets.push_back(checked_i32(
+                            control.window_blocks.size() * static_cast<std::size_t>(merge * merge),
+                            "window offset"));
+                    }
+                }
+            }
+        }
+
         std::size_t position_cursor = 0;
         for (std::int32_t temporal = 0; temporal < t; ++temporal) {
             for (std::int32_t block_y = 0; block_y < h / merge; ++block_y) {
                 for (std::int32_t block_x = 0; block_x < w / merge; ++block_x) {
                     for (std::int32_t inner_y = 0; inner_y < merge; ++inner_y) {
                         for (std::int32_t inner_x = 0; inner_x < merge; ++inner_x) {
-                            const std::int32_t y                  = block_y * merge + inner_y;
-                            const std::int32_t x                  = block_x * merge + inner_x;
-                            control.position_ids[position_cursor] = y;
-                            control.position_ids[item_patches + position_cursor] = x;
+                            const std::int32_t y = block_y * merge + inner_y;
+                            const std::int32_t x = block_x * merge + inner_x;
+                            const auto unit = static_cast<std::size_t>(merge * merge);
+                            const std::size_t slot =
+                                control.window_slots.empty()
+                                    ? position_cursor
+                                    : static_cast<std::size_t>(
+                                          control.window_slots[position_cursor / unit]) *
+                                              unit +
+                                          position_cursor % unit;
+                            control.position_ids[slot] = plan.swapped_rope_axes ? x + 1 : y;
+                            control.position_ids[item_patches + slot] =
+                                plan.swapped_rope_axes ? y + 1 : x;
                             ++position_cursor;
 
-                            const float yf        = coordinate(y, h, position_side);
-                            const float xf        = coordinate(x, w, position_side);
-                            const auto y0         = static_cast<std::int32_t>(yf);
-                            const auto x0         = static_cast<std::int32_t>(xf);
-                            const std::int32_t y1 = std::min(y0 + 1, position_side - 1);
-                            const std::int32_t x1 = std::min(x0 + 1, position_side - 1);
-                            const float wy        = yf - static_cast<float>(y0);
-                            const float wx        = xf - static_cast<float>(x0);
+                            const PositionTaps taps =
+                                plan.position_sampling == VisionPositionSampling::AlignCorners
+                                    ? align_corners_taps(y, x, h, w, position_side)
+                                    : swapped_half_pixel_taps(y, x, h, w, position_side);
                             control.position_table_indices.insert(
-                                control.position_table_indices.end(),
-                                {y0 * position_side + x0, y0 * position_side + x1,
-                                 y1 * position_side + x0, y1 * position_side + x1});
+                                control.position_table_indices.end(), taps.indices.begin(),
+                                taps.indices.end());
                             control.position_table_weights.insert(
-                                control.position_table_weights.end(),
-                                {(1.0F - wy) * (1.0F - wx), (1.0F - wy) * wx, wy * (1.0F - wx),
-                                 wy * wx});
+                                control.position_table_weights.end(), taps.weights.begin(),
+                                taps.weights.end());
                         }
                     }
                 }

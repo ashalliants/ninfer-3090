@@ -24,9 +24,15 @@ VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config,
     VisionWeights out;
     out.patch_embedding =
         b.parameter("vision/patch_embedding", {h, config.patch_width()}, {"vision/patch_input"});
-    out.patch_embedding_bias = b.direct("vision/patch_embedding_bias", {h});
+    if (config.patch_embedding_bias) {
+        out.patch_embedding_bias = b.direct("vision/patch_embedding_bias", {h});
+    }
     out.position_embedding =
         b.direct("vision/position_embedding", {config.num_position_embeddings, h});
+    if (config.pre_norm) {
+        out.pre_norm =
+            NormWeights{b.direct("vision/pre_norm_weight", {h}), b.direct("vision/pre_norm_bias", {h})};
+    }
     out.layers.reserve(config.depth);
     for (std::uint32_t i = 0; i < config.depth; ++i) {
         const auto p = "vision/layers/" + std::to_string(i) + "/";
@@ -48,9 +54,17 @@ VisionWeights bind_vision(Bindings& bindings, const VisionConfig& config,
         out.layers.push_back(layer);
     }
     const auto merger = config.merger_width();
+    const auto hidden = config.projector_width();
     out.merger_norm   = {b.direct("vision/merger/norm_weight", {h}),
                          b.direct("vision/merger/norm_bias", {h})};
-    out.merger_fc1    = b.parameter("vision/merger/fc1", {merger, merger}, {"vision/merger/input"});
+    out.merger_fc1    = b.parameter("vision/merger/fc1", {hidden, merger}, {"vision/merger/input"});
+    if (config.adapter) {
+        out.merger_fc2 =
+            b.parameter("vision/merger/fc2", {hidden, hidden}, {"vision/merger/activation"});
+        out.projection = b.parameter("vision/merger/projection", {target.hidden_size, hidden},
+                                     {"vision/merger/projection_input"});
+        return out;
+    }
     out.merger_fc1_bias = b.direct("vision/merger/fc1_bias", {merger});
     out.merger_fc2      = b.parameter("vision/merger/fc2", {target.hidden_size, merger},
                                       {"vision/merger/activation"});

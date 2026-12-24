@@ -117,10 +117,14 @@ struct VisionBlockWeights {
 };
 
 struct VisionWeights {
-    WeightId patch_embedding, patch_embedding_bias, position_embedding;
+    WeightId patch_embedding, position_embedding;
+    std::optional<WeightId> patch_embedding_bias;
+    std::optional<NormWeights> pre_norm;
     std::vector<VisionBlockWeights> layers;
     NormWeights merger_norm;
-    WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
+    WeightId merger_fc1, merger_fc2;
+    std::optional<WeightId> merger_fc1_bias, merger_fc2_bias; // absent with an adapter
+    std::optional<WeightId> projection;                       // the adapter's projection
 };
 
 struct DraftAttentionWeights {

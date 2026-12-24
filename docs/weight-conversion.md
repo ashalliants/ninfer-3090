@@ -555,6 +555,23 @@ python -m tools.convert.add_mmproj out/qwen4_35b_a3b_q8_0.ninfer mmproj-BF16.ggu
   out/qwen4_35b_a3b_q8_0_vision.ninfer
 ```
 
+### Muse Glimmer 1.5 images
+
+`download-model glimmer15` fetches `glimmer15-vision.ninfer`, which has the vision tower. It was made from the
+text-only `glimmer15.ninfer` with the same tool; to do that yourself you need four files of the full-precision checkpoint; the whole tower is in the last shard (5.2 GB):
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B config.json processor_config.json model.safetensors.index.json \
+  model-00012-of-00012.safetensors --local-dir Muse-Glimmer-1.5-30B
+python -m tools.convert.add_mmproj models/glimmer15.ninfer Muse-Glimmer-1.5-30B/ models/glimmer15-vision.ninfer
+```
+
+The new file is 23.4 GB and holds every object of the old one unchanged. To
+convert from scratch instead, add `vision` to `--components` and `--source vision=Muse-Glimmer-1.5-30B/` to the
+`glimmer_1_5_int4` recipe.
+
+### A newer MTP drafter
+
 When only the MTP drafter changes upstream (Qwen re-published Qwen4-35B-A3B's MTP weights on 2026-12-07, and
 Unsloth's GGUFs changed only in their NextN block, `blk.40.*`), `tools.convert.graft_mtp` rewrites just the
 drafter's objects of an artifact you already have, in place: 0.6-0.9 GB instead of streaming the whole GGUF again

@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5
 
-Meta's Muse Glimmer 1.5 (released 2026-12-18) is a 30B dense text model. NInfer runs Meta's INT4 QAT
+Meta's Muse Glimmer 1.5 (released 2026-12-18) is a 30B dense model that reads text and images. NInfer runs Meta's INT4 QAT
 checkpoint (`Muse-Glimmer-1.5-30B-INT4`) on one RTX 3090, through the Qwen3.5 model code
 (`src/models/qwen3_5`) as `Architecture::Glimmer`, beside Qwen3.5/3.6/3.8 and DSV4.
 
@@ -42,6 +42,44 @@ values already carry. No code is re-rounded, so the artifact holds the QAT weigh
 python -m tools.convert --model <Muse-Glimmer-1.5-30B-INT4> --recipe glimmer_1_5_int4 \
     --components text --name Muse-Glimmer-1.5-30B-NInfer-3090 --out glimmer15.ninfer --device cpu
 ```
+
+## Vision tower
+
+Images run through the Qwen3.5 vision code: one encoder (`execution/vision.cpp`), one weight binder, one overlay
+(`execution/vision_overlay.cpp`) and one media pipeline (`frontend/processor.cpp`). `VisionConfig` describes how a
+tower differs and `MediaProfile` how its images are prepared, so `--vision-residency overlay` and the prefix cache
+work as they do for Qwen.
+
+| | Qwen3.5 family | Muse Glimmer 1.5 |
+|---|---|---|
+| Layers, hidden, MLP, heads | 27, 1152, 4304, 16 of 72 | 50, 1536, 8960, 16 of 96 |
+| Attention | the whole frame | windows of 32 x 32 patches; the whole frame in layers 3, 7, ... 47 and 49 |
+| Position table | read at the image's corners (align-corners) | half-pixel, zero outside the table, axes swapped |
+| Extra norm, projector | none, two layers | one before the first layer; two layers, a projection, then a weightless RMS norm |
+| Patch, resize | 16 px, bicubic | 14 px, Lanczos, the grid nearest the image's shape |
+| Text positions | three axes | one; an image's tokens count like any others |
+| Largest image | 16,384 tokens | 4,096 tokens (3.2 megapixels); larger ones are scaled down |
+
+- The tower is Meta's BF16 weights unchanged (3.6 GiB), from the full-precision checkpoint. Two matrices have their
+  columns reordered at conversion so that the shared encoder feeds them: the patch projection (Meta orders a
+  patch frame first, we order it channel first) and the projector's first layer (Meta interleaves the four
+  merged patches).
+- Swapped axes: Meta's code reads the position table with height and width exchanged, and the model was trained
+  that way. transformers copied it wrongly until
+  [#50847](https://github.com/huggingface/transformers/pull/50847): 5.18.0 gives a different tower output on every
+  image that is not square. Compare against a later version.
+- Accuracy: BF16 arithmetic alone moves this tower's output by 18-23% (relative error of transformers' own BF16
+  run against its FP32 run, 6% on a one-token image). Ours, against the same FP32 run, is at most 6% above that
+  figure on six grids from 2 x 2 to 128 x 128 patches, and below it on three.
+- When two grids are equally near an image's shape we take the larger. The reference's choice there depends on
+  Python's set order.
+- The tower does not fit beside DFlash2 at a useful context when resident (32,768 tokens miss by 1.7 GiB), so the
+  launcher profile uses overlay. Overlay and resident gave the same answers to six greedy requests at a
+  6,144-token context, where both fit.
+- Cost: [encode times](../performance.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
+  context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
+
+To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).
 
 ## Kernels
 
@@ -361,7 +399,8 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
 - A sliding-window KV ring (every
   layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
-- The vision tower (`MuseGlimmerForConditionalGeneration`'s image path): text only.
+- Video. The reference samples and compresses frames in its own way; a request with a video is refused and
+  told to send frames as images.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer
   attention inputs Glimmer needs (sliding RoPE, the folded query scale).
 - A faster prefill still: the cuBLAS route reaches about 200 of the card's 284 int8 TOP/s at 4,096
@@ -371,12 +410,18 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
 
 Muse Glimmer is served through the `qwen3_5` frontend (`src/models/qwen3_5/frontend/`). The frontend
 knows it is serving Glimmer from `FrontendOptions::architecture == Architecture::Glimmer`, the same way
-Dsv4 is recognised. Model integration must set that field, set `vision_enabled = false` (the checkpoint
-ships `processor_config.json`, not `preprocessor_config.json`), and copy the checkpoint's
+Dsv4 is recognised. Model integration must set that field and copy the checkpoint's
 `chat_template.jinja` into the artifact unchanged. Two things key off the files themselves instead:
 
 - the reasoning-effort vocabulary keys off the template text ("Expected one of: low, medium, high, xhigh.");
 - the tokenizer loads as the Inkling-2 pipeline (the split regex and ByteLevel setup are the same).
+
+### Images
+
+The template writes one `<|patch|>` for an image, in a user message or a tool result. The prompt layout replaces it
+with `<|image_start|>`, one `<|patch|>` for each of the image's tokens and `<|image_end|>`. The same text typed by a
+user stays text. The converter splits Meta's `processor_config.json` into the two preprocessor resources the
+engine reads.
 
 ### Tokenizer
 
@@ -480,5 +525,10 @@ reach the client.
   - discarded previews;
   - agreement with the checkpoint's response parser.
 
-All three are host-only, `cpu`-labelled tests. Their goldens come from
+- `ninfer_qwen3_5_frontend_test`: the image prompt, its patches against Pillow's Lanczos resize, the size limits and
+  the video refusal.
+- `ninfer_qwen3_5_glimmer_vision_real_test` (GPU, `NINFER_TEST_ARTIFACT` and `NINFER_GLIMMER_VISION_GOLDEN`): the
+  real tower against transformers in FP32. `tools/glimmer/vision_golden.py` writes the golden directory.
+
+The first three are host-only, `cpu`-labelled tests. Their goldens come from
 `tools/glimmer/frontend_golden.py <checkpoint dir>` and are stored in `tests/fixtures/glimmer/`.

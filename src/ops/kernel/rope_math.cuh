@@ -10,10 +10,10 @@ namespace ninfer::ops {
 
 __device__ __forceinline__ void generic_axis_frequency(int axes, int head_dim, int rotary_dim,
                                                        int pair, int* axis, float* exponent) {
-    if (axes == 2 && head_dim == 72 && rotary_dim == 72) {
-        *axis           = pair / 18;
-        const int local = pair % 18;
-        *exponent       = -2.0F * static_cast<float>(local) / 36.0F;
+    if (axes == 2) { // Vision: each axis turns half of the pairs, head_dim == rotary_dim
+        const int per_axis = rotary_dim / 4;
+        *axis              = pair / per_axis;
+        *exponent          = -2.0F * static_cast<float>(pair % per_axis) / static_cast<float>(2 * per_axis);
     } else {
         *axis     = axes == 3 ? pair % 3 : 0;
         *exponent = -2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);

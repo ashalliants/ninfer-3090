@@ -1,6 +1,6 @@
 ---
 library_name: ninfer
-pipeline_tag: text-generation
+pipeline_tag: image-text-to-text
 inference: false
 license: apache-2.0
 base_model: meta-models/Muse-Glimmer-1.5-30B-INT4
@@ -28,7 +28,7 @@ The repository contains Meta's [Muse Glimmer 1.5](https://huggingface.co/meta-mo
 a 30B dense model released 2026-12-18, from Meta's own INT4 quantization-aware-trained checkpoint
 ([Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4)), with Meta's
 DFlash2 drafter ([Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant))
-converted in. It is in the native `.ninfer` artifact format of the RTX 3090 fork of NInfer,
+and vision tower converted in, so it reads text and images. It is in the native `.ninfer` artifact format of the RTX 3090 fork of NInfer,
 [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090). It is not a Transformers checkpoint,
 Safetensors distribution or GGUF file, and it needs this fork's executables with Muse Glimmer support,
 including the Q4_K drafter projections: builds without them refuse the artifact at startup.
@@ -51,29 +51,38 @@ quantized. The text weights are not re-rounded (below).
   verifies every one, so it changes speed, not what the model says.
 - **Resources**: Meta's tokenizer, chat template and configuration.
 
-Text only: Meta's checkpoint also carries a vision encoder, which this artifact leaves out.
+- **Vision tower**: Meta's 50-layer image encoder from the full-precision checkpoint, in BF16 with every value
+  unchanged. The engine keeps it in RAM and borrows VRAM for it while it encodes an image.
+
+## Which file
+
+| File | Size | Use it for |
+|---|---:|---|
+| **`glimmer15-vision.ninfer`** | 21.83 GiB | Text and images. Needs a build newer than v0.28.0 for images; v0.28.0 serves it as text only |
+| `glimmer15.ninfer` | 18.25 GiB | Text only: the same text model and drafter, byte for byte |
 
 ## Artifact
 
 | Field | Value |
 |---|---|
-| Filename | `glimmer15.ninfer` |
-| Size | 19,597,438,208 bytes (18.25 GiB) |
-| SHA-256 | `1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a` |
+| Filename | `glimmer15-vision.ninfer` |
+| Size | 23,441,319,168 bytes (21.83 GiB) |
+| SHA-256 | `0f8ab7b69ca5d00c35ab3dace9a8822ed66ce3e533b814028c28451c234cbfc6` |
 | Container version | 3 |
-| Architecture | `MuseGlimmerForConditionalGeneration` (text) |
+| Architecture | `MuseGlimmerForConditionalGeneration` |
 | Public model name | `Muse-Glimmer-1.5-30B-NInfer-3090` |
-| Components | text, DFlash2 |
-| Stored objects | 489 (485 tensors and 4 resources) |
+| Components | text, DFlash2, vision |
+| Stored objects | 1,100 (1,094 tensors and 6 resources) |
 
 ```bash
 printf '%s  %s\n' \
-  '1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a' \
-  'glimmer15.ninfer' | sha256sum --check
+  '0f8ab7b69ca5d00c35ab3dace9a8822ed66ce3e533b814028c28451c234cbfc6' \
+  'glimmer15-vision.ninfer' | sha256sum --check
 ```
 
-The repository also holds [`glimmer15.ninfer.conversion.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/glimmer15.ninfer.conversion.json), the
-converter's report (every object, its sources, format and method).
+The repository also holds [`glimmer15.ninfer.conversion.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/4100f4710509a898dd6334d93e4192b214dd37da/glimmer15.ninfer.conversion.json), the
+converter's report for the text model and drafter (every object, its sources, format and method); the vision
+tower was added to that file afterwards, every other object unchanged.
 
 ## Measurements
 
@@ -108,6 +117,19 @@ from the launcher's defaults, sampled at temperature 1.0 on a coding prompt:
 
 Four prompts arriving together prefill at 2.78k tok/s in all.
 
+Images, on 2026-12-24 under native Windows with the launcher's defaults (one request, 65,536 tokens of context,
+three passes, no thermal slowdown):
+
+| New image | Encode | First token |
+|---|---:|---:|
+| 640 x 480 | **0.25 s** | 0.70-0.75 s |
+| 1280 x 720 | **0.85 s** | 1.58-1.74 s |
+| 1920 x 1080 | **2.08 s** | 3.41-3.58 s |
+| 4000 x 3000 (scaled to 3.2 megapixels) | **3.24 s** | 5.46-5.59 s |
+
+An image seen before comes from the prefix cache. Having images on does not slow text requests; with several
+requests at once or without DFlash2 it takes 1,024 tokens of the context.
+
 ## Run it
 
 Build [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090), then:
@@ -122,8 +144,9 @@ OpenAI-compatible API on `http://127.0.0.1:8080/v1` with DFlash2 on. `NINFER_SPE
 context instead, and `NINFER_CONCURRENCY=4` serves four requests at once. Direct use:
 
 ```bash
-ninfer-serve models/glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
-  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
+ninfer-serve models/glimmer15-vision.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
+  --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
+  --vision --vision-residency overlay
 ```
 
 Tool calls, reasoning effort (`low` to `xhigh`) and Meta's full chat template work as in Meta's reference.
@@ -134,9 +157,10 @@ Tool calls, reasoning effort (`low` to `xhigh`) and Meta's full chat template wo
 |---|---|
 | Text model, tokenizer, template | `meta-models/Muse-Glimmer-1.5-30B-INT4` @ `a40eef960bfbb0afd41ced4ba1fc168f46d968bf` |
 | DFlash2 drafter | `meta-models/Muse-Glimmer-1.5-30B-assistant` @ `f8417c127ef82fd30337acd210ea2a89c9f9f65c` |
+| Vision tower | `meta-models/Muse-Glimmer-1.5-30B` @ `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` |
 | Recipe | `glimmer_1_5_int4` in `tools/convert/official_recipes.py` |
 
-[`artifact-manifest.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/artifact-manifest.json) has the object inventory, the converter command and both
+[`artifact-manifest.json`](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/4100f4710509a898dd6334d93e4192b214dd37da/artifact-manifest.json) has the object inventory, the converter command and the
 sources. Converting the same sources again gives the same bytes apart from the artifact's random identifier.
 
 ## Limits
@@ -145,12 +169,12 @@ sources. Converting the same sources again gives the same bytes apart from the a
 - BF16 KV is the default. The D128 attention path also supports opt-in `--kv-dtype k8i4`
   (INT8 keys and packed INT4 Hadamard-rotated values). Every layer keeps the
   whole context, though 39 of the 52 only read the last 2,048 tokens.
-- Text only, on one CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
+- Images, not video: send frames as images. An image takes up to 4,096 tokens. One CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
 
 ## License
 
 Apache License 2.0, matching Meta's [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
-checkpoints. Use is also subject to Meta's [Muse Glimmer Usage Policy](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/36da0f3a4783bcb8d763a2c7ba25631b739fd22f/USAGE_POLICY.md), which Meta ships
+checkpoints. Use is also subject to Meta's [Muse Glimmer Usage Policy](https://huggingface.co/WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090/blob/4100f4710509a898dd6334d93e4192b214dd37da/USAGE_POLICY.md), which Meta ships
 with the model.
 
 ---

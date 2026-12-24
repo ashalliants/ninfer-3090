@@ -126,6 +126,20 @@ def select_rows(
     )
 
 
+def permute_columns(source: LogicalSource, columns: torch.Tensor) -> LogicalSource:
+    """The matrix whose column ``j`` is ``source``'s column ``columns[j]``."""
+    if len(source.shape) != 2 or sorted(columns.tolist()) != list(range(source.shape[1])):
+        raise ValueError(f"{source.label}: expected a permutation of its columns")
+    k = source.shape[1]
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        rows = source.rows(first, last)[:, columns].reshape(-1)
+        return rows[begin - first * k : end - first * k]
+
+    return LogicalSource(source.shape, f"columns({source.label})", read)
+
+
 def gather_source(source: LogicalSource, indices: torch.Tensor) -> LogicalSource:
     if len(source.shape) != 2:
         raise ValueError("gather source must be a matrix")

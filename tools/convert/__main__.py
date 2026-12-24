@@ -128,7 +128,8 @@ def main(argv=None):
         action="append",
         default=[],
         metavar="NAME=PATH",
-        help="named source such as quantized, dflash, dflash2, or mtp (replaces the base MTP head)",
+        help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head), or vision "
+        "(Muse Glimmer: the full-precision checkpoint its vision tower comes from)",
     )
     parser.add_argument(
         "--components",
@@ -271,6 +272,8 @@ def main(argv=None):
             companions = {
                 key: sources[key] for key in ("dflash", "dflash2") if key in components
             }
+            if "vision" in components and "vision" in paths:
+                companions["vision"] = sources["vision"]
             if "mtp" in components and "mtp" in paths:
                 companions["mtp"] = sources["mtp"]
             # Muse Glimmer (Meta's INT4 checkpoint), NemoChonk, MiniCPM5 and Nanbeige have their own adapters; every other

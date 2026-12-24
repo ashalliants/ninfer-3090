@@ -12,14 +12,20 @@ matrix two ways:
   ``d * q - dmin`` differs from ``(q + o) * s`` only by the FP16 rounding of ``o * s`` (at most half an ulp
   of it, far below the BF16 rounding the trained values already carry); no code is re-rounded.
 
+The vision tower comes from the full-precision checkpoint (``Muse-Glimmer-1.5-30B``, ``--source vision=DIR``;
+only the shards holding ``model.vision_*`` are read) and keeps every BF16 word. It is Qwen3.5's tower with a
+different patch projection, position sampling, window attention and projector, so it takes that tower's logical
+names; two matrices have their columns reordered so that the shared encoder feeds them (``add_vision``).
+
 The DFlash2 drafter (``Muse-Glimmer-1.5-30B-assistant``) is the Qwen3-style ``DFlash2DraftModel`` the Qwen3.5
 adapter already maps (qwen3_5.draft_config / _Builder.draft).
 """
 
 from __future__ import annotations
 
+import json
 import struct
-from math import isfinite
+from math import isfinite, isqrt
 from typing import Mapping
 
 import numpy as np
@@ -27,12 +33,13 @@ import torch
 
 from .model import Model, Parameter
 from .qwen3_5 import _Builder as QwenBuilder, _f32, _fixed, _positive, draft_config
-from .resources import load_resources
-from .sources.logical import EncodedRows, LogicalSource, select_rows
+from .resources import VISION_RESOURCES, load_resources
+from .sources.logical import EncodedRows, LogicalSource, permute_columns, select_rows
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURE = "MuseGlimmerForCausalLM"
 MODEL_TYPE = "muse_glimmer_text"
+VISION_MODEL_TYPE = "muse_glimmer_vision"
 _SOURCE_ARCHITECTURES = ("MuseGlimmerForConditionalGeneration", "MuseGlimmerForCausalLM")
 GROUP = 256
 Q4K_BLOCK_BYTES = 144
@@ -86,6 +93,46 @@ def text_config(source: dict) -> dict:
             if theta != expected:
                 raise ValueError(f"text.layer_rope_theta[{i}]: {theta!r} is not {expected!r} for a {kind} layer")
     result["layer_types"] = list(layers)
+    return result
+
+
+def vision_config(source: dict, processor: dict, text: dict) -> dict:
+    """The engine's vision config from config.json and processor_config.json."""
+    raw = source.get("vision_config")
+    if not isinstance(raw, dict):
+        raise ValueError("Vision requires vision_config")
+    _fixed(raw, "model_type", VISION_MODEL_TYPE, "vision")
+    _fixed(raw, "hidden_act", "gelu", "vision")
+    _fixed(raw, "use_ij_pos_encoding", True, "vision")
+    _fixed(source, "projector_hidden_act", "gelu", "vision")
+    rope = raw.get("rope_parameters") or {}
+    _fixed(rope, "rope_type", "default", "vision")
+    result = {"model_type": VISION_MODEL_TYPE}
+    for key, field in (
+        ("depth", "num_hidden_layers"), ("hidden_size", "hidden_size"), ("intermediate_size", "intermediate_size"),
+        ("num_heads", "num_attention_heads"), ("patch_size", "patch_size"), ("temporal_patch_size", "patch_temporal"),
+        ("spatial_merge_size", "merge_size"), ("num_position_embeddings", "max_position_embeddings"),
+    ):
+        result[key] = _positive(raw.get(field), "vision." + field)
+    h, merge, side = result["hidden_size"], result["spatial_merge_size"], isqrt(result["num_position_embeddings"])
+    if h % result["num_heads"] or (h // result["num_heads"]) % 4 or side % merge:
+        raise ValueError("Vision head or position geometry is invalid")
+    if (raw.get("pos_emb_height"), raw.get("pos_emb_width")) != (side, side):
+        raise ValueError("vision: the position table must be square")
+    _fixed(source, "out_hidden_size", h * merge * merge, "vision")
+    layers = raw.get("layer_types")
+    if (
+        not isinstance(layers, list)
+        or len(layers) != result["depth"]
+        or any(kind not in ("full_attention", "window_attention") for kind in layers)
+    ):
+        raise ValueError("vision.layer_types must describe every block")
+    result["layer_types"] = list(layers)
+    result["layer_norm_eps"] = _f32(raw.get("layer_norm_eps"), "vision.layer_norm_eps")
+    result["rope_theta"] = _f32(rope.get("rope_theta"), "vision.rope_theta")
+    result["projector_hidden_size"] = _positive(source.get("projector_hidden_size"), "vision.projector_hidden_size")
+    result["projector_norm_eps"] = text["rms_norm_eps"]
+    result["max_image_tokens"] = _positive(processor["image_processor"].get("max_image_tokens"), "max_image_tokens")
     return result
 
 
@@ -237,6 +284,64 @@ class _Builder(QwenBuilder):
         self.text_vector(prefix + "ffn_output_norm", store, sp + "post_feedforward_layernorm.weight", (h,))
 
 
+def patch_columns(config: dict) -> torch.Tensor:
+    """Our patch column (channel, frame, row, column) -> the checkpoint's (frame, channel, row, column)."""
+    ps, pt = config["patch_size"], config["temporal_patch_size"]
+    theirs = torch.arange(pt * 3 * ps * ps).reshape(pt, 3, ps, ps)
+    return theirs.transpose(0, 1).reshape(-1)
+
+
+def merge_columns(config: dict) -> torch.Tensor:
+    """The merged block as its patches one after another -> the checkpoint's pixel shuffle, which interleaves them
+    (value d of patch p at ``d * merge^2 + p``)."""
+    h, block = config["hidden_size"], config["spatial_merge_size"] ** 2
+    return torch.arange(h * block).reshape(h, block).T.reshape(-1)
+
+
+def add_vision(model: Model, store: SafetensorsSource) -> None:
+    """Adds the ``vision`` component from the full-precision checkpoint's directory."""
+    text = model.config
+    processor = json.loads((store.root / "processor_config.json").read_text(encoding="utf-8"))
+    config = vision_config(store.config, processor, text)
+    # The engine reads Qwen's two preprocessor resources; Meta keeps both in one file.
+    references = {role: f"resource/vision/{role}" for role in VISION_RESOURCES}
+    for role, section in zip(VISION_RESOURCES, ("image_processor", "video_processor")):
+        value = processor[section]
+        for field, key in (("patch_size", "patch_size"), ("temporal_patch_size", "temporal_patch_size"),
+                           ("merge_size", "spatial_merge_size")):
+            _fixed(value, field, config[key], section)
+        model.resources[references[role]] = (json.dumps(value, indent=2) + "\n").encode()
+    model.components["vision"] = {"config": config, "target": "text", "resources": references}
+
+    builder = _Builder(model)
+    h, width = config["hidden_size"], config["projector_hidden_size"]
+    tower, merged = "model.vision_tower.", h * config["spatial_merge_size"] ** 2
+
+    def reordered(name, source_name, shape, columns, inputs):
+        def factory(selected, format=None):
+            if format is not None:
+                raise ValueError(f"{name}: a reordered matrix has no encoded source")
+            return permute_columns(tensor_source(selected, source_name, shape), columns)
+
+        model.add(Parameter(name, shape, factory(store), factory, inputs, "bf16", residency="vision"))
+
+    patch = 3 * config["temporal_patch_size"] * config["patch_size"] ** 2
+    reordered("vision/patch_embedding", tower + "patch_embedder.patch_embedding.weight", (h, patch),
+              patch_columns(config), ("vision/patch_input",))
+    builder.add("vision/position_embedding", store, tower + "patch_embedder.position_embedding_table.weight",
+                (config["num_position_embeddings"], h))
+    for role, field in (("pre_norm", "ln_pre"), ("merger/norm", "ln_post")):
+        for kind in ("weight", "bias"):
+            builder.add(f"vision/{role}_{kind}", store, f"{tower}{field}.{kind}", (h,))
+    builder.vision_layers(store, config, tower + "layers.", fused=False, mlp="fc")
+    reordered("vision/merger/fc1", "model.vision_adapter.fc1.weight", (width, merged), merge_columns(config),
+              ("vision/merger/input",))
+    builder.add("vision/merger/fc2", store, "model.vision_adapter.fc2.weight", (width, width),
+                inputs=("vision/merger/activation",))
+    builder.add("vision/merger/projection", store, "model.vision_projection.weight", (text["hidden_size"], width),
+                inputs=("vision/merger/projection_input",))
+
+
 def build_model(
     base: SafetensorsSource,
     *,
@@ -245,8 +350,10 @@ def build_model(
     resource_overrides: Mapping[str, str | Path] | None = None,
 ) -> Model:
     selected = set(components)
-    if "text" not in selected or selected - {"text", "dflash2"}:
-        raise ValueError("Muse Glimmer takes the text component and optionally dflash2")
+    if "text" not in selected or selected - {"text", "vision", "dflash2"}:
+        raise ValueError("Muse Glimmer takes the text component and optionally vision and dflash2")
+    if "vision" in selected and "vision" not in (companions or {}):
+        raise ValueError("vision requires --source vision=DIR, the full-precision Muse-Glimmer-1.5-30B checkpoint")
     companions = {} if companions is None else companions
     config = text_config(base.config)
     records = {"text": {"config": config}}
@@ -275,6 +382,8 @@ def build_model(
         if cfg["dflash_config"]["selector_top_k"] > count:
             raise ValueError("DFlash2 selector_top_k exceeds public token domain")
         builder.draft(companions["dflash2"], cfg, config, "dflash2")
+    if "vision" in selected:
+        add_vision(model, companions["vision"])
     return model
 
 

@@ -1094,7 +1094,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
     out.capacity = out.general_capacity;
     if (plan.features.vision) {
-        const std::uint32_t merged = vision_item_token_bound(plan.capacity, plan.features);
+        const std::uint32_t merged = vision_item_token_bound(
+            plan.capacity, *parameters.model.config().vision, plan.features);
         if (plan.features.overlay_vision()) {
             // The encode workspace lives inside each borrowed window; this workspace only stages the
             // one visual column a multimodal MTP bridge composes outside a prefill chunk.
@@ -1611,16 +1612,18 @@ std::size_t stage_feature_layer_count(const SequencePlanImpl& plan, std::size_t 
                       [&](std::uint32_t layer) { return layer >= begin && layer < end; }));
 }
 
-std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::LoadOptions& features) {
+std::uint32_t vision_item_token_bound(std::uint32_t capacity, const VisionConfig& vision,
+                                      const models::LoadOptions& features) {
     // Zero means "no caller-imposed bound", the same meaning FrontendOptions gives it (its
     // bound_merged_tokens helper returns without clamping). Treating it as one token instead sized
     // the Vision workspace for a single merged token, after which request planning rejected every
     // ordinary image.
-    const std::uint32_t requested = features.vision_max_merged_tokens == 0
+    const std::uint64_t requested = features.vision_max_merged_tokens == 0
                                         ? kMaximumVisionItemTokens
                                         : features.vision_max_merged_tokens;
     return static_cast<std::uint32_t>(
-        std::min<std::uint64_t>({capacity, kMaximumVisionItemTokens, requested}));
+        std::min<std::uint64_t>(
+            {capacity, kMaximumVisionItemTokens, vision.max_item_tokens, requested}));
 }
 
 std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
