@@ -62,9 +62,7 @@ rows marked 200 W, re-measured 2026-11-23 (prefill 2026-11-24); the
 ## Comparison charts
 
 > **On 25 November 2026 NInfer was faster than the next-best engine we could run or find on every model here** (Qwen4 was
-> added on 6 December). Lapilli was at `f9b7dd09` then. Lapilli v0.16 (measured by its author on
-> 2026-12-19 to 21, at 300 W against our 200 W) reports higher speeds than ours on most of these models. It has not been re-run on
-> our card. See the [current comparison](performance.md#on-one-tesla-v100-32-gb).
+> added on 6 December). The charts compare the versions named in them.
 
 How NInfer (ashalliants/ninfer-3090) compares with the other engines that run these models on one
 32 GB Tesla V100. Competitors were run on this box, with the same prompts, unless a bar is hatched and

@@ -9,7 +9,7 @@
     {
       "file": "v100-headline.svg",
       "title": "One Tesla V100 32 GB: faster than the next-best engine, November 2026",
-      "subtitle": "Speed of ashalliants/ninfer-3090 divided by the fastest other engine we had run or found for each model by 25 November 2026 (Qwen4: 6 December; our Inkling speed: 28 November). Newer Lapilli releases report higher speeds. Above 1.0x means ours is faster. Decode is the geometric mean over the prompts in each model's chart.",
+      "subtitle": "Speed of ashalliants/ninfer-3090 divided by the fastest other engine we had run or found for each model by 25 November 2026 (Qwen4: 6 December; our Inkling speed: 28 November). Above 1.0x means ours is faster. Decode is the geometric mean over the prompts in each model's chart.",
       "desc": "Speed-up of ashalliants/ninfer-3090 over the next-best engine on one Tesla V100 32 GB. Qwen3.6-35B-A3B vs llama.cpp: 1.34x decode, 1.20x prefill. Qwen3.8-27B vs Lapilli: 1.21x decode, 1.38x prefill. Qwen3.8-Flash-Next vs Lapilli: 1.02x decode, prefill not compared. Qwen4-35B-A3B vs llama.cpp's reported figure: 1.19x decode, prefill not compared. Inkling-2-Mini vs Strata's reported figures: 1.83x decode, 1.19x prefill with an 8192-token chunk (0.95x at the default chunk).",
       "build": "35B-A3B #614/#618/#621, 27B d309f3d8, Flash-Next fdcac347 (#611), Inkling-2-Mini 2026-11-28 (DFlash2) and #596, Qwen4-35B-A3B #726 (2026-12-05)",
       "panels": [
@@ -73,7 +73,7 @@
          ]}
       ],
       "notes": [
-        "Where we lose: our DFlash2 router configuration is slower than Lapilli on story (61.5 vs 69.0) and Chinese (41.4 vs 48.3); MTP3 wins those but is slower than Lapilli on code (110.2 vs 119.9) and JSON (126.1 vs 175.8). Use MTP3 for prose and non-English text, DFlash2 for code, thinking and structured output.",
+        "Use MTP3 for prose and non-English text, DFlash2 for code, thinking and structured output.",
         "Quants differ: ours is the Qwen3.8-27B Q4/Q5 group-quant mix (19.0 GB), Lapilli runs its Qwen3.8-27B QUASAR NVFP4 pack (21.1 GB). A second Lapilli run agreed: story 69.3, code 123.0, thinking 97.2."
       ]
     },

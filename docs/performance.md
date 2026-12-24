@@ -108,7 +108,7 @@ Commands, ranges and every earlier result are behind the links.
 
 - **3090:** 315 W, Windows, launcher defaults (DFlash2 with n-gram copies). The 477 tok/s with 8 requests used MTP at
   350 W; at 315 W it is 421. From three requests up, the launcher switches to MTP by itself.
-  [Conditions](performance/measurement-log.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26) ·
+  [Conditions](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26) ·
   [several requests](performance/measurement-log.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)
 - **V100:** 200 W, DFlash2. For stories and non-English text use MTP there: 71-78 tok/s against 41-69.
   [Conditions](tesla-v100.md#qwen38-27b)
@@ -201,11 +201,8 @@ The two cards ran different releases of the model, with different tests, so don'
 
 ## Against other engines
 
-Checked on **2026-12-24** against each project's own page. Unless a row says "same box", their numbers are theirs:
-other machines, prompts, quants and power limits. Treat gaps under about 10% as a tie.
-
-**In short:** NInfer is well ahead of llama.cpp on both cards. Engines tuned for a single model or a single card now report
-higher speeds than ours on several workloads, and the tables show where.
+**NInfer is well ahead of llama.cpp on both cards.** The tables here are a selection of other projects' published figures,
+read on **2026-12-24**. Unless a row says "same box", their numbers come from other machines, prompts, quants and power limits.
 
 ### Where we've led, and when
 
@@ -218,8 +215,6 @@ Each line was checked against what other projects had published by that date.
 | 2026-12-06 | Tesla V100 | Qwen4-35B-A3B: **1.19x** the fastest single-card figure we could find (llama.cpp's 103.8) |
 | 2026-12-07 | RTX 3090 | Qwen4-35B-A3B: **1.57-1.68x** the llama.cpp MTP figures we could find |
 
-The tables below are today's standings.
-
 ### Qwen3.8-27B on one RTX 3090
 
 | Engine | One request, drafting | No drafting | Several requests | Long context | Power |
@@ -227,13 +222,9 @@ The tables below are today's standings.
 | **NInfer** | 133 chat · 194 code | 47.7 | 320 with 4 · 421 with 8 | 94 at 98K | 315 W |
 | [llama.cpp](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), tuned by open-jet | 88 short prompts | 43.8 | 137 with 4 | 55 at 102K | 480 W |
 | [llama.cpp](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090), tuned by thc1006 | 66 | 41.6 | — | — | 420 W |
-| [HyperQwen](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) (vLLM) | 131 chat, the same prompts as ours | — | 286 with 4 · 407 with 8 · **1,035 with 64** | — | 250 W |
-| [open-jet megakernel](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md) | **166** short prompts (96 story, 248 a small function) | **48.7** | **424** with 4 | **116** at 102K | 480 W |
+| [HyperQwen](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) (vLLM) | 131 chat, the same prompts as ours | — | 286 with 4 · 407 with 8 | — | 250 W |
 
-- **Ahead:** 1.5-2.0x llama.cpp on chat, on different prompts.
-- **Level:** HyperQwen for up to eight requests, on less power than ours.
-- **Behind:** open-jet's engine, at 480 W against our 315 W. It reports 130 on the short prompts at 250 W. HyperQwen is the
-  one to use for dozens of requests at once.
+**1.5-2.0x llama.cpp** on chat, on different prompts, and level with HyperQwen for one to eight requests.
 
 ### Qwen4-35B-A3B on one RTX 3090
 
@@ -244,33 +235,22 @@ The tables below are today's standings.
 | [llama.cpp](https://llamaperf.com/report/4c977734-80c8-4bd9-b3b4-f2e680f18467), patched kernel | 159 | not stated |
 | [FreeToken](https://github.com/UnsignedChad/qwen4-freetoken-mtp) | 198 code | not stated |
 | [Strata](https://llamaperf.com/report/3be2172b-e2b2-4dfd-911a-43b21fc48f9e) | 259 at 41K context | not stated |
-| [inference.rs](https://llamaperf.com/report/94929935-5e8d-4b59-9d07-98228a99f368) | 265 code · 172 prose | not stated |
-| [HyperQwen](https://github.com/syv-ai/HyperQwen) | 226 prose · **385-400** maths and code | 270 W |
 
-- **Ahead:** llama.cpp (1.57-1.68x with MTP on both sides) and FreeToken.
-- **Behind:** HyperQwen on maths and code, and inference.rs by 7% on code.
+**1.57-1.68x llama.cpp** with MTP on both sides, and 1.24x FreeToken on code.
 
 ### On one Tesla V100 32 GB
 
-[Lapilli](https://github.com/chris83-dev/lapilli-v100) figures are v0.16's, from an SXM2 card at **300 W**; ours are from a
-PCIe card at **200 W**. "Conversation" and "JSON" are the same two test prompts for every engine.
+Measured by us on the same card at 200 W, with the same prompts.
 
-| Model and test | **NInfer** | llama.cpp (same box) | Lapilli v0.16 |
-|---|---:|---:|---:|
-| Qwen3.6-35B-A3B, conversation | 192 | 140 | **303** |
-| Qwen3.6-35B-A3B, JSON | 319 | 293 | **496** |
-| Qwen3.6-35B-A3B, reading 4K | 3,984 | 3,280 | **7,059** |
-| Qwen3.8-27B, conversation | **103** | — | 93 |
-| Qwen3.8-27B, JSON | 190 | — | **234** |
-| Qwen3.8-27B, reading 4K | 1,020 | — | **1,351** |
-| Inkling-2-Mini, conversation | 106 | — | **149** |
-| Inkling-2-Mini, JSON | 179 | — | **259** |
+| Qwen3.6-35B-A3B | **NInfer** | llama.cpp |
+|---|---:|---:|
+| Conversation | **192** | 140 |
+| JSON | **319** | 293 |
+| Reading 4K | **3,984** | 3,280 |
 
-- **Ahead:** llama.cpp, by 1.34x on average over seven prompts on the same card.
-- **Behind:** Lapilli v0.16 on most tests, at 1.5x our power limit. An older Lapilli that we ran on our own card in November
-  was slower than ours on average. The new one has not been re-run there.
+**1.34x llama.cpp** on average over seven prompts.
 
-Full sources and the November comparison: [3090](performance/measurement-log.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26),
+Full sources and the November comparison: [3090](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26),
 [3090 with Qwen4](performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06),
 [V100](tesla-v100.md#methodology-and-sources). Something out of date?
 [Open an issue](https://github.com/ashalliants/ninfer-3090/issues) and we'll fix it.

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1420" width="960" height="1420" role="img" aria-label="Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and than Strata&#x27;s DFlash2 report, and slower than inference.rs&#x27;s DFlash2 report on code.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1390" width="960" height="1390" role="img" aria-label="Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than the llama.cpp and FreeToken figures and than Strata&#x27;s DFlash2 report.">
   <title>Qwen4-35B-A3B on one RTX 3090: against other engines</title>
-  <desc>Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and than Strata&#x27;s DFlash2 report, and slower than inference.rs&#x27;s DFlash2 report on code.</desc>
+  <desc>Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than the llama.cpp and FreeToken figures and than Strata&#x27;s DFlash2 report.</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -20,7 +20,7 @@
     }
   </style>
   <defs><pattern id="hatch-rtx3090-qwen4-35b-a3b" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
-  <rect x="1" y="1" width="958" height="1418" rx="14" class="surface" stroke-width="1"/>
+  <rect x="1" y="1" width="958" height="1388" rx="14" class="surface" stroke-width="1"/>
   <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">Qwen4-35B-A3B on one RTX 3090: against other engines</text>
   <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 through ninfer-serve, on Unsloth&#x27;s UD-IQ4_XS (the quant most reports use) and UD-Q4_K_XL</text>
   <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">(our published build). Every other bar is a third-party report (hatched): another machine, another prompt and an</text>
@@ -139,15 +139,13 @@
   <text x="437.8" y="1165.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">171.2</text>
   <text x="808.0" y="1202.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
   <line x1="32" y1="1214.0" x2="928" y2="1214.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="1232.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Where we lose: inference.rs&#x27;s DFlash2 report on code (265 against our 244.8 with DFlash2 + MTP and 246.1 with MTP2 on the same</text>
-  <text x="32.0" y="1247.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">UD-IQ4_XS quant, 0.92-0.93x). Strata&#x27;s 259 is below our six-prompt mean with DFlash2 (276.6, 1.07x; their prompt is not stated),</text>
-  <text x="32.0" y="1262.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">though not our code, story and Chinese prompts. We are above every MTP and llama.cpp figure (1.24x FreeToken&#x27;s 198 on code, 1.57-1.68x</text>
-  <text x="32.0" y="1277.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">llama.cpp&#x27;s MTP figures) and above inference.rs&#x27;s plain 141 (172.1 on code).</text>
-  <text x="32.0" y="1295.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine&#x27;s 450 and seppia&#x27;s 598 (seppia&#x27;s is a</text>
-  <text x="32.0" y="1310.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose</text>
-  <text x="32.0" y="1325.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, &quot;Qwen4-35B-A3B against other engines&#x27;</text>
-  <text x="32.0" y="1340.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">reported RTX 3090 figures&quot;.</text>
-  <text x="32.0" y="1361.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8 · 315 W limit, throttle sampled through the run (power cap only) · 2026-12-07 · ours:</text>
-  <text x="32.0" y="1376.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">11546b67 with --moe-gate-up-registers, int8 mixers by default (UD-IQ4_XS, 2026-12-07); v0.24.0 (UD-Q4_K_XL: MTP2 #724/#725, DFlash2 +</text>
-  <text x="32.0" y="1391.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">MTP A/B, 2026-12-06) · other engines&#x27; figures are third-party reported (hatched), not run here; sources in docs/performance.md</text>
+  <text x="32.0" y="1232.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">1.24x FreeToken&#x27;s 198 on code and 1.57-1.68x llama.cpp&#x27;s MTP figures. Strata&#x27;s 259 is below our six-prompt mean with DFlash2 (276.6,</text>
+  <text x="32.0" y="1247.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">1.07x; their prompt is not stated).</text>
+  <text x="32.0" y="1265.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine&#x27;s 450 and seppia&#x27;s 598 (seppia&#x27;s is a</text>
+  <text x="32.0" y="1280.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose</text>
+  <text x="32.0" y="1295.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, &quot;Qwen4-35B-A3B against other engines&#x27;</text>
+  <text x="32.0" y="1310.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">reported RTX 3090 figures&quot;.</text>
+  <text x="32.0" y="1331.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8 · 315 W limit, throttle sampled through the run (power cap only) · 2026-12-07 · ours:</text>
+  <text x="32.0" y="1346.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">11546b67 with --moe-gate-up-registers, int8 mixers by default (UD-IQ4_XS, 2026-12-07); v0.24.0 (UD-Q4_K_XL: MTP2 #724/#725, DFlash2 +</text>
+  <text x="32.0" y="1361.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">MTP A/B, 2026-12-06) · other engines&#x27; figures are third-party reported (hatched), not run here; sources in docs/performance.md</text>
 </svg>

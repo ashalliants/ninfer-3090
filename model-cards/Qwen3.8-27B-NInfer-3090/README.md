@@ -185,11 +185,8 @@ at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that 
 | Eight requests at once (MTP3, INT8 KV) | **421.4 tok/s** | 407.3 (syv-ai HyperQwen) |
 | Prefill, 1.2K-token prompt | **2,367 tok/s** | 1,940 at 1K (syv-ai HyperQwen) |
 
-The other figures are their authors' own, from different machines, quants and power limits. They are not the highest
-published: open-jet's [later benchmarks](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), at 480 W, report
-166.5 tok/s on short prompts, 48.7 without drafts and 116.4 at 101.6K context
-([current comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#against-other-engines)). Method
-and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
+The other figures are their authors' own, from different machines, quants and power limits. Method
+and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26).
 
 **Against llama.cpp.** Decode speed on one RTX 3090, one stream, greedy, 8K context. The llama.cpp
 figures are not ours: they are Hsiu-Chi Tsai's

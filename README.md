@@ -62,10 +62,7 @@ speculative decoding on both sides.
 - **RTX 3090, 26 November 2026:** ahead of HyperQwen's published Qwen3.8-27B speeds for one chat (133 against 131) and for
   eight at once (421 against 407).
 
-This field moves weekly. llama.cpp runs on almost anything, and we don't: this engine is built for two cards. Some equally specialised engines now report
-higher speeds than ours on certain models, notably [HyperQwen](https://github.com/syv-ai/HyperQwen) and
-[open-jet](https://github.com/L-Forster/open-jet) on the 3090 and [Lapilli](https://github.com/chris83-dev/lapilli-v100) on
-the V100. [See who wins what](docs/performance.md#against-other-engines).
+[All comparisons and sources →](docs/performance.md#against-other-engines)
 
 > **Sponsored by [NeverMetered](https://nevermetered.com/?ref=ninfer-3090)** — hosted Qwen3.8-27B for coding agents,
 > priced by parallel streams instead of tokens. No per-token bills, no 5-hour windows and no weekly

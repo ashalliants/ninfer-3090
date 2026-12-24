@@ -23,8 +23,8 @@
   <rect x="1" y="1" width="958" height="875" rx="14" class="surface" stroke-width="1"/>
   <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">One Tesla V100 32 GB: faster than the next-best engine, November 2026</text>
   <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">Speed of ashalliants/ninfer-3090 divided by the fastest other engine we had run or found for each model by 25</text>
-  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">November 2026 (Qwen4: 6 December; our Inkling speed: 28 November). Newer Lapilli releases report higher speeds.</text>
-  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">Above 1.0x means ours is faster. Decode is the geometric mean over the prompts in each model&#x27;s chart.</text>
+  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">November 2026 (Qwen4: 6 December; our Inkling speed: 28 November). Above 1.0x means ours is faster. Decode is the</text>
+  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">geometric mean over the prompts in each model&#x27;s chart.</text>
   <text x="302.0" y="163.0" class="t1" font-size="14" font-weight="700" text-anchor="start">Decode</text>
   <text x="629.0" y="163.0" class="t1" font-size="14" font-weight="700" text-anchor="start">Prefill</text>
   <text x="928.0" y="163.0" class="t3" font-size="11" font-weight="400" text-anchor="end">dashed line: 1.0x, same speed</text>

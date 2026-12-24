@@ -46,7 +46,7 @@ and video. The RTX 3090 has not been run with it.
 - **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
   code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
   Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story. Over the five prompts, DFlash2 + MTP
-  averages 1.19x the fastest single-card figure reported for this model on a V100 32 GB (llama.cpp, 103.8 tok/s).
+  averages 1.19x the fastest single-card figure we could find for this model on a V100 32 GB on 2026-12-06 (llama.cpp, 103.8 tok/s).
   When the answer repeats text the request holds, such as returning an edited file, n-gram copies take it to
   **345.6 tok/s** (greedy).
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K

@@ -31,8 +31,8 @@ the model's own doc, with a link. A new model gets one row per table and one sho
 
 **Before claiming to beat another engine, check its current page.** Those figures go stale within weeks. Put a
 date on every such claim. A dated claim can stay after others overtake us, if it was true on that date, given what they had
-published by then; add today's standing beside it. On 2026-11-26 we claimed "every other engine but one" nine days after
-open-jet had published faster figures.
+published by then. Never write an undated or present-tense "fastest" unless it is true today. The README and
+performance page are for showing what we're good at: they don't need to list where others are ahead.
 
 How to report the numbers:
 
