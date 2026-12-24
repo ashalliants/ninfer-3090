@@ -381,7 +381,7 @@ topology class on the 27B, which reserves about 64 MiB more per lane.
 
 ### N-gram copy drafting
 
-MiniCPM5 can copy from its prompt or committed output with the target model alone.
+On a Tesla V100, MiniCPM5 can copy from its prompt or committed output with the target model alone.
 Leave `--spec` unset and choose a window of 2 to 7 drafts. For example, use a
 prompt file containing source text and an instruction to edit it.
 

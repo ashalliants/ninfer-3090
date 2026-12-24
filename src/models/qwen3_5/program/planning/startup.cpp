@@ -1274,7 +1274,7 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                 options.max_context <= options.speculative.ngram_draft_tokens ||
                 !lookup_cache(options.kv_cache) ||
                 !options.kv_layers.empty() || options.max_context > 8192) {
-                throw std::invalid_argument("standalone lookup requires MiniCPM5 generation, one "
+                throw std::invalid_argument("standalone lookup requires a Tesla V100 build, MiniCPM5 generation, one "
                                             "lane, K8I4, max context <=8192 and 2..7 drafts");
             }
         } else if (options.speculative.backend != SpeculativeBackend::DFlash2 &&

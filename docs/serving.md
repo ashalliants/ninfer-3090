@@ -192,7 +192,7 @@ different from the Qwen3.5 models:
   768 x 1024 photo with a 2418 x 2192 one fit, a 4000 x 3000 photo with a 1795 x 2397 one did not. This is the mode for a 32 GB Windows machine: full
   residency pins every expert in one allocation (about 17 GiB for Qwen4-35B-A3B with its tower), which
   Windows can refuse even with more RAM free; startup then stops naming `--partial-ram-residency` (#764).
-- **MiniCPM5 prompt lookup** uses `--max-concurrency 1 --kv-dtype k8i4 --max-context 8192
+- **MiniCPM5 prompt lookup** (Tesla V100 only) uses `--max-concurrency 1 --kv-dtype k8i4 --max-context 8192
   --ngram-draft-tokens 3` without `--spec`. Greedy requests with a matching passage
   can copy from their own history. See [lookup conditions](cli.md#n-gram-copy-drafting).
 - **DSpark speculation** (Inkling-2, `--spec dspark [--draft-tokens N] [--draft-min-p P] [--dspark-adaptive on|off]`):
