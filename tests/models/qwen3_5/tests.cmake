@@ -281,6 +281,10 @@ ninfer_add_test(ninfer_qwen3_5_wide_batch_real_test
 ninfer_add_test(ninfer_qwen3_5_ngram_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_ngram_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
+# The same copies beside MTP, which drafts and verifies through its own round code.
+ninfer_test_command(ninfer_qwen3_5_ngram_real_command ninfer_qwen3_5_ngram_real_test)
+add_test(NAME ninfer_qwen3_5_mtp_ngram_real_test
+  COMMAND ${ninfer_qwen3_5_ngram_real_command} mtp)
 
 # Token log-probabilities under ordinary, MTP and DFlash2 + n-gram decoding: one aligned entry per
 # generated token, greedy tokens equal their own top alternative (which ties each speculative verify
@@ -457,6 +461,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_mtp_batch_window_eager_real_test
   ninfer_qwen3_5_wide_batch_real_test
   ninfer_qwen3_5_ngram_real_test
+  ninfer_qwen3_5_mtp_ngram_real_test
   ninfer_qwen3_5_logprobs_real_test
   ninfer_qwen3_5_context_rows_real_test
   ninfer_qwen3_5_dflash_prefill_real_test

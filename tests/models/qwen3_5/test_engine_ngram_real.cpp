@@ -1,4 +1,4 @@
-// N-gram copy rounds beside DFlash2 on the real artifact (step 3, PRs 3.3 and 3.4).
+// N-gram copy rounds beside DFlash2 or MTP on the real artifact.
 //
 //   copy        "return this file exactly": with the file in the prompt, and only as a `cat -n`
 //               numbered tool result (so only its de-numbered source can match), the output equals
@@ -22,7 +22,8 @@
 //               paused while copying and resumed from its snapshot, and again without Host memory
 //               by replay, and both outputs still equal non-speculative greedy output
 //
-// Arguments: [kv-dtype (default rk4v4)].
+// Arguments: [mtp] [kv-dtype (default rk4v4)]. `mtp` drafts with MTP instead of DFlash2 and runs the
+// one-lane cases only: MTP copies need one lane.
 #include "ninfer/kv_format.h"
 #include "ninfer/engine.h"
 
@@ -117,8 +118,9 @@ ninfer::RequestOptions greedy(std::uint32_t tokens, bool reuse = false) {
     return options;
 }
 
-ninfer::EngineOptions engine_options(const char* artifact, ninfer::KvCacheStorage kv, bool ngram,
-                                     bool graph, std::uint32_t lanes = 1,
+// `backend` drafts beside the copies; None decodes without speculation, for the reference outputs.
+ninfer::EngineOptions engine_options(const char* artifact, ninfer::KvCacheStorage kv,
+                                     ninfer::SpeculativeBackend backend, bool graph, std::uint32_t lanes = 1,
                                      std::uint32_t capacity = 8192) {
     ninfer::EngineOptions options;
     options.artifact_path   = artifact;
@@ -128,9 +130,9 @@ ninfer::EngineOptions engine_options(const char* artifact, ninfer::KvCacheStorag
     options.max_concurrency = lanes;
     options.kv_cache        = kv;
     options.use_cuda_graph  = graph;
-    if (ngram) {
-        options.speculative.backend            = ninfer::SpeculativeBackend::DFlash2;
-        options.speculative.draft_tokens       = 7;
+    if (backend != ninfer::SpeculativeBackend::None) {
+        options.speculative.backend            = backend;
+        options.speculative.draft_tokens       = backend == ninfer::SpeculativeBackend::Mtp ? 3 : 7;
         options.speculative.proposal_head      = ninfer::ProposalHead::Optimized;
         options.speculative.ngram_draft_tokens = 15;
     }
@@ -236,7 +238,7 @@ struct Reference {
 };
 
 Reference reference_outputs(const char* artifact, ninfer::KvCacheStorage kv, std::uint32_t budget) {
-    ninfer::Engine engine(engine_options(artifact, kv, false, true));
+    ninfer::Engine engine(engine_options(artifact, kv, ninfer::SpeculativeBackend::None, true));
     Reference reference;
     reference.plain = engine.generate(engine.prepare(copy_prompt(false)), greedy(budget))
                           .generated_token_ids;
@@ -341,7 +343,8 @@ void check_restore(ninfer::Engine& engine, std::uint32_t budget) {
 // The same follow-up after an Engine restart: the first Engine writes the session to the context
 // store at shutdown and a second restores it at start-up. The restored request builds its copy index
 // from its own prompt as any other does, copies again and matches the turn prefilled from scratch.
-void check_store_restore(const char* artifact, ninfer::KvCacheStorage kv, std::uint32_t budget) {
+void check_store_restore(const char* artifact, ninfer::KvCacheStorage kv,
+                         ninfer::SpeculativeBackend backend, std::uint32_t budget) {
     const std::filesystem::path directory =
         std::filesystem::temp_directory_path() / "ninfer-ngram-store-real";
     std::filesystem::remove_all(directory);
@@ -352,7 +355,7 @@ void check_store_restore(const char* artifact, ninfer::KvCacheStorage kv, std::u
             std::filesystem::remove_all(path, ignored);
         }
     } const cleanup{directory};
-    auto options = engine_options(artifact, kv, true, true);
+    auto options = engine_options(artifact, kv, backend, true);
     options.context_cache.host_capacity_bytes = std::size_t{1} << 30U;
     options.context_store.directory           = directory;
     options.context_store.idle_persist        = std::chrono::seconds(0);
@@ -442,7 +445,8 @@ bool varied(const std::vector<ninfer::TokenId>& tokens) {
 
 void check_lanes(const char* artifact, ninfer::KvCacheStorage kv, const Reference& reference,
                  std::uint32_t budget) {
-    ninfer::Engine engine(engine_options(artifact, kv, true, true, 2));
+    ninfer::Engine engine(
+        engine_options(artifact, kv, ninfer::SpeculativeBackend::DFlash2, true, 2));
     const auto before  = engine.runtime_stats();
     const auto results = run_pair(engine, copy_prompt(false), free_prompt(), {budget, budget});
     const auto after   = engine.runtime_stats();
@@ -476,7 +480,8 @@ void check_preemption(const char* artifact, ninfer::KvCacheStorage kv, const Ref
     constexpr std::uint32_t kBudget   = 1024;
     require(reference.plain.size() < kBudget && reference.numbered.size() < kBudget,
             "the reference copies do not fit the preemption budget");
-    auto options = engine_options(artifact, kv, true, true, 2, kCapacity);
+    auto options =
+        engine_options(artifact, kv, ninfer::SpeculativeBackend::DFlash2, true, 2, kCapacity);
     if (!snapshot) {
         options.context_cache.enabled             = false;
         options.context_cache.device_state_slots  = 0;
@@ -517,7 +522,8 @@ void check_minicpm_lookup(const char* artifact) {
         throw std::runtime_error("MiniCPM5 lookup requires K8I4");
     } else {
         constexpr std::uint32_t budget = 192;
-        auto options = engine_options(artifact, Storage::Int8KeyInt4Value, false, true);
+        auto options = engine_options(artifact, Storage::Int8KeyInt4Value,
+                                      ninfer::SpeculativeBackend::None, true);
         options.prefill_chunk = 256;
         // A rejected JSON copy exposes changes to the attention split at short contexts.
         const auto json = [](ninfer::Engine& engine) {
@@ -588,13 +594,17 @@ int main(int argc, char** argv) {
             check_minicpm_lookup(artifact);
             return 0;
         }
-        const auto kv = ninfer::parse_kv_format(argc > 1 ? argv[1] : "rk4v4");
+        const bool mtp     = argc > 1 && std::string(argv[1]) == "mtp";
+        const int arg      = mtp ? 2 : 1;
+        const auto backend =
+            mtp ? ninfer::SpeculativeBackend::Mtp : ninfer::SpeculativeBackend::DFlash2;
+        const auto kv      = ninfer::parse_kv_format(argc > arg ? argv[arg] : "rk4v4");
         constexpr std::uint32_t kBudget = 1536;
         const Reference reference       = reference_outputs(artifact, kv, kBudget);
         require(reference.plain.size() > 400 && reference.numbered.size() > 400,
                 "the non-speculative reference did not copy the file");
         for (const bool graph : {true, false}) {
-            ninfer::Engine engine(engine_options(artifact, kv, true, graph));
+            ninfer::Engine engine(engine_options(artifact, kv, backend, graph));
             check_copies(engine, reference, kBudget, graph ? "graphs" : "eager");
             if (graph) {
                 check_lifecycle(engine, reference, kBudget,
@@ -603,10 +613,12 @@ int main(int argc, char** argv) {
                 check_restore(engine, kBudget);
             }
         }
-        check_store_restore(artifact, kv, kBudget);
-        check_lanes(artifact, kv, reference, kBudget);
-        check_preemption(artifact, kv, reference, true);
-        check_preemption(artifact, kv, reference, false);
+        check_store_restore(artifact, kv, backend, kBudget);
+        if (!mtp) {
+            check_lanes(artifact, kv, reference, kBudget);
+            check_preemption(artifact, kv, reference, true);
+            check_preemption(artifact, kv, reference, false);
+        }
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
