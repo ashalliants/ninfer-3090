@@ -1,4 +1,5 @@
 #include "context_cost_measure.h"
+#include "model_context_fixture.h"
 
 #include <algorithm>
 #include <cmath>
@@ -169,6 +170,10 @@ int main() {
                           separated_scale_fit.quantized_coefficients[1] != 0 &&
                           separated_scale_fit.quantized_coefficients[2] != 0,
                       "transfer roofline search lost a coefficient across separated scales");
+
+    // The calibration prices the route the server takes on this card (#871).
+    failures += check(cost::MeasurementOptions{}.prefill_cublas == ninfer::EngineOptions{}.prefill_cublas,
+                      "the calibrator's cuBLAS prefill default differs from the Engine's");
 
     return failures == 0 ? 0 : 1;
 }
