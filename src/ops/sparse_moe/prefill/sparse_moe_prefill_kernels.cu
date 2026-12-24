@@ -26,10 +26,23 @@ namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kHidden       = 2048;
+// The scan/count expert dimension stays padded to 256 for every routing profile: experts past
+// the routed count simply never receive an assignment (selection masks them out).
 constexpr int kExperts      = 256;
-constexpr int kRouterRows   = 257;
-constexpr int kTopK         = 8;
 constexpr int kIntermediate = 512;
+
+// The kernel-side routing descriptor for one launch (uniform across every warp).
+inline SparseMoeRouteParams route_params(const SparseMoeWeights& weights) {
+    return {weights.experts,
+            weights.sigmoid_routing
+                ? static_cast<const float*>(weights.router_bias.data)
+                : nullptr,
+            weights.routed_scale, weights.sigmoid_routing, weights.shared_gated};
+}
+
+inline int router_rows(const SparseMoeWeights& weights) {
+    return weights.experts + (weights.shared_gated ? 1 : 0);
+}
 
 constexpr int kRouterBM      = 16;
 constexpr int kRouterBN      = 64;
@@ -40,7 +53,7 @@ constexpr int kRouterThreads = 32 * kRouterWarps;
 
 __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
-    float* __restrict__ scores, int tokens) {
+    float* __restrict__ scores, int tokens, int router_rows_in, int score_rows_in) {
     __shared__ __align__(16) __nv_bfloat16 Ws[kRouterStages][kRouterBM * kRouterBK];
     __shared__ __align__(16) __nv_bfloat16 Xs[kRouterStages][kRouterBN * kRouterBK];
 
@@ -60,9 +73,9 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
             const int rr    = row0 + row;
             auto* dst       = &Ws[stage][row * kRouterBK + gemm_swz64(row, k8 * 8)];
             const auto* src = weight +
-                              static_cast<std::int64_t>(rr < kRouterRows ? rr : 0) * kHidden + k0 +
+                              static_cast<std::int64_t>(rr < router_rows_in ? rr : 0) * kHidden + k0 +
                               k8 * 8;
-            cp_async_zfill<16, Cache::cg>(dst, src, rr < kRouterRows ? 16 : 0);
+            cp_async_zfill<16, Cache::cg>(dst, src, rr < router_rows_in ? 16 : 0);
         }
         for (int item = tid; item < kRouterBN * (kRouterBK / 8); item += kRouterThreads) {
             const int col = item / (kRouterBK / 8);
@@ -122,28 +135,31 @@ __global__ __launch_bounds__(kRouterThreads, 2) void sparse_moe_prefill_router_m
     const int r1  = r0 + 8;
     const int c0  = token0 + warp * 8 + 2 * lid;
     const int c1  = c0 + 1;
-    if (r0 < kRouterRows && c0 < tokens) {
-        scores[static_cast<std::int64_t>(c0) * kSparseMoeRouterScoreRows + r0] = acc[0];
+    if (r0 < router_rows_in && c0 < tokens) {
+        scores[static_cast<std::int64_t>(c0) * score_rows_in + r0] = acc[0];
     }
-    if (r0 < kRouterRows && c1 < tokens) {
-        scores[static_cast<std::int64_t>(c1) * kSparseMoeRouterScoreRows + r0] = acc[1];
+    if (r0 < router_rows_in && c1 < tokens) {
+        scores[static_cast<std::int64_t>(c1) * score_rows_in + r0] = acc[1];
     }
-    if (r1 < kRouterRows && c0 < tokens) {
-        scores[static_cast<std::int64_t>(c0) * kSparseMoeRouterScoreRows + r1] = acc[2];
+    if (r1 < router_rows_in && c0 < tokens) {
+        scores[static_cast<std::int64_t>(c0) * score_rows_in + r1] = acc[2];
     }
-    if (r1 < kRouterRows && c1 < tokens) {
-        scores[static_cast<std::int64_t>(c1) * kSparseMoeRouterScoreRows + r1] = acc[3];
+    if (r1 < router_rows_in && c1 < tokens) {
+        scores[static_cast<std::int64_t>(c1) * score_rows_in + r1] = acc[3];
     }
 }
 
+template <int TopK>
 __global__ void sparse_moe_prefill_select_count_kernel(const float* __restrict__ scores,
+                                                       const SparseMoeRouteParams route,
+                                                       int score_rows_in,
                                                        int* __restrict__ ids,
                                                        float* __restrict__ alpha,
                                                        float* __restrict__ shared_scale,
                                                        int* __restrict__ local_rank,
                                                        int* __restrict__ tile_counts, int tokens) {
     __shared__ int counts[kExperts];
-    __shared__ float selected_logits[kSparseMoeRouteTileTokens][kTopK];
+    __shared__ float selected_logits[kSparseMoeRouteTileTokens][TopK];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -152,15 +168,15 @@ __global__ void sparse_moe_prefill_select_count_kernel(const float* __restrict__
 
     const int token = static_cast<int>(blockIdx.x) * kSparseMoeRouteTileTokens + warp;
     if (token < tokens) {
-        sparse_moe_select_top8_warp(scores + static_cast<std::int64_t>(token) *
-                                                 kSparseMoeRouterScoreRows,
-                                    ids + token * kTopK, alpha + token * kTopK,
-                                    shared_scale + token, selected_logits[warp]);
+        sparse_moe_select_topk_warp<TopK>(
+            scores + static_cast<std::int64_t>(token) * score_rows_in, route,
+            ids + token * TopK, alpha + token * TopK, shared_scale + token,
+            selected_logits[warp]);
         __syncwarp();
         if (lane == 0) {
 #pragma unroll
-            for (int rank = 0; rank < kTopK; ++rank) {
-                const int assignment   = token * kTopK + rank;
+            for (int rank = 0; rank < TopK; ++rank) {
+                const int assignment   = token * TopK + rank;
                 local_rank[assignment] = atomicAdd(&counts[ids[assignment]], 1);
             }
         }
@@ -238,12 +254,12 @@ sparse_moe_prefill_gather_kernel(const __nv_bfloat16* __restrict__ x, const int*
                                  const int* __restrict__ local_rank, int* __restrict__ packed_index,
                                  const int* __restrict__ tile_bases,
                                  __nv_bfloat16* __restrict__ gathered,
-                                 const int* __restrict__ route_job_count) {
+                                 const int* __restrict__ route_job_count, int top_k) {
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
     const int assignment = static_cast<int>(blockIdx.x);
-    const int token      = assignment / kTopK;
+    const int token      = assignment / top_k;
     const int expert     = ids[assignment];
     const int tile       = token / kSparseMoeRouteTileTokens;
     const int packed =
@@ -262,14 +278,14 @@ __global__ void
 sparse_moe_prefill_index_kernel(const int* __restrict__ ids, const int* __restrict__ local_rank,
                                 int* __restrict__ packed_index, const int* __restrict__ tile_bases,
                                 int* __restrict__ packed_token, int assignments,
-                                const int* __restrict__ route_job_count) {
+                                const int* __restrict__ route_job_count, int top_k) {
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
     const int assignment =
         static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (assignment >= assignments) { return; }
-    const int token  = assignment / kTopK;
+    const int token  = assignment / top_k;
     const int expert = ids[assignment];
     const int tile   = token / kSparseMoeRouteTileTokens;
     const int packed =
@@ -1134,7 +1150,7 @@ union alignas(16) SparseMoeBf16x8 {
     __nv_bfloat162 pair[4];
 };
 
-template <bool Adaptive>
+template <int TopK, bool Adaptive>
 __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict__ grouped_output,
                                                  const int* __restrict__ packed_index,
                                                  const float* __restrict__ alpha,
@@ -1143,19 +1159,19 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
-    __shared__ int columns[kTopK];
-    __shared__ float weights[kTopK];
+    __shared__ int columns[TopK];
+    __shared__ float weights[TopK];
     const int token = static_cast<int>(blockIdx.x);
     const int tid   = static_cast<int>(threadIdx.x);
-    if (tid < kTopK) {
-        columns[tid] = packed_index[token * kTopK + tid];
-        weights[tid] = alpha[token * kTopK + tid];
+    if (tid < TopK) {
+        columns[tid] = packed_index[token * TopK + tid];
+        weights[tid] = alpha[token * TopK + tid];
     }
     __syncthreads();
 
     float values[8] = {};
 #pragma unroll
-    for (int route = 0; route < kTopK; ++route) {
+    for (int route = 0; route < TopK; ++route) {
         SparseMoeBf16x8 packed;
         packed.raw = load_vec<uint4>(grouped_output +
                                      static_cast<std::int64_t>(columns[route]) * kHidden + tid * 8);
@@ -1174,7 +1190,8 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
 
 } // namespace
 
-void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
+template <int TopK>
+void sparse_moe_prefill_launch_t(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,
                                const SparseMoePrefillWorkspace& workspace,
                                DeviceExecutionView execution) {
@@ -1225,20 +1242,24 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         auto* output             = static_cast<__nv_bfloat16*>(output_slice.data);
         const int route_tiles =
             (tokens + kSparseMoeRouteTileTokens - 1) / kSparseMoeRouteTileTokens;
-        const int assignments   = tokens * kTopK;
+        const int assignments   = tokens * TopK;
         const int adaptive_last = weights.routed_down.qtype == QType::Q5_G64_FP16   ? 51
                                   : weights.routed_down.qtype == QType::Q6_G64_FP16 ? 52
                                                                                     : 0;
-        const bool adaptive     = tokens >= 47 && tokens <= adaptive_last;
+        // The adaptive fallback uses BF16 Q8 weight staging. The ungated expert
+        // needs FP16 staging even at the first grouped width.
+        const bool adaptive = weights.shared_gated && tokens >= 47 && tokens <= adaptive_last;
 
-        sparse_moe_prefill_router_mma_kernel<<<dim3((kRouterRows + kRouterBM - 1) / kRouterBM,
+        const int score_rows = workspace.score_storage.ne[0];
+        sparse_moe_prefill_router_mma_kernel<<<dim3((router_rows(weights) + kRouterBM - 1) / kRouterBM,
                                                     (tokens + kRouterBN - 1) / kRouterBN),
-                                               kRouterThreads, 0, stream>>>(input, router, scores,
-                                                                            tokens);
+                                               kRouterThreads, 0, stream>>>(
+            input, router, scores, tokens, router_rows(weights), score_rows);
         CUDA_CHECK(cudaGetLastError());
 
-        sparse_moe_prefill_select_count_kernel<<<route_tiles, kRouterThreads, 0, stream>>>(
-            scores, ids, alpha, shared_scale, local_rank, tile_counts, tokens);
+        sparse_moe_prefill_select_count_kernel<TopK><<<route_tiles, kRouterThreads, 0, stream>>>(
+            scores, route_params(weights), score_rows, ids, alpha, shared_scale, local_rank,
+            tile_counts, tokens);
         CUDA_CHECK(cudaGetLastError());
 
         const bool wide_plan   = tokens >= kSparseMoePrefillWideMin;
@@ -1265,9 +1286,11 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         const int index_blocks       = (assignments + kExpertThreads - 1) / kExpertThreads;
         if (adaptive) {
             auto* adaptive_activations = reinterpret_cast<float*>(grouped_io);
-            sparse_moe_decode_launch_d3_small_t(input_slice, weights, ids, adaptive_activations,
-                                                tokens, SparseMoeSmallTD3Schedule::Paths3, stream,
-                                                route_job_count);
+            sparse_moe_decode_launch_d3_small_t(
+                input_slice, weights, ids, adaptive_activations, tokens,
+                TopK == 8 ? SparseMoeSmallTD3Schedule::Paths3
+                          : SparseMoeSmallTD3Schedule::Paths1,
+                stream, route_job_count);
             sparse_moe_decode_launch_d4_small_t(
                 weights, output_slice, ids, alpha, shared_scale, adaptive_activations, tokens,
                 SparseMoeSmallTD4Schedule::Rows4, stream, route_job_count);
@@ -1275,13 +1298,14 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
             // with a Q4 routed gate/up, so this path is always the indexed one.
             sparse_moe_prefill_index_kernel<true><<<index_blocks, kExpertThreads, 0, stream>>>(
                 ids, local_rank, packed_index, tile_bases, packed_token, assignments,
-                route_job_count);
+                route_job_count, TopK);
         } else if (routed_gate_up_q4) {
             sparse_moe_prefill_index_kernel<false><<<index_blocks, kExpertThreads, 0, stream>>>(
-                ids, local_rank, packed_index, tile_bases, packed_token, assignments, nullptr);
+                ids, local_rank, packed_index, tile_bases, packed_token, assignments, nullptr,
+                TopK);
         } else {
             sparse_moe_prefill_gather_kernel<false><<<assignments, kExpertThreads, 0, stream>>>(
-                input, ids, local_rank, packed_index, tile_bases, grouped_io, nullptr);
+                input, ids, local_rank, packed_index, tile_bases, grouped_io, nullptr, TopK);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -1326,7 +1350,8 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                     (tokens + kExpertBN - 1) / kExpertBN);
         // sm_70: the shared expert on the FP16 tensor cores too (the adaptive window keeps the
         // default kernels, which skip on the device-side job count).
-        const bool shared_hmma = !adaptive && sparse_moe_prefill_shared_hmma_enabled();
+        const bool shared_hmma =
+            !weights.shared_gated || (!adaptive && sparse_moe_prefill_shared_hmma_enabled());
         if (shared_hmma) {
             sparse_moe_prefill_hmma_shared_gate_up(input, shared_gate_codes, shared_gate_scales,
                                                    shared_activation, tokens,
@@ -1394,10 +1419,10 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
         CUDA_CHECK(cudaGetLastError());
 
         if (adaptive) {
-            sparse_moe_prefill_reduce_kernel<true><<<tokens, kExpertThreads, 0, stream>>>(
+            sparse_moe_prefill_reduce_kernel<TopK, true><<<tokens, kExpertThreads, 0, stream>>>(
                 grouped_io, packed_index, alpha, routed_sum, route_job_count);
         } else {
-            sparse_moe_prefill_reduce_kernel<false><<<tokens, kExpertThreads, 0, stream>>>(
+            sparse_moe_prefill_reduce_kernel<TopK, false><<<tokens, kExpertThreads, 0, stream>>>(
                 grouped_io, packed_index, alpha, routed_sum, nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1420,6 +1445,23 @@ void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                     routed_sum, shared_scale, output, tokens, nullptr);
         }
         CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+
+void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
+                               Tensor& destination, const SparseMoePrefillPlan& plan,
+                               const SparseMoePrefillWorkspace& workspace,
+                               DeviceExecutionView execution) {
+    switch (weights.top_k) {
+    case 8:
+        sparse_moe_prefill_launch_t<8>(x, weights, destination, plan, workspace, execution);
+        return;
+    case 16:
+        sparse_moe_prefill_launch_t<16>(x, weights, destination, plan, workspace, execution);
+        return;
+    default:
+        throw std::invalid_argument("sparse_moe prefill: unsupported top_k");
     }
 }
 

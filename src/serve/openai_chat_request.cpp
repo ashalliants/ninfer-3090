@@ -1002,6 +1002,9 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     if (body.contains("response_format") && !body["response_format"].is_null())
         parse_json_output_format(body["response_format"], output.generation, "response_format",
                                  JsonFormatProtocol::Chat);
+    // Explicit tool_constraints still wins. Strict, required and restricted
+    // tools retain their independent constraints in Automatic mode.
+    output.generation.tool_choice.constraints = limits.chat_tool_default;
     parse_structured_outputs(body, output.generation);
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
     // Same grant the Responses and Anthropic parsers make: a client that names its conversation

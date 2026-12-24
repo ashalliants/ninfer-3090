@@ -20,8 +20,13 @@ struct RouteSpec {
 };
 
 constexpr std::array<RouteSpec, 5> kK4096Routes{{
+#if defined(NINFER_SM70)
+    {1, 8, Q8LinearAddScheduleId::DecodeR4},
+    {9, 48, Q8LinearAddScheduleId::SplitKMmaExactT},
+#else
     {1, 1, Q8LinearAddScheduleId::SimtR8C4},
     {2, 48, Q8LinearAddScheduleId::SplitKMmaExactT},
+#endif
     {49, 128, Q8LinearAddScheduleId::MediumSplitK},
     {129, 640, Q8LinearAddScheduleId::MmaR32C128},
     {641, kAnyCols, Q8LinearAddScheduleId::MmaR64C128},
@@ -154,6 +159,7 @@ static_assert(routes_are_closed(kK4096Routes) && routes_are_closed(kK6144Routes)
 
 std::int32_t schedule_rows(Q8LinearAddScheduleId schedule) {
     switch (schedule) {
+    case Q8LinearAddScheduleId::DecodeR4:
     case Q8LinearAddScheduleId::DecodeR16:
     case Q8LinearAddScheduleId::MediumSplitK:
         break;
@@ -200,6 +206,7 @@ std::int32_t schedule_cols(Q8LinearAddScheduleId schedule);
 
 std::int32_t schedule_cols(Q8LinearAddScheduleId schedule) {
     switch (schedule) {
+    case Q8LinearAddScheduleId::DecodeR4:
     case Q8LinearAddScheduleId::DecodeR16:
     case Q8LinearAddScheduleId::MediumSplitK:
         break;
@@ -247,6 +254,8 @@ std::int32_t schedule_cols(Q8LinearAddScheduleId schedule) {
 
 const char* q8_linear_add_schedule_name(Q8LinearAddScheduleId schedule) noexcept {
     switch (schedule) {
+    case Q8LinearAddScheduleId::DecodeR4:
+        return "linear_add.q8.decode.r4.residual";
     case Q8LinearAddScheduleId::DecodeR16:
         return "linear_add.q8.decode.r16.residual";
     case Q8LinearAddScheduleId::GroupedSplitK:
@@ -314,7 +323,8 @@ const char* q8_linear_add_schedule_name(Q8LinearAddScheduleId schedule) noexcept
 }
 
 bool q8_linear_add_schedule_uses_mma(Q8LinearAddScheduleId schedule) noexcept {
-    return schedule != Q8LinearAddScheduleId::DecodeR16 &&
+    return schedule != Q8LinearAddScheduleId::DecodeR4 &&
+           schedule != Q8LinearAddScheduleId::DecodeR16 &&
            schedule != Q8LinearAddScheduleId::SimtR8C4;
 }
 
@@ -358,6 +368,10 @@ void q8_linear_add_execute_plan(const Q8LinearAddPlan& plan, const Tensor& x, co
         q8_linear_add_splitk_capacity_launch(x, w, residual_out, stream);
         return;
     }
+    if (plan.schedule == Q8LinearAddScheduleId::DecodeR4) {
+        q8_linear_add_decode_r4_launch(x, w, residual_out, stream);
+        return;
+    }
     if (plan.schedule == Q8LinearAddScheduleId::DecodeR16) {
         q8_linear_add_decode_r16_launch(x, w, residual_out, stream);
         return;
@@ -375,6 +389,7 @@ void q8_linear_add_execute_plan(const Q8LinearAddPlan& plan, const Tensor& x, co
             const Tensor x_slice  = x.slice(1, offset, count);
             Tensor residual_slice = residual_out.slice(1, offset, count);
             switch (plan.schedule) {
+            case Q8LinearAddScheduleId::DecodeR4:
             case Q8LinearAddScheduleId::DecodeR16:
             case Q8LinearAddScheduleId::MediumSplitK:
                 break;

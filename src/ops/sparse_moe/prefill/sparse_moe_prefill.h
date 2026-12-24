@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -67,11 +68,18 @@ struct SparseMoePrefillWorkspace {
     Tensor routed_sum;
 };
 
+// Per-token router-score stride: experts+1 logits padded to a 16-byte boundary.
+inline constexpr std::int32_t sparse_moe_router_score_rows(std::int32_t experts) {
+    return ((experts + 1 + 3) / 4) * 4;
+}
+
 template <class Arena>
 SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
-                                                                std::int32_t capacity_tokens) {
+                                                                std::int32_t capacity_tokens,
+                                                                std::int32_t top_k,
+                                                                std::int32_t experts) {
     SparseMoePrefillWorkspace out;
-    const std::int32_t assignments = 8 * capacity_tokens;
+    const std::int32_t assignments = top_k * capacity_tokens;
     const std::int32_t route_tiles =
         (capacity_tokens + kSparseMoeRouteTileTokens - 1) / kSparseMoeRouteTileTokens;
 
@@ -97,7 +105,13 @@ SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
     // [1] is how many experts the route touched, which picks the gate/up pipeline depth.
     out.route_job_count = arena.alloc(DType::I32, {2}, 256);
 
-    out.score_storage = arena.alloc(DType::FP32, {kSparseMoeRouterScoreRows, capacity_tokens}, 256);
+    // shared_activation aliases this storage at 512 BF16 per token (256 FP32 slots), so the
+    // allocation must cover the larger of the router-score stride and the shared SwiGLU tile.
+    // At 256 experts the score stride (260) already does; below 252 experts it would not, and
+    // late tokens' activations would spill past the buffer into grouped_io.
+    const std::int32_t score_storage_rows =
+        std::max(sparse_moe_router_score_rows(experts), 256);
+    out.score_storage = arena.alloc(DType::FP32, {score_storage_rows, capacity_tokens}, 256);
     out.shared_activation = Tensor(out.score_storage.data, DType::BF16, {512, capacity_tokens});
 
     out.grouped_io = arena.alloc(DType::BF16, {2048, assignments}, 256);
@@ -109,9 +123,14 @@ SparseMoePrefillWorkspace allocate_sparse_moe_prefill_workspace(Arena& arena,
 
 [[nodiscard]] bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,
                                            QType routed_down) noexcept;
-[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens);
-[[nodiscard]] SparseMoePrefillPlan
-resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down);
+[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens,
+                                                             std::int32_t top_k,
+                                                             std::int32_t experts);
+[[nodiscard]] SparseMoePrefillPlan resolve_sparse_moe_prefill_plan(std::int32_t tokens,
+                                                                   QType routed_gate_up,
+                                                                   QType routed_down,
+                                                                   std::int32_t top_k,
+                                                                   std::int32_t experts);
 
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,

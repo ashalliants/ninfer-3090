@@ -73,6 +73,8 @@ struct DenseWeights {
 
 struct MoeWeights {
     WeightId router, shared_score;
+    // MiniCPM5's FP32 e_score_correction_bias [experts]; unset for Qwen3.5-MoE (softmax routing).
+    WeightId router_bias;
     std::vector<DenseWeights> experts;
     DenseWeights shared;
 };

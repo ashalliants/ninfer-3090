@@ -26,6 +26,22 @@ void launch_companion_decode(const Tensor& x, const Weight& weight, Tensor& q, T
 void q8_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                  Tensor& k, Tensor& v, cudaStream_t stream) {
 
+#if defined(NINFER_SM70)
+    if (weight.n == 8704) {
+        using Output = LinearBf16SegmentedOutput<4096, 256, 4096, 256>;
+        const Output output{
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data)};
+        if (x.ne[1] > 1) {
+            launch_q8_decode_columns<2048, 4>(q8_linear_operands(x, weight), output,
+                                               LinearIdentityEpilogue{}, stream);
+            return;
+        }
+        launch_q8_a16_gemv<Q8A16GemvSchedule<8, 1, 2, 2048, 4>>(
+            q8_linear_operands(x, weight), output, LinearIdentityEpilogue{}, stream);
+        return;
+    }
+#endif
     constexpr int kRowsPerCta = 8;
     static_assert((4096 % kRowsPerCta) == 0 && (512 % kRowsPerCta) == 0);
     using Output = LinearBf16SegmentedOutput<4096, 512, 4096, 512>;

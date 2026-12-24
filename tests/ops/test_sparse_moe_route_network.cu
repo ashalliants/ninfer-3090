@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <numeric>
 #include <vector>
@@ -65,6 +66,78 @@ bool check(cudaError_t status, const char* what) {
     std::printf("FAIL sparse_moe_route_network: %s: %s\n", what, cudaGetErrorString(status));
     return true;
 }
+
+#if defined(NINFER_SM70)
+constexpr int kCases = 64;
+constexpr int kExperts = 160;
+constexpr int kRoutes = 16;
+
+__global__ void select_routes(const float* scores, const float* bias, int* ids, float* alpha) {
+    const int i = blockIdx.x;
+    ninfer::ops::detail::select_sigmoid_top16_160(
+        scores + i * kExperts, bias + i * kExperts, 1.75f,
+        ids + i * kRoutes, alpha + i * kRoutes);
+}
+
+bool check_sigmoid_routes() {
+    // Repeated logits exercise the ID tiebreak across warp boundaries, including rank 16.
+    // Large bias can promote a low logit but must never change its mixing weight.
+    std::vector<float> scores(kCases * kExperts), bias(scores.size());
+    for (int c = 0; c < kCases; ++c) {
+        for (int j = 0; j < kExperts; ++j) {
+            const int i = c * kExperts + j;
+            scores[i] = c == 0 ? 0.0f : ((j * (2 * c + 1) + c) % 23 - 11) * 0.25f;
+            bias[i] = c < 2 ? 0.0f : ((j * 7 + c) % 13 - 6) * 0.125f;
+        }
+    }
+    std::vector<int> ids(kCases * kRoutes);
+    std::vector<float> alpha(ids.size());
+    float *x = nullptr, *b = nullptr, *a = nullptr;
+    int* selected = nullptr;
+    const auto bytes = scores.size() * sizeof(float);
+    const bool failed = check(cudaMalloc(&x, bytes), "allocate logits") ||
+                        check(cudaMalloc(&b, bytes), "allocate bias") ||
+                        check(cudaMalloc(&a, alpha.size() * sizeof(float)), "allocate alpha") ||
+                        check(cudaMalloc(&selected, ids.size() * sizeof(int)), "allocate IDs") ||
+                        check(cudaMemcpy(x, scores.data(), bytes, cudaMemcpyHostToDevice), "logits") ||
+                        check(cudaMemcpy(b, bias.data(), bytes, cudaMemcpyHostToDevice), "bias");
+    bool error = failed;
+    if (!error) {
+        select_routes<<<kCases, kExperts>>>(x, b, selected, a);
+        error = check(cudaGetLastError(), "select routes") ||
+                check(cudaMemcpy(ids.data(), selected, ids.size() * sizeof(int),
+                                 cudaMemcpyDeviceToHost), "IDs") ||
+                check(cudaMemcpy(alpha.data(), a, alpha.size() * sizeof(float),
+                                 cudaMemcpyDeviceToHost), "alpha");
+    }
+    cudaFree(x);
+    cudaFree(b);
+    cudaFree(a);
+    cudaFree(selected);
+    if (error) return false;
+    for (int c = 0; c < kCases; ++c) {
+        std::vector<int> order(kExperts);
+        std::iota(order.begin(), order.end(), 0);
+        const int base = c * kExperts;
+        const auto weight = [&](int id) { return 1.0 / (1.0 + std::exp(-double(scores[base + id]))); };
+        std::stable_sort(order.begin(), order.end(), [&](int l, int r) {
+            return weight(l) + bias[base + l] > weight(r) + bias[base + r];
+        });
+        double sum = 0;
+        for (int j = 0; j < kRoutes; ++j) sum += weight(order[j]);
+        for (int j = 0; j < kRoutes; ++j) {
+            const int i = c * kRoutes + j;
+            const double expected = 1.75 * weight(order[j]) / (sum + 1e-20);
+            if (ids[i] != order[j] || !(std::abs(alpha[i] - expected) <= 1e-6 * expected)) {
+                std::printf("FAIL sigmoid routing case %d rank %d: id %d vs %d, alpha %g vs %g\n",
+                            c, j, ids[i], order[j], alpha[i], expected);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 struct CaseSet {
     const char* name;
@@ -197,6 +270,9 @@ int main() {
         return 77;
     }
 
+#if defined(NINFER_SM70)
+    if (!check_sigmoid_routes()) return 1;
+#endif
     const CaseSet sets[] = {all_permutations_of_distinct_scores(), all_tie_patterns()};
     int total_cases      = 0;
     for (const CaseSet& set : sets) {

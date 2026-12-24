@@ -140,13 +140,17 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                         k == std::vector<std::uint64_t>{512, 2048} && third == q && fourth == k
                   : q == std::vector<std::uint64_t>{2048, 2048} && k == q &&
                         third == std::vector<std::uint64_t>{4096, 2048} && fourth == third;
+    // MiniCPM5: the Qwen-MoE parent rows with half the KV width (2 heads), Q8 single parent.
+    const bool minicpm = attention && q == std::vector<std::uint64_t>{4096, 2048} &&
+                         k == std::vector<std::uint64_t>{256, 2048} && third == q && fourth == k;
     // Any other attention geometry with q/gate and k/v of one shape is a candidate for a GGML block
     // parent, which is admitted below only at a registered shape (detail::kGgmlAttentionInputShapes).
     const bool ggml_candidate = attention && !dense && !moe && third == q && fourth == k &&
                                 q[1] == k[1] && q[0] <= std::numeric_limits<std::int32_t>::max() &&
                                 k[0] <= std::numeric_limits<std::int32_t>::max() &&
                                 q[1] <= std::numeric_limits<std::int32_t>::max();
-    require(dense || moe || ggml_candidate, "input projection: unsupported logical projection geometry");
+    require(dense || moe || minicpm || ggml_candidate,
+            "input projection: unsupported logical projection geometry");
     const auto joined = concatenate_rows(inputs);
     if (contiguous(joined)) {
         auto result       = single(inputs);
@@ -157,7 +161,7 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                                                     static_cast<std::int32_t>(k[0]),
                                                     static_cast<std::int32_t>(q[1]));
         const bool supported =
-            ggml || (moe && format == QType::Q8_G32_FP16) ||
+            ggml || ((moe || minicpm) && format == QType::Q8_G32_FP16) ||
             (dense && (format == QType::NVFP4 || format == QType::FP8_E4M3FN_ROW_BF16 ||
                        (attention && format == QType::BF16)));
         require(supported, "input projection: unsupported single-parent format");
@@ -241,16 +245,27 @@ SingleProjectionWeight prepare_linear_swiglu_weight(const WeightInput& gate,
     return single(inputs);
 }
 
-SparseMoeWeights
-prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_score,
-                           std::span<const WeightInput> expert_gate_up,
-                           std::span<const WeightInput> expert_down, const WeightInput& shared_gate,
-                           const WeightInput& shared_up, const WeightInput& shared_down) {
-    require(expert_gate_up.size() == 512 && expert_down.size() == 256,
-            "SparseMoe native input requires 256 experts");
-    require(matrix(router) == std::vector<std::uint64_t>{256, 2048} &&
-                matrix(shared_score) == std::vector<std::uint64_t>{1, 2048},
+SparseMoeWeights prepare_sparse_moe_weights(
+    const WeightInput& router, const WeightInput& shared_score,
+    std::span<const WeightInput> expert_gate_up, std::span<const WeightInput> expert_down,
+    const WeightInput& shared_gate, const WeightInput& shared_up, const WeightInput& shared_down,
+    const Tensor& router_bias, const SparseMoeRouting& routing) {
+    require(expert_gate_up.size() == static_cast<std::size_t>(2 * routing.experts) &&
+                expert_down.size() == static_cast<std::size_t>(routing.experts),
+            "SparseMoe native input requires routing.experts experts");
+    require(matrix(router) == std::vector<std::uint64_t>{static_cast<std::uint64_t>(routing.experts), 2048},
             "SparseMoe router geometry differs");
+    if (routing.shared_gated) {
+        require(matrix(shared_score) == std::vector<std::uint64_t>{1, 2048},
+                "SparseMoe shared-score geometry differs");
+    }
+    if (routing.sigmoid_routing) {
+        require(router_bias.dtype == DType::FP32 &&
+                    router_bias.ne[0] == routing.experts && router_bias.data != nullptr,
+                "SparseMoe sigmoid routing requires an FP32 [experts] bias tensor");
+        require(routing.routed_scale > 0.0f && std::isfinite(routing.routed_scale),
+                "SparseMoe routed_scale must be positive finite");
+    }
     for (const auto& input : expert_gate_up) {
         require(matrix(input) == std::vector<std::uint64_t>{512, 2048},
                 "SparseMoe gate/up geometry differs");
@@ -263,21 +278,36 @@ prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_
                 matrix(shared_up) == matrix(shared_gate) &&
                 matrix(shared_down) == std::vector<std::uint64_t>{2048, 512},
             "SparseMoe shared expert geometry differs");
-    const std::array router_inputs{router, shared_score};
-    const auto router_bank  = single(router_inputs);
+    const Weight router_weight =
+        routing.shared_gated ? single(std::array{router, shared_score}).weight
+                             : single(std::array{router}).weight;
     const auto gate_up_bank = single(expert_gate_up);
     const auto down_bank    = single(expert_down);
     const auto shared       = prepare_linear_swiglu_weight(shared_gate, shared_up);
     const auto down         = prepare_linear_weight(shared_down);
     const auto gate_format  = gate_up_bank.weight.qtype;
     const auto down_format  = down_bank.weight.qtype;
-    require(router_bank.weight.qtype == QType::BF16 && shared.weight.qtype == QType::Q8_G32_FP16 &&
+    require(router_weight.qtype == QType::BF16 && shared.weight.qtype == QType::Q8_G32_FP16 &&
                 down.weight.qtype == QType::Q8_G32_FP16 &&
                 ((gate_format == QType::Q4_G64_FP16 &&
                   (down_format == QType::Q5_G64_FP16 || down_format == QType::Q6_G64_FP16)) ||
                  (gate_format == QType::Q8_G32_FP16 && down_format == QType::Q8_G32_FP16)),
             "SparseMoe native bank formats are unsupported");
-    return {router_bank.weight, gate_up_bank.weight, down_bank.weight, shared.weight, down.weight};
+    SparseMoeWeights out{router_weight,         gate_up_bank.weight, down_bank.weight,
+                         shared.weight,         down.weight,         router_bias,
+                         routing.experts,       routing.top_k,       routing.routed_scale,
+                         routing.sigmoid_routing, routing.shared_gated};
+    return out;
+}
+
+SparseMoeWeights
+prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_score,
+                           std::span<const WeightInput> expert_gate_up,
+                           std::span<const WeightInput> expert_down, const WeightInput& shared_gate,
+                           const WeightInput& shared_up, const WeightInput& shared_down) {
+    return prepare_sparse_moe_weights(router, shared_score, expert_gate_up, expert_down,
+                                      shared_gate, shared_up, shared_down, Tensor{},
+                                      SparseMoeRouting{});
 }
 
 } // namespace ninfer::ops

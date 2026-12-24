@@ -144,11 +144,70 @@ TextConfig glimmer_text(const Json& value, bool mtp) {
     return out;
 }
 
+// MiniCPM5-15B-A2.5B (tools/convert/minicpm5.py text_config): full attention every layer, the first
+// layers dense, the rest MoE with sigmoid+bias routing and an ungated shared expert.
+TextConfig minicpm5_text(const Json& value, bool mtp) {
+    require_members(
+        value,
+        {"architectures", "model_type", "hidden_size", "vocab_size", "num_hidden_layers",
+         "max_position_embeddings", "tie_word_embeddings", "rms_norm_eps", "layer_types",
+         "num_attention_heads", "num_key_value_heads", "head_dim", "rope_parameters",
+         "intermediate_size", "moe_intermediate_size", "n_routed_experts", "num_experts_per_tok",
+         "n_shared_experts", "first_k_dense_replace", "routed_scaling_factor"},
+        {}, "MiniCPM5 text config");
+    if (mtp) { throw ArtifactError("MiniCPM5 has no MTP head"); }
+    TextConfig out;
+    out.architecture            = Architecture::MiniCPM5;
+    out.hidden_size             = dimension(value, "hidden_size");
+    out.vocab_size              = dimension(value, "vocab_size");
+    out.num_hidden_layers       = dimension(value, "num_hidden_layers");
+    out.max_position_embeddings = dimension(value, "max_position_embeddings");
+    out.rms_norm_eps            = positive_float(value, "rms_norm_eps");
+    if (value.at("tie_word_embeddings") != false) { throw ArtifactError("MiniCPM5 embeddings are untied"); }
+    const auto& layers = value.at("layer_types");
+    if (!layers.is_array() || layers.size() != out.num_hidden_layers) {
+        throw ArtifactError("layer_types must cover every text block");
+    }
+    for (const auto& layer : layers) {
+        if (layer != "full_attention") { throw ArtifactError("unknown MiniCPM5 layer_type"); }
+        out.layer_types.push_back(MixerKind::FullAttention);
+        out.compact_layer_indices.push_back(out.full_attention_layers++);
+    }
+    out.attention = attention(value);
+    if (out.attention->head_dim % 2) { throw ArtifactError("head dimension must be even"); }
+    out.rope_parameters = rope(value.at("rope_parameters"), out.attention->head_dim);
+    MiniCPM5Config minicpm5;
+    minicpm5.dense_intermediate_size = dimension(value, "intermediate_size");
+    minicpm5.first_k_dense_replace   = integer(value.at("first_k_dense_replace"),
+                                               "first_k_dense_replace", false);
+    if (minicpm5.first_k_dense_replace >= out.num_hidden_layers) {
+        throw ArtifactError("MiniCPM5 needs at least one sparse layer");
+    }
+    minicpm5.routed_scaling_factor = positive_float(value, "routed_scaling_factor");
+    if (dimension(value, "n_shared_experts") != 1) {
+        throw ArtifactError("MiniCPM5 carries exactly one shared expert");
+    }
+    MoeConfig moe{dimension(value, "n_routed_experts"), dimension(value, "num_experts_per_tok"),
+                  dimension(value, "moe_intermediate_size"),
+                  dimension(value, "moe_intermediate_size")};
+    if (moe.num_experts_per_tok > moe.num_experts) {
+        throw ArtifactError("selected experts exceed expert count");
+    }
+    out.ffn      = moe;
+    out.minicpm5 = minicpm5;
+    return out;
+}
+
 TextConfig text(const Json& value, bool mtp) {
     if (value.contains("architectures") && value.contains("model_type") &&
         resolve_architecture(architecture(value), artifact::require_id(value.at("model_type"), "model_type")) ==
             Architecture::Glimmer) {
         return glimmer_text(value, mtp);
+    }
+    if (value.contains("architectures") && value.contains("model_type") &&
+        resolve_architecture(architecture(value), artifact::require_id(value.at("model_type"), "model_type")) ==
+            Architecture::MiniCPM5) {
+        return minicpm5_text(value, mtp);
     }
     require_members(
         value,
@@ -387,6 +446,14 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                                     "--embedding-q* or --hot-embedding-rows)");
             }
             if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
+        }
+        if (out.text.architecture == Architecture::MiniCPM5) {
+            // What the MiniCPM5 path implements: text on one device, plain (non-speculative) rounds.
+            if (options.vision) { throw ArtifactError("MiniCPM5's vision tower is not supported"); }
+            if (options.speculative != SpeculativeBackend::None) {
+                throw ArtifactError("MiniCPM5 does not support a speculative backend");
+            }
+            if (options.ranks > 1) { throw ArtifactError("MiniCPM5 runs on one device"); }
         }
         if (options.vision) { out.vision = vision(companion(directory, "vision").config); }
         if (out.mtp) {

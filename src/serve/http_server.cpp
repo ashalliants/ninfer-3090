@@ -850,6 +850,11 @@ void HttpServer::attach(GenerationService& service) {
     options_.max_context           = service.options().max_context;
     options_.kv_capacity           = service.options().kv_capacity;
     const ninfer::LoadSummary load = service.load_summary();
+    // MiniCPM5 generates named <function> and <param> tokens. The basic grammar
+    // expects Qwen's <tool_call> syntax and filters out those native markers.
+    if (load.architecture == "MiniCPM5MoEForCausalLM") {
+        chat_tool_default_ = ToolConstraintMode::Automatic;
+    }
     // memory_summary() waits for the completed worker boundary, including warmup publication, and
     // takes the Engine execution lock; read it once here, never per /v1/load poll.
     const ninfer::MemorySummary memory  = service.memory_summary();
