@@ -39,6 +39,11 @@ constexpr std::string_view kDsv4WordPattern =
     "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| "
     "?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
 
+// MiniCPM5's pre-tokenizer: a digits-in-threes Split, then the GPT-2 word regex, then byte level.
+constexpr std::string_view kMiniCpmDigitsPattern = "\\p{N}{1,3}";
+constexpr std::string_view kMiniCpmSplitPattern =
+    R"mini((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)mini";
+
 // Inkling-2's word regex, as its tokenizer.json spells it.
 constexpr std::string_view kInkling2SplitPattern =
     R"ink([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?)ink"
@@ -91,7 +96,17 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         }
         return pre["pretokenizers"][0]["pattern"].value("Regex", std::string{});
     };
-    if (root.contains("pre_tokenizer") && is_metaspace(root["pre_tokenizer"])) {
+    const auto is_minicpm5 = [&](const Json& pre) {
+        if (!type(pre, "Sequence") || !pre.contains("pretokenizers")) { return false; }
+        const auto& stages = pre["pretokenizers"];
+        return stages.is_array() && stages.size() == 3 &&
+               is_split(stages[0], kMiniCpmDigitsPattern) &&
+               is_split(stages[1], kMiniCpmSplitPattern) && is_plain_byte_level(stages[2]);
+    };
+    if (root.contains("pre_tokenizer") && is_minicpm5(root["pre_tokenizer"])) {
+        require(no_normalizer, "normalizer");
+        pipeline = Pipeline::MiniCPM5;
+    } else if (root.contains("pre_tokenizer") && is_metaspace(root["pre_tokenizer"])) {
         require(is_metaspace(root["pre_tokenizer"]), "pre_tokenizer");
         require(no_normalizer, "normalizer");
         require(model.value("byte_fallback", Json(false)) == true, "model.byte_fallback");
@@ -182,7 +197,9 @@ Pipeline validate_pipeline(const Json& root, const Json& model) {
         };
         if (root.contains("post_processor") && !root["post_processor"].is_null()) {
             const Json& post = root["post_processor"];
-            require(type(post, "ByteLevel") || (pipeline == Pipeline::Inkling2 && special_token_then_sequence(post)),
+            require(type(post, "ByteLevel") ||
+                        ((pipeline == Pipeline::Inkling2 || pipeline == Pipeline::MiniCPM5) &&
+                         special_token_then_sequence(post)),
                     "post_processor");
         }
     }
@@ -410,7 +427,8 @@ load_added_tokens(const Json& root, std::string_view label, std::vector<std::str
         // the same token twice, not a clash.
         const auto in_vocab = occupied_vocab_tokens.find(token.content);
         const bool same_as_vocab_entry =
-            (pipeline == Pipeline::Dsv4 || pipeline == Pipeline::Tekken || pipeline == Pipeline::Nanbeige) &&
+            (pipeline == Pipeline::Dsv4 || pipeline == Pipeline::Tekken || pipeline == Pipeline::Nanbeige ||
+             pipeline == Pipeline::MiniCPM5) &&
             in_vocab != occupied_vocab_tokens.end() && in_vocab->second == token.id;
         if (occupied_vocab_ids.contains(token.id) && !same_as_vocab_entry) {
             throw std::invalid_argument("field added_tokens overlaps existing id in " +
@@ -700,6 +718,96 @@ std::size_t qwen_word_end(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+std::size_t regex_contraction_end(std::string_view text, std::size_t at) {
+    if (at >= text.size() || text[at] != '\'') { return at; }
+    for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
+        if (ascii_ci_matches(text, at + 1, suffix)) { return at + 1 + suffix.size(); }
+    }
+    // (?i) folds by Unicode: U+017F LATIN SMALL LETTER LONG S matches s too (no other code point folds to one of these).
+    if (text.substr(at + 1, 2) == "\xc5\xbf") { return at + 3; }
+    return at;
+}
+
+bool regex_space(std::int32_t cp) noexcept { return uni::is_whitespace(cp) || cp == 0x85; }
+
+bool is_non_space_non_letter_non_number_cp(std::int32_t codepoint) noexcept {
+    return !regex_space(codepoint) && !uni::is_letter(codepoint) &&
+           !uni::is_number(codepoint);
+}
+
+// MiniCPM5's word end: the digits Split isolates runs of up to three numbers first, then the GPT-2
+// regex runs inside what remains. Letters only (combining marks are punctuation-class here, unlike
+// Qwen's regex).
+std::size_t minicpm_word_end(std::string_view text, std::size_t begin) {
+    const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
+    const std::size_t after_first  = begin + first.length;
+    const std::int32_t cp          = first.value;
+
+    const auto contraction = regex_contraction_end(text, begin);
+    if (contraction != begin) { return contraction; }
+
+    const bool has_next     = after_first < text.size();
+    const std::int32_t next = has_next ? qwen_codepoint_at(text, after_first).value : 0;
+    if (uni::is_letter(cp) ||
+        (is_non_newline_non_letter_non_number(cp) && has_next && uni::is_letter(next))) {
+        std::size_t end = uni::is_letter(cp) ? begin : after_first;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!uni::is_letter(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    if (uni::is_number(cp)) {
+        std::size_t end = after_first;
+        for (int count = 1; count < 3 && end < text.size(); ++count) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!uni::is_number(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    if ((cp == ' ' && has_next && is_non_space_non_letter_non_number_cp(next)) ||
+        is_non_space_non_letter_non_number_cp(cp)) {
+        std::size_t end = cp == ' ' ? after_first : begin;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!is_non_space_non_letter_non_number_cp(value.value)) { break; }
+            end += value.length;
+        }
+        while (end < text.size()) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!is_newline(value.value)) { break; }
+            end += value.length;
+        }
+        return end;
+    }
+
+    if (regex_space(cp)) {
+        std::size_t end              = begin;
+        std::size_t last_begin       = begin;
+        std::size_t last_newline_end = std::string_view::npos;
+        std::size_t count            = 0;
+        while (end < text.size()) {
+            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+            if (!regex_space(value.value)) { break; }
+            last_begin = end;
+            end += value.length;
+            ++count;
+            if (is_newline(value.value)) { last_newline_end = end; }
+        }
+        if (last_newline_end != std::string_view::npos) { return last_newline_end; }
+        // The first Split ends this piece immediately before a number. The
+        // whitespace lookahead therefore sees end-of-input at that boundary.
+        if (end == text.size() || uni::is_number(qwen_codepoint_at(text, end).value)) { return end; }
+        return count >= 2 ? last_begin : end;
+    }
+
+    return after_first;
+}
+
 // ---------------------------------------------------------------- DeepSeek-V4 pre-tokenizer
 //
 // tokenizer.json's three Splits (behaviour Isolated: every match and every gap between matches is a piece),
@@ -840,9 +948,8 @@ bool inkling2_is_upper(std::int32_t cp) noexcept {
 bool inkling2_is_lower(std::int32_t cp) noexcept {
     return uni::is_mark(cp) || (uni::is_letter(cp) && !uni::is_upper_or_title_letter(cp));
 }
-bool inkling2_is_space(std::int32_t cp) noexcept { return uni::is_whitespace(cp) || cp == 0x85; }
 bool inkling2_is_other(std::int32_t cp) noexcept {
-    return !inkling2_is_space(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
+    return !regex_space(cp) && !uni::is_letter(cp) && !uni::is_number(cp);
 }
 
 template <class Predicate>
@@ -855,21 +962,11 @@ std::size_t inkling2_run_end(std::string_view text, std::size_t at, Predicate&& 
     return at;
 }
 
-std::size_t inkling2_contraction_end(std::string_view text, std::size_t at) {
-    if (at >= text.size() || text[at] != '\'') { return at; }
-    for (std::string_view suffix : {"s", "t", "re", "ve", "m", "ll", "d"}) {
-        if (ascii_ci_matches(text, at + 1, suffix)) { return at + 1 + suffix.size(); }
-    }
-    // (?i) folds by Unicode: U+017F LATIN SMALL LETTER LONG S matches s too (no other code point folds to one of these).
-    if (text.substr(at + 1, 2) == "\xc5\xbf") { return at + 3; }
-    return at;
-}
-
 // Alternative 1 from `at` (after the optional prefix): U* L+ C?, or npos.
 std::size_t inkling2_lower_word(std::string_view text, std::size_t at) {
     const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
     if (upper_end < text.size() && inkling2_is_lower(qwen_codepoint_at(text, upper_end).value)) {
-        return inkling2_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
+        return regex_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
     }
     // U* gives back code points until L+ can start: the last code point of the run that is also in L.
     std::size_t last_lower = std::string_view::npos;
@@ -878,14 +975,14 @@ std::size_t inkling2_lower_word(std::string_view text, std::size_t at) {
         if (inkling2_is_lower(value.value)) { last_lower = p + value.length; }
         p += value.length;
     }
-    return last_lower == std::string_view::npos ? last_lower : inkling2_contraction_end(text, last_lower);
+    return last_lower == std::string_view::npos ? last_lower : regex_contraction_end(text, last_lower);
 }
 
 // Alternative 2 from `at`: U+ L* C?, or npos.
 std::size_t inkling2_upper_word(std::string_view text, std::size_t at) {
     const std::size_t upper_end = inkling2_run_end(text, at, inkling2_is_upper);
     if (upper_end == at) { return std::string_view::npos; }
-    return inkling2_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
+    return regex_contraction_end(text, inkling2_run_end(text, upper_end, inkling2_is_lower));
 }
 
 std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
@@ -924,7 +1021,7 @@ std::size_t inkling2_word_end(std::string_view text, std::size_t begin) {
     std::size_t count            = 0;
     while (end < text.size()) {
         const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-        if (!inkling2_is_space(value.value)) { break; }
+        if (!regex_space(value.value)) { break; }
         last_begin = end;
         end += value.length;
         ++count;
@@ -1012,6 +1109,8 @@ public:
             return text_.size();
         case Pipeline::Tekken:
             return tekken_word_end(text_, begin);
+        case Pipeline::MiniCPM5:
+            return minicpm_word_end(text_, begin);
         case Pipeline::Qwen:
         case Pipeline::Qwen4:
             break;

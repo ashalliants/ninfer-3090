@@ -1783,6 +1783,11 @@ closing tags must match. Repeated parameter names keep the last value at the fir
 as on the constrained route; `duplicate_parameters_repaired` in the
 [structured request log](#structured-request-log) counts them.
 
+In the short `<param>` form, a single `<![CDATA[...]]>` section can delimit the entire value.
+For a declared string parameter, the parser preserves every byte inside the section, including
+leading and trailing newlines and literal closing tags. Only whitespace may surround the section
+inside the parameter. An unterminated section makes the call malformed.
+
 String parameters preserve function/tool-call markers and balanced nested
 `<parameter=...>...</parameter>` text as value bytes. The Qwen wire format has no delimiter escape,
 so a standalone `</parameter>` ends a value only when whitespace and then another parameter, the
