@@ -107,6 +107,11 @@ struct MtpGraphAttention {
 
 [[nodiscard]] std::vector<GraphExecutionProfile> mtp_graph_profiles(
     std::uint32_t capacity, std::uint32_t draft_window, const MtpGraphAttention& attention);
+// A round that verifies `draft_window` drafts and proposes `proposal_window` for the next round
+// (an n-gram copy round verifies more than the neural window it proposes).
+[[nodiscard]] std::vector<GraphExecutionProfile>
+mtp_graph_profiles(std::uint32_t capacity, std::uint32_t draft_window,
+                   std::uint32_t proposal_window, const MtpGraphAttention& attention);
 [[nodiscard]] std::vector<GraphExecutionProfile>
 dflash_graph_profiles(SpeculativeBackend backend, std::uint32_t capacity,
                       std::uint32_t draft_window, std::uint32_t batch_size,
@@ -114,6 +119,9 @@ dflash_graph_profiles(SpeculativeBackend backend, std::uint32_t capacity,
 
 [[nodiscard]] execution::MtpCausalAttentionEnvelopes
 mtp_causal_attention_envelopes(std::uint32_t max_frontier, std::uint32_t k, std::uint32_t capacity);
+[[nodiscard]] execution::MtpCausalAttentionEnvelopes
+mtp_causal_attention_envelopes(std::uint32_t max_frontier, std::uint32_t k,
+                               std::uint32_t proposal_k, std::uint32_t capacity);
 // Teacher-forced decode scoring runs eagerly, but with the attention envelopes served graph decode
 // captures at batch one, so it selects the same attention routes: a window of `width` columns is
 // the ordinary step (width 1, ordinary_graph_profiles) or the target verify of an MTP round with

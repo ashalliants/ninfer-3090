@@ -187,7 +187,7 @@ std::string usage_text(const char* argv0) {
            "scales, and on by default; --no-prefill-cublas turns it off. "
            "--no-prefill-cublas-projections keeps the attention and GDN input projections off that "
            "route.\n"
-           "--ngram-draft-tokens 15 adds n-gram copy drafting beside --spec dflash2: when the "
+           "--ngram-draft-tokens 15 adds n-gram copy drafting beside --spec dflash2 or --spec mtp (one lane): when the "
            "text being written already appeared in the request (a tool result, the prompt or the "
            "output so far), a round verifies up to 15 copied tokens instead of the draft model's "
            "proposal. Verification licenses every token, so a wrong copy costs speed, never "

@@ -2157,8 +2157,14 @@ What this says:
   and K changing inside one request.
 
 Not built for these reasons. The n-gram copy rounds below are the content-triggered version of the
-same idea and already cover one and two lanes; they are DFlash2-only (`--ngram-draft-tokens`
-refuses MTP). A former MTP-only context lookup added nothing, see the draft count section above.
+same idea. The DFlash2 results below cover one and two lanes. On the Qwen3.5 program,
+[copy rounds with MTP](cli.md#n-gram-copy-drafting) require one lane. On a 68-SM CMP 100-210
+with Ternary Bonsai 2.5 27B and MTP3, a 3,000-token file edit rose from 96.9 to 120.9 decode
+tok/s while chat fell from 75.8 to 73.6. Those figures only describe that card and workload.
+On an RTX 3090 (2026-12-24, Windows, 315 W, `--profile tuned --spec mtp`, one request, greedy, thinking off), Qwen3.8-27B
+returning a Python file unchanged (2.4K-token prompt, 1,200 tokens) rose from 150-152 to **406 tok/s** with
+`--ngram-draft-tokens 15`. Code, chat, maths, story and a 10K-token summary, which copy little, were 0.3-0.5% slower, and
+prefill 0.7%. All six texts were the same with and without copies (A B B A, no thermal throttling in the quoted runs).
 
 ### N-gram copy drafting (RTX 3090, Qwen3.8-27B)
 
