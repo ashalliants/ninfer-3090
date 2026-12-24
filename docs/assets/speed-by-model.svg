@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" role="img" aria-label="Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 133 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.">
+  <title>How fast each model answers, on one card</title>
+  <desc>Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 133 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.</desc>
+
+  <style>
+    .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
+    .t1 { fill: #0b0b0b; } .t2 { fill: #52514e; } .t3 { fill: #6f6e69; }
+    .grid { stroke: #e6e5df; } .base { stroke: #c3c2b7; } .ref { stroke: #52514e; stroke-dasharray: 4 3; }
+    .ours { fill: #2a78d6; } .alt { fill: #1baf7a; } .same { fill: #eb6834; } .prev { fill: #b5b3aa; }
+    .rep { fill: url(#hatch-speed-by-model); } .hatchbg { fill: #e4e2da; } .hatchln { stroke: #8f8d86; }
+    .win { fill: #1d5fb0; } .loss { fill: #b8471d; }
+    text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; }
+    @media (prefers-color-scheme: dark) {
+      .surface { fill: #1a1a19; stroke: rgba(255,255,255,0.12); }
+      .t1 { fill: #f4f3ef; } .t2 { fill: #c3c2b7; } .t3 { fill: #a3a29b; }
+      .grid { stroke: #2e2e2b; } .base { stroke: #4a4a46; } .ref { stroke: #c3c2b7; }
+      .ours { fill: #3987e5; } .alt { fill: #199e70; } .same { fill: #d95926; } .prev { fill: #6f6e69; }
+      .hatchbg { fill: #3a3935; } .hatchln { stroke: #8f8d86; }
+      .win { fill: #79b0f0; } .loss { fill: #f08a5d; }
+    }
+  </style>
+  <defs><pattern id="hatch-speed-by-model" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
+  <rect x="1" y="1" width="958" height="599" rx="14" class="surface" stroke-width="1"/>
+  <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">How fast each model answers, on one card</text>
+  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">Everyday prompts, one request, launcher or recommended settings. Prompt sets differ between models, so compare the</text>
+  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">two cards for a model before you compare models.</text>
+  <path class="ours" d="M32.0,142.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>RTX 3090 (24 GB)</title></path>
+  <text x="52.0" y="152.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">RTX 3090 (24 GB)</text>
+  <path class="alt" d="M186.0,142.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Tesla V100 (32 GB)</title></path>
+  <text x="206.0" y="152.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Tesla V100 (32 GB)</text>
+  <line x1="222.0" y1="168.0" x2="222.0" y2="461.0" class="base" stroke-width="1"/>
+  <text x="222.0" y="475.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">0</text>
+  <line x1="417.3" y1="168.0" x2="417.3" y2="461.0" class="grid" stroke-width="1"/>
+  <text x="417.3" y="475.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">100</text>
+  <line x1="612.7" y1="168.0" x2="612.7" y2="461.0" class="grid" stroke-width="1"/>
+  <text x="612.7" y="475.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">200</text>
+  <line x1="808.0" y1="168.0" x2="808.0" y2="461.0" class="grid" stroke-width="1"/>
+  <text x="808.0" y="475.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">300</text>
+  <text x="212.0" y="190.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.6-35B-A3B</text>
+  <path class="ours" d="M222.0,172.0 h526.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-526.5 z"><title>RTX 3090 (24 GB): Qwen3.6-35B-A3B 271.6 tok/s</title></path>
+  <text x="757.5" y="182.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">271.6</text>
+  <path class="alt" d="M222.0,187.0 h372.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-372.4 z"><title>Tesla V100 (32 GB): Qwen3.6-35B-A3B 192.7 tok/s</title></path>
+  <text x="603.4" y="197.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">192.7</text>
+  <text x="212.0" y="231.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen4-35B-A3B</text>
+  <path class="ours" d="M222.0,213.0 h522.0 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-522.0 z"><title>RTX 3090 (24 GB): Qwen4-35B-A3B 269.3 tok/s</title></path>
+  <text x="753.0" y="223.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">269.3</text>
+  <path class="alt" d="M222.0,228.0 h301.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-301.5 z"><title>Tesla V100 (32 GB): Qwen4-35B-A3B 156.4 tok/s</title></path>
+  <text x="532.5" y="238.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">156.4</text>
+  <text x="212.0" y="272.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Ternary Bonsai 27B</text>
+  <path class="ours" d="M222.0,254.0 h461.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-461.3 z"><title>RTX 3090 (24 GB): Ternary Bonsai 27B 238.2 tok/s</title></path>
+  <text x="692.3" y="264.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">238.2</text>
+  <path class="alt" d="M222.0,269.0 h216.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-216.3 z"><title>Tesla V100 (32 GB): Ternary Bonsai 27B 112.8 tok/s</title></path>
+  <text x="447.3" y="279.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">112.8</text>
+  <text x="212.0" y="306.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Muse Glimmer 1.5 30B</text>
+  <path class="ours" d="M222.0,295.0 h313.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-313.4 z"><title>RTX 3090 (24 GB): Muse Glimmer 1.5 30B 162.5 tok/s</title></path>
+  <text x="544.4" y="305.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">162.5</text>
+  <text x="212.0" y="339.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-27B</text>
+  <path class="ours" d="M222.0,321.0 h256.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-256.2 z"><title>RTX 3090 (24 GB): Qwen3.8-27B 133.2 tok/s</title></path>
+  <text x="487.2" y="331.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">133.2</text>
+  <path class="alt" d="M222.0,336.0 h198.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-198.2 z"><title>Tesla V100 (32 GB): Qwen3.8-27B 103.5 tok/s</title></path>
+  <text x="429.2" y="346.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">103.5</text>
+  <text x="212.0" y="380.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-Flash-Next</text>
+  <path class="ours" d="M222.0,362.0 h214.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-214.8 z"><title>RTX 3090 (24 GB): Qwen3.8-Flash-Next 112 tok/s</title></path>
+  <text x="445.8" y="372.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">112</text>
+  <path class="alt" d="M222.0,377.0 h197.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-197.4 z"><title>Tesla V100 (32 GB): Qwen3.8-Flash-Next 103.1 tok/s</title></path>
+  <text x="428.4" y="387.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">103.1</text>
+  <text x="212.0" y="421.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Inkling-2-Mini 26B</text>
+  <path class="ours" d="M222.0,403.0 h199.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-199.1 z"><title>RTX 3090 (24 GB): Inkling-2-Mini 26B 104 tok/s</title></path>
+  <text x="430.1" y="413.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">104</text>
+  <path class="alt" d="M222.0,418.0 h248.0 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-248.0 z"><title>Tesla V100 (32 GB): Inkling-2-Mini 26B 129 tok/s</title></path>
+  <text x="479.0" y="428.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">129</text>
+  <text x="212.0" y="455.0" class="t2" font-size="12.5" font-weight="400" text-anchor="end">NemoChonk-Nano-95B</text>
+  <path class="ours" d="M222.0,444.0 h134.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-134.7 z"><title>RTX 3090 (24 GB): NemoChonk-Nano-95B 71.0 tok/s</title></path>
+  <text x="365.7" y="454.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">71.0</text>
+  <text x="808.0" y="491.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
+  <line x1="32" y1="503.0" x2="928" y2="503.0" class="grid" stroke-width="1"/>
+  <text x="32.0" y="521.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Writing code is usually faster than this: Qwen3.8-27B reaches 194.6 on the RTX 3090 and 147.0 on the V100. Ternary Bonsai ran a</text>
+  <text x="32.0" y="536.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">different release and test on each card (Bonsai 2 and 2.5).</text>
+  <text x="32.0" y="557.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One card, one request at a time · power limits and test prompts differ by model · 2026-10-14 to 2026-12-23 · ours: the best clean run</text>
+  <text x="32.0" y="572.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">for each · all measured by us on the physical card; conditions for every bar in docs/performance.md</text>
+</svg>

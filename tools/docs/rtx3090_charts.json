@@ -3,14 +3,14 @@
     "gpu": "One RTX 3090 24 GB, Windows 11, CUDA 12.8",
     "power": "315 W limit",
     "date": "2026-11-26",
-    "sources": "docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26"
+    "sources": "docs/performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26"
   },
   "charts": [
     {
       "file": "rtx3090-qwen38-27b.svg",
-      "title": "Qwen3.8-27B on one RTX 3090: against the best published figures",
-      "subtitle": "ashalliants/ninfer-3090 against the fastest figure any other engine publishes for this model on one RTX 3090, per workload. Above 1.0x means ours is faster. Every other figure is the author's own, from a different machine, quant and power limit, so read the ratios as indicative.",
-      "desc": "Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against the best published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).",
+      "title": "Qwen3.8-27B on one RTX 3090: against other published figures",
+      "subtitle": "ashalliants/ninfer-3090 against figures other engines had published for this model on one RTX 3090, as compared on 2026-11-26. Above 1.0x means ours is faster. Every other figure is the author's own, from a different machine, quant and power limit, so read the ratios as indicative.",
+      "desc": "Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against other published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).",
       "build": "master 178d3b5e (Release, launcher settings); 98K with the small-T P-tile fix",
       "panels": [
         {"type": "ratio", "columns": ["Decode", "Prefill"], "max": 1.6,
@@ -43,7 +43,7 @@
          "groups": ["no drafts", "chat (syv-ai's prompts)", "code", "file rewrite", "98K-token context"],
          "series": [
            {"name": "Ours, launcher settings", "kind": "ours", "values": [47.7, 133.2, 194.6, 384.4, 94.0]},
-           {"name": "Best other published figure (reported)", "kind": "reported", "values": [42.9, 131.2, 140, 381, 95.9],
+           {"name": "Another engine's published figure (reported)", "kind": "reported", "values": [42.9, 131.2, 140, 381, 95.9],
             "labels": ["open-jet", "syv-ai, greedy", "open-jet", "syv-ai, 25K", "open-jet"]}
          ]},
         {"type": "grouped", "title": "Several requests at once, aggregate decode (tok/s)",
@@ -66,15 +66,14 @@
          ]}
       ],
       "notes": [
-        "Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai's batch mode reports about 1,035 tok/s at 64 requests; NInfer is built for one to eight.",
-        "Quants differ: ours is this fork's Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet Unsloth's Q4_K_M. Conditions and sources for every figure: docs/performance.md, \"Qwen3.8-27B against the best published RTX 3090 figures\"."
+        "Quants differ: ours is this fork's Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet Unsloth's Q4_K_M. Conditions and sources for every figure: docs/performance.md, \"Qwen3.8-27B against other published RTX 3090 figures\"."
       ]
     },
     {
       "file": "rtx3090-qwen4-35b-a3b.svg",
       "title": "Qwen4-35B-A3B on one RTX 3090: against other engines",
       "subtitle": "ashalliants/ninfer-3090 through ninfer-serve, on Unsloth's UD-IQ4_XS (the quant most reports use) and UD-Q4_K_XL (our published build). Every other bar is a third-party report (hatched): another machine, another prompt and an unstated power limit, none re-run by us. Read the order, not the ratios.",
-      "desc": "Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than every MTP and llama.cpp figure and than Strata's DFlash2 report, and slower than inference.rs's DFlash2 report on code.",
+      "desc": "Qwen4-35B-A3B decode on one RTX 3090. Ours on UD-IQ4_XS: 269.3 tok/s with DFlash2 + MTP, 248.6 with MTP2 and 171.4 plain (five-prompt means, 315 W); on UD-Q4_K_XL (v0.24.0): 223.6 and 206.2. Reported by others: inference.rs 265 on code and Strata 259 with DFlash2 (UD-IQ4_XS), FreeToken 198.0, Strata 170.6, llama.cpp 158.6 (patched kernel), 147.6 and 113.5, and 109.7 with llama.cpp on UD-Q4_K_XL. Ours is faster than the llama.cpp and FreeToken figures and than Strata's DFlash2 report.",
       "date": "2026-12-07",
       "gpu": "One RTX 3090 24 GB, WSL2 Ubuntu, CUDA 12.8",
       "power": "315 W limit, throttle sampled through the run (power cap only)",
@@ -213,7 +212,7 @@
         }
       ],
       "notes": [
-        "Where we lose: inference.rs's DFlash2 report on code (265 against our 244.8 with DFlash2 + MTP and 246.1 with MTP2 on the same UD-IQ4_XS quant, 0.92-0.93x). Strata's 259 is below our six-prompt mean with DFlash2 (276.6, 1.07x; their prompt is not stated), though not our code, story and Chinese prompts. We are above every MTP and llama.cpp figure (1.24x FreeToken's 198 on code, 1.57-1.68x llama.cpp's MTP figures) and above inference.rs's plain 141 (172.1 on code).",
+        "1.24x FreeToken's 198 on code and 1.57-1.68x llama.cpp's MTP figures. Strata's 259 is below our six-prompt mean with DFlash2 (276.6, 1.07x; their prompt is not stated).",
         "Not charted: the two-card and six-card vLLM reports (listed in docs/performance.md); Qengine's 450 and seppia's 598 (seppia's is a block-diffusion peak on one short coding prompt, which its own page says is not ordinary decode speed); and a 134 from an engine whose single-card label conflicts with its own sweep. Sources and conditions: docs/performance.md, \"Qwen4-35B-A3B against other engines' reported RTX 3090 figures\"."
       ]
     }

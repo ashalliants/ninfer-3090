@@ -139,7 +139,7 @@ reverting a diff (-3.7% to -0.1%). Two lanes copy only for copies of 12+ tokens 
 the 16 columns, about a third slower in those rounds); three or more never copy (2.4x round cost).
 The `tuned` DFlash2 launchers pass it at one lane (+170 MiB planned, fits 188,416 tokens). The
 -0.7% at one lane on output that never copies is, as a leading hypothesis, buffer placement rather than
-n-gram work (see [performance](docs/performance.md#n-gram-copy-drafting-rtx-3090-qwen38-27b)): 18 MiB of
+n-gram work (see [performance](docs/performance/measurement-log.md#n-gram-copy-drafting-rtx-3090-qwen38-27b)): 18 MiB of
 padding in the persistent arena reproduced about the same cost with copies off, and the cost is absent in
 some sessions. No single buffer has been shown to carry it. Explaining turns
 read -4.8% on the replay but their answers differ between arms (round cost +0.4%). At two lanes a
@@ -1636,7 +1636,7 @@ roofline finally acquired a denominator; read them before the rest.
       instances left. MTP3 reasoning cohort on a Linux RTX 3090: C1 92.9, C8 376.2 tok/s (4.05x),
       from 63.3 and 221.5. What remains is gate_up at T=32 running at ~68% of the bf16 MMA peak, and
       the 5120-row Q5 shapes having too few CTAs at T=32. See
-      [docs/performance.md](docs/performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
+      [docs/performance.md](docs/performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
       The measurements below are the pre-small-T profile and stay for the record.
       Measured 2026-09-09 on the 27B, int8 KV, no speculation, `--decode-tokens 512
       --max-context 8192`, via `tools/bench/run_serve_concurrency.py --suite decode-saturation`:
@@ -2120,7 +2120,7 @@ roofline finally acquired a denominator; read them before the rest.
 PR #89 (`perf/small-t-mma`) put every 1-32-column Q4/Q5 decode GEMM on tensor-core small-T kernels
 and deleted the fused GDN projection-epilogue conv. MTP3 decode is 1.5x faster at C1 and 1.7x at
 C8 with perplexity bit-identical; the numbers, the per-Op table and the eight measured-and-rejected
-ideas live in [docs/performance.md](docs/performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
+ideas live in [docs/performance.md](docs/performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
 
 **Read those absolute microseconds with care.** They were measured on a rented Linux RTX 3090 at a
 350 W cap, whose probes read 892.8 GB/s and 81.8 TFLOPS BF16 -- not this box's 854.2 GB/s and 67.6

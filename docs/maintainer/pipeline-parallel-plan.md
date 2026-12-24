@@ -89,6 +89,9 @@ second GPU. Distinct ids are refused on Windows.
 
 ## What is not covered yet
 
+The user-facing list of checked combinations and startup refusals is in
+[multi-gpu.md](../multi-gpu.md#what-works-with-a-split); keep the two in step.
+
 - **Vision works, entirely on rank 0, with resident residency.** The tower, its encode workspace and
   the handoff live on the first device, and the visual columns are scattered into the residual before
   the stage loop, so a stage sees an ordinary residual; the multimodal `[3,T]` rope positions ride

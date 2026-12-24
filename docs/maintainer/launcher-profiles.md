@@ -39,7 +39,7 @@ vision-only launchers are gone: `tuned` serves vision in overlay residency, whic
 The Qwen3.8-27B `tuned` profile has three speculative variants, selected with `NINFER_SPEC`. Each
 carries the context, lane count and prefill chunk that fit it. On the RTX 3090 `dflash2` is the default
 for one and two lanes and `mtp` from three
-([measurements](../performance.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)), unless
+([measurements](../performance/measurement-log.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)), unless
 `--ngram-draft-tokens` or `--adaptive-draft-tokens` is given, which keeps `dflash2`:
 
 | `NINFER_SPEC` | flags | context (Linux / Windows) | lanes (Linux / Windows) |
@@ -56,7 +56,7 @@ window borrows from the output head and the embedding alone, and without the emb
 pair. With `mtp` at three or more lanes the server caps each request at 131,072 tokens and sizes
 the shared pool to the card (`--kv-capacity auto --device-state-slots 0`, no `--fit-context`); one
 and two lanes keep the pool of one context. Measured 2026-11-26 in
-[performance](../performance.md#qwen38-27b-hot-embedding-rows-and-a-shared-kv-pool-for-long-agent-sessions-2026-11-26).
+[performance](../performance/measurement-log.md#qwen38-27b-hot-embedding-rows-and-a-shared-kv-pool-for-long-agent-sessions-2026-11-26).
 
 The default artifact (`download-model qwen38-27b`) stores the token embedding as Q4 and the head as
 Q6, so none of the variants pass the `--embedding-q4` or `--lm-head-q6` load-time transcodes. The
@@ -85,13 +85,13 @@ is off there unless `NINFER_NGRAM=on`. The two-lane costs were measured at `NINF
 (the profile default), so with another draft count two lanes do not copy and the copy family is
 captured at batch one only. `NINFER_NGRAM=on` with
 `mtp` or `none`, or on the 35B-A3B profile (which has no DFlash2), is refused, because copy rounds ride on DFlash2. Tables are in
-[performance](../performance.md#n-gram-copy-drafting-rtx-3090-qwen38-27b).
+[performance](../performance/measurement-log.md#n-gram-copy-drafting-rtx-3090-qwen38-27b).
 
 MTP DRAFT COUNT, 2026-09-28. MTP now accepts `NINFER_DRAFT_TOKENS` up to 15 (it was capped at
 five). The `mtp` profiles keep three: it is best or within 2% on prose, while 7, 9 and 15 lose 12%,
 27% and 38% on a short story. On output that reproduces the prompt (editing and returning a file)
 11 to 15 decode 1.7-1.85x faster than three, and on newly written code seven is about 10% faster;
-the table is in [performance](../performance.md#choosing-the-draft-count-rtx-3090-qwen38-27b). Eight and above add a second CUDA
+the table is in [performance](../performance/measurement-log.md#choosing-the-draft-count-rtx-3090-qwen38-27b). Eight and above add a second CUDA
 Graph topology class on the 27B, about 64 MiB more reserved per lane, which the 27B `mtp` profile's
 ~1.2 GiB of headroom covers. Measured single-stream with the CLI; the two-lane server was not
 re-measured at larger counts.
@@ -122,7 +122,7 @@ DFlash2 and three 35B lanes -- and `--fit-context` fits a card that falls short 
 MTP generation on `rk4v4` were checked end to end through the server at these settings.
 
 The sections below record the measurements behind the earlier `rk8v4` defaults. Both are measured in
-[performance](../performance.md#recommended-configurations-rtx-3090-qwen38-27b). The
+[performance](../performance/measurement-log.md#recommended-configurations-rtx-3090-qwen38-27b). The
 `qwen3_8_27b.ninfer` that `download-model` fetches is the DFlash2 bundle and carries the MTP weights
 too, so one file serves all three.
 
@@ -507,7 +507,7 @@ shares. With DFlash2 the lanes change the speculation:
 `NINFER_NGRAM`, `NINFER_DRAFT_TOKENS` and `NINFER_PREFILL_CHUNK` override each column. Seven drafts beat
 15/7 from three lanes (a batch's verify costs its column count). From five lanes DFlash2's per-lane
 graphs no longer fit beside 4,096-token chunks on a 24 GB card; eight lanes start at 18,432 tokens of
-pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performance.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)). The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
+pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)). The `none` profile's 1 GiB of headroom keeps the KV pool from filling the card:
 with the default 256 MiB the fit sizes it to 168,960 tokens, past the driver's per-process budget under
 WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
 prefill in 4,096-token chunks: 2.6k tok/s against 1.97k at 1,024. With the

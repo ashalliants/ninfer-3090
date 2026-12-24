@@ -1,0 +1,67 @@
+# Several GPUs: pipeline stages (`--devices A,B,...`)
+
+`--devices 0,1` splits the model's layers into one pipeline stage per GPU. Each stage owns its
+layers whole: weights, the KV cache of its attention layers, the recurrent state of its GDN layers
+and the scratch it runs in. The point is memory. A model that does not fit one card, or a context
+that does not, spreads across several, and every card's memory is usable for KV.
+
+> **Not yet confirmed on two physical cards in this build.** The current engine has been checked with several stages sharing
+> one GPU (`--devices 0,0`). The runs on real pairs of cards [below](#measured-on-two-cards-2026-09-21) used the engine before
+> it. Compare the output with one card before you rely on a split.
+
+```
+ninfer-serve model.ninfer --devices 0,1
+ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
+```
+
+- **`--stage-layers A,B,...`** sets the layers per stage. Without it the split follows each
+  device's free memory, so the first GPU, which also carries the embedding and head, takes fewer
+  layers and the most KV cache fits on every card at once.
+- **The first GPU also holds the embedding, the output head and the round state.** The last stage
+  sends the residual back to it, one extra hop per forward pass.
+- **It is a memory feature, not a speed feature.** The stages run in sequence and each reads only
+  its own weights, so a single stream decodes about as fast as one GPU, minus the boundary hops.
+- **Linux only for real multi-GPU.** Repeating one id (`--devices 0,0`) puts several stages on one
+  card, saves no memory, and exercises the whole stage path; it is how the path is tested without a
+  second GPU, and it works on Windows too.
+- **Check vision on a split with `tools/vision_smoke.py`.** It starts `ninfer-serve` with the flags you give
+  it, sends a single image and concurrent multi-image requests, and exits 1 on any failure, for example
+  `python tools/vision_smoke.py --exe ./ninfer-serve --model models/qwen3_8_27b.ninfer -- --devices 0,1
+  --vision-residency overlay --max-concurrency 2 --max-context 24576 --kv-capacity 49152 --kv-dtype int8`.
+  (Releases up to v0.16.0 fail overlay vision on a split with "Paged KV page ranges are only defined for a
+  single-rank pool"; resident vision is not affected.)
+- **Boundary transfers stage through pinned host memory.** Peer access is not needed, and no
+  consumer PCIe pair measured so far offers it. Measured with `tools/tp_probe.cu` on rented 2x A4000
+  and 2x 3090 PCIe boxes, a staged transfer took about 0.03 ms at a decode-sized payload and several
+  milliseconds at a prefill-chunk-sized one, depending on the slot's link width.
+
+## What works with a split
+
+| | Checked |
+|---|---|
+| **Models** | Qwen3.8-27B on the current engine; Qwen3.6-27B on the earlier one |
+| **Drafting** | MTP and DFlash2, or none. The draft stays on the first GPU |
+| **KV formats** | `int8` and `rk4v4`. The others are accepted but have not been checked on a split |
+| **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
+| **Cache** | Prefix reuse, and pausing and replaying a request when KV runs short |
+
+Qwen3.6-35B-A3B is accepted too, with no split result recorded here.
+
+## What the server refuses
+
+These stop at startup with a message when `--devices` lists more than one stage:
+
+- **Models:** Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling-2-Mini, NemoChonk, Muse Glimmer 1.5, MiniCPM5, Nanbeige and
+  DeepSeek-V4.1-Flash run on one GPU. So does a model file with Hadamard-rotated weights in a later stage.
+- **Drafting:** `--mtp-batch-drafts` and DFlash2 tree verification (`--draft-tree on`).
+- **Other options:** LoRA adapters (`--lora`), lossy prefill, control vectors (GGUF `--graft` files), `--numeric-tripwire` and `--hot-embedding-rows`.
+- **Windows:** two different GPUs. Only a repeated id such as `--devices 0,0` is accepted there.
+
+## Measured on two cards (2026-09-21)
+
+These runs came before the current context engine and have not been repeated on it. Two rented Linux boxes (Qwen3.6-27B, int8 KV, no peer access on either): on 2x RTX 3090
+(PCIe 3.0 x16) greedy output is byte-identical to one card, decode is 48.5 tok/s against 46.9 on one
+card (105.3 against 100.2 with MTP3), prefill is unchanged, and `--kv-capacity auto` resolves the
+full 262,144-token context that one 24 GB card refuses. On 2x RTX A4000 the 27B runs at 262,144
+tokens with 24.1 tok/s decode (52.6 with MTP3) and 825 tok/s prefill. The tables, the cases checked
+and the design are in the [maintainer doc](maintainer/pipeline-parallel-plan.md).
