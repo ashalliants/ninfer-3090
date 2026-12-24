@@ -79,11 +79,14 @@ Mistral's 95.2B mixture-of-experts model (6.7B active per token), converted from
 
 ## The Tesla V100 archive
 
-Built for sm_70 with CUDA 12.8, without PTX. **VERIFICATION PENDING**
+Built for sm_70 with CUDA 12.8, without PTX. `ninfer-serve` holds sm_70 code only (339 images) and the 3090 archive's holds sm_86 only (337), so the two cannot be swapped by accident. The tarball is about 380 MB (`ninfer-serve` and `ninfer_bench` are each about 590 MB unpacked, `ninfer` is a link to `ninfer-serve`). **It was not served on a real V100 for this release.** It was built, checksummed and unpacked, and `./ninfer-serve --version` and `--help` ran on the 3090 PC (the launcher warns there that the card is not a V100). The 3090 archives do not start on a V100 and this one does not start on a 3090.
 
 ## Verification
 
-**PENDING.** To be filled in after the archive checks. The full test suite and all real-model tests were not run for the release itself, which builds only the three products.
+- **Windows zip** (about 1.3 GB): built from the release commit with VS 2022 and CUDA 12.8. The packager's check passed, and from an unpacked copy `ninfer.exe` and `ninfer-serve.exe` start and report `0.28.0-rtx3090+<commit>` with only Windows on `PATH`. Every file matches the inner `SHA256SUMS.txt`, the outer checksum file verifies, and the embedded notes match the committed ones.
+- **Linux RTX 3090 tarball** (about 480 MB): built under WSL from a `git archive` of the release commit (sm_86). A fresh unpack passes its inner and outer checksums; `./ninfer-serve --version` reports `0.28.0-rtx3090`; `./ninfer-serve --help` and `./run.sh --help` run; `ldd` shows nothing missing and matches v0.27.0's list. `scripts/check-linux-scripts.sh` passes.
+- **Linux Tesla V100 tarball** (about 380 MB): the same checks, run on the 3090 PC. Not run on a V100.
+- **Not run on a card:** none of the three archives was served on a GPU before publishing (the RTX 3090 was busy), so the default launcher profile has not been seen answering a chat request from these archives. The release builds only `ninfer`, `ninfer-serve` and `ninfer_bench`; the test suite and all real-model tests were not run for the release itself. Each feature's PR lists the tests that ran for it.
 
 ## What was not measured
 
