@@ -313,8 +313,10 @@ For DFlash:
 ```
 
 For Qwen3.8-27B artifacts containing the DFlash2 companion weights, select
-`--spec dflash2 --draft-tokens 7`, optionally with `--vision`; this is what
-the launchers pass. DFlash2 accepts every draft count from 1 through 15. Both `groupwise-int` and
+`--spec dflash2 --draft-tokens 7`, optionally with `--vision`; on an
+RTX 3090 this is what the server's tuned settings, and so the launchers, use for one or two requests at once.
+From three they use `--spec mtp --draft-tokens 3`, which is faster there; `--spec` (`NINFER_SPEC`) chooses,
+and `--ngram-draft-tokens` or `--adaptive-draft-tokens` keeps DFlash2. DFlash2 accepts every draft count from 1 through 15. Both `groupwise-int` and
 `nvfp4` artifacts use the same Engine route, including CUDA Graph, concurrent requests, sampling
 penalties, and prefix reuse. An artifact without the companion weights reports a missing DFlash2
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required

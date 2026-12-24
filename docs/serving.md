@@ -70,7 +70,7 @@ host cache and sampling, for the card the build is for. With only a model file t
   this reason, the startup log names the option that did it. They are also off for a model on a card its settings were
   not measured on, and the log says so.
 - `--profile tuned` keeps them beside your options: `--profile tuned --max-concurrency 4` picks the rest to suit four
-  lanes. The launchers pass it. It also uses them on a card they were not measured on. A model without measured
+  lanes (on an RTX 3090 the 27B then drafts with MTP instead of DFlash2, as it does from three). The launchers pass it. It also uses them on a card they were not measured on. A model without measured
   settings is refused.
 - `--profile none` turns them off.
 - `--prefer OPTION[=VALUE]` is for settings shared by several models: `--prefer spec=mtp`, `--prefer draft-tokens=2`,
