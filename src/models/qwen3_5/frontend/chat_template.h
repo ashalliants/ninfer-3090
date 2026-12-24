@@ -39,6 +39,8 @@ struct MediaPlaceholderByteSpec {
     text::ByteSpan bytes;
     Modality modality      = Modality::Image;
     std::size_t item_index = 0;
+    // End of the media part: past the closing wrapper the template wrote after the placeholder.
+    std::size_t part_end = 0;
 };
 
 struct MediaTokenRunByteSpec {

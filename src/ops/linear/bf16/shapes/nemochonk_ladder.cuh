@@ -55,7 +55,7 @@ Bf16Launch select(std::int32_t tokens) {
 #if defined(NINFER_SM70)
     // Volta keeps the generic route these shapes took before they were registered (its multi-column GEMV up to 16
     // tokens; the sliced-K MMA tiles below run there only through the mma.sync emulation). Not tuned on a V100.
-    return select_bf16_generic(N, tokens);
+    return select_bf16_generic(N, K, tokens);
 #else
     if constexpr (R == Rows::Narrow) {
         static_assert(K % SlicedNarrow::kBlockK == 0);

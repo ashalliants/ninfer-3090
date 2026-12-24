@@ -7,10 +7,12 @@
 #include "models/qwen3_5/program/vision_control.h"
 #include "ninfer/ops/add_bias.h"
 #include "ninfer/ops/gelu.h"
+#include "ninfer/ops/glimmer.h"
 #include "ninfer/ops/layer_norm.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rope.h"
+#include "ninfer/ops/scatter.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/vision_pos_embed.h"
 
@@ -56,6 +58,7 @@ struct VisionWorkspaceLayout {
     TensorRegion pos_weights;
     TensorRegion x;
     TensorRegion patch_bf16;
+    TensorRegion pre_normalized, window_slots, window_offsets, window_blocks;
     TensorRegion attended;
     TensorRegion qkv;
     TensorRegion attention_norm;
@@ -65,6 +68,7 @@ struct VisionWorkspaceLayout {
     TensorRegion mlp_norm;
     TensorRegion normalized;
     TensorRegion merger_hidden;
+    TensorRegion adapter_hidden;
     LayoutRegion patch_scratch, qkv_scratch, projection_scratch;
     LayoutRegion up_scratch, down_scratch, merger_first_scratch, merger_second_scratch;
     std::size_t bytes = 0;
@@ -145,6 +149,18 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
             out.pos_indices     = add(DType::I32, {4, patches}, "vision position indices");
             out.pos_weights     = add(DType::FP32, {4, patches}, "vision position weights");
         }
+        if (config.pre_norm) {
+            auto pre_norm_scope = builder.scope();
+            out.pre_normalized  = add(DType::BF16, {dimension(config.hidden_size), patches},
+                                      "vision pre-norm residual");
+            if (config.window_side != 0) {
+                out.window_slots = add(DType::I32, {tokens}, "vision window slots");
+            }
+        }
+        if (config.window_side != 0) {
+            // A window holds at least one merge block, whatever the grid.
+            out.window_offsets = add(DType::I32, {tokens + 1}, "vision window offsets");
+        }
         {
             auto attention_scope = builder.scope();
             out.qkv = add(DType::BF16, {3 * dimension(config.hidden_size), patches}, "vision QKV");
@@ -152,13 +168,18 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
                                          "vision attention norm/attended");
             out.attended           = out.attention_norm;
             // The QKV projection's scratch also serves the attention after it.
-            out.qkv_scratch = scratch(
-                std::max(qkv_bytes,
-                         ops::packed_softmax_attention_uniform_workspace_capacity_bytes(
-                             {dimension(config.hidden_size / config.num_heads),
-                              dimension(config.num_heads), dimension(config.num_heads)},
-                             patches)),
-                "QKV / attention scratch");
+            const ops::AttentionHeadGeometry heads{dimension(config.hidden_size / config.num_heads),
+                                                   dimension(config.num_heads),
+                                                   dimension(config.num_heads)};
+            std::size_t attention_bytes =
+                ops::packed_softmax_attention_uniform_workspace_capacity_bytes(heads, patches);
+            if (config.window_side != 0) {
+                attention_bytes = std::max(
+                    attention_bytes, ops::packed_softmax_attention_workspace_capacity_bytes(
+                                         heads, minimum_patches, patches, 1, tokens));
+            }
+            out.qkv_scratch =
+                scratch(std::max(qkv_bytes, attention_bytes), "QKV / attention scratch");
             out.projection_scratch = scratch(projection_bytes, "attention output scratch");
             out.projected =
                 alias_tensor(out.qkv, DType::BF16, {dimension(config.hidden_size), patches},
@@ -179,18 +200,28 @@ VisionWorkspaceLayout build_workspace_layout(const VisionConfig& config,
         auto merger_scope = builder.scope();
         out.normalized =
             add(DType::BF16, {dimension(config.hidden_size), patches}, "vision merger norm");
-        out.merger_first_scratch =
-            scratch(capacity(parameters.merger_fc1, 1, tokens), "merger first scratch");
+        std::size_t first_bytes = capacity(parameters.merger_fc1, 1, tokens);
+        if (config.window_side != 0) {
+            out.window_blocks = add(DType::I32, {tokens}, "vision window blocks");
+        }
         out.merger_hidden = alias_tensor(
-            out.x, DType::BF16, {dimension(config.merger_width()), tokens}, "merger hidden");
+            out.x, DType::BF16, {dimension(config.projector_width()), tokens}, "merger hidden");
+        if (config.adapter) {
+            // The second layer writes over the normalized patches the first one has read.
+            out.adapter_hidden =
+                alias_tensor(out.normalized, DType::BF16,
+                             {dimension(config.projector_width()), tokens}, "adapter hidden");
+            first_bytes = std::max(first_bytes, capacity(parameters.merger_fc2, 1, tokens));
+        }
+        out.merger_first_scratch = scratch(first_bytes, "merger first scratch");
     }
     out.bytes                = builder.finish(1, "vision workspace");
-    const auto final_scratch = std::max(std::size_t{1}, capacity(parameters.merger_fc2, 1, tokens));
+    const auto final_scratch = std::max(std::size_t{1}, capacity(parameters.output(), 1, tokens));
     {
         LayoutBuilder finish;
         (void)finish.add(handoff_offset_bytes, kWorkspaceAlignment, "handoff start");
         (void)finish.add(
-            checked_mul(checked_mul(parameters.merger_fc2.weight.n, tokens64, "output elements"), 2,
+            checked_mul(checked_mul(parameters.output().weight.n, tokens64, "output elements"), 2,
                         "output bytes"),
             1, "handoff");
         out.merger_second_scratch =
@@ -217,7 +248,7 @@ std::size_t merger_hidden_bytes(const VisionConfig& config, std::size_t merged_t
         throw std::invalid_argument("Vision merger hidden extent must fit positive int32");
     }
     Tensor tensor(nullptr, DType::BF16,
-                  {dimension(config.merger_width()), static_cast<std::int32_t>(merged_tokens)});
+                  {dimension(config.projector_width()), static_cast<std::int32_t>(merged_tokens)});
     return tensor.bytes();
 }
 
@@ -253,7 +284,7 @@ VisionWorkspacePlan VisionContext::plan_workspace(const VisionConfig& config,
         throw std::invalid_argument("Vision workspace extents must be positive");
     }
     VisionWorkspacePlan out;
-    out.output_hidden          = parameters.merger_fc2.weight.n;
+    out.output_hidden          = parameters.output().weight.n;
     out.max_merged_tokens      = max_merged_tokens;
     out.general_capacity_bytes = general_capacity_bytes;
     out.handoff_offset_bytes =
@@ -304,7 +335,7 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         checked_mul(patches64, dimension(config_.patch_width()), "patch elements")) {
         throw std::invalid_argument("Vision processor patch buffer has invalid shape");
     }
-    if (output.dtype != DType::BF16 || output.ne[0] != parameters_.merger_fc2.weight.n ||
+    if (output.dtype != DType::BF16 || output.ne[0] != parameters_.output().weight.n ||
         output.ne[1] != static_cast<std::int32_t>(tokens64) || output.ne[2] != 1 ||
         output.ne[3] != 1 || !output.is_contiguous() || output.data == nullptr) {
         throw std::invalid_argument("Vision output must be contiguous BF16 [H,V]");
@@ -318,9 +349,17 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
     if (layout.bytes > plan.encode_peak_bytes || backing.bytes < plan.capacity_bytes) {
         throw std::invalid_argument("Vision workspace capacity is too small for request");
     }
+    const bool windows = config_.window_side != 0;
+    if (windows && (control.window_slots.size() != tokens64 ||
+                    control.window_blocks.size() != tokens64 || control.window_offsets.size() < 2 ||
+                    control.window_offsets.size() > tokens64 + 1)) {
+        throw std::invalid_argument("Vision item control does not carry the tower's windows");
+    }
     const auto patches  = static_cast<std::int32_t>(patches64);
     const auto tokens   = static_cast<std::int32_t>(tokens64);
     cudaStream_t stream = stream_;
+    const std::int32_t head_dim = dimension(config_.hidden_size / config_.num_heads);
+    const std::int32_t heads    = dimension(config_.num_heads);
 
     const auto project = [&](const Tensor& x, const LinearParameters& p, Tensor& out,
                              const LayoutRegion& region) {
@@ -339,7 +378,9 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         copy_host(item.patches.data(), patch_bf16, stream);
         if (weight_stream != nullptr) { weight_stream->prelude_ready(stream); }
         project(patch_bf16, parameters_.patch_embedding, x, layout.patch_scratch);
-        ops::add_bias(parameters_.patch_embedding_bias, x, stream);
+        if (parameters_.patch_embedding_bias.data != nullptr) {
+            ops::add_bias(parameters_.patch_embedding_bias, x, stream);
+        }
         // The artifact records the source table shape [rows,hidden], while Tensor's
         // contiguous matrix convention is [inner,columns]. The payload is already
         // row-major, so this is a zero-copy [hidden,rows] view, not a transpose.
@@ -348,6 +389,28 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
         Tensor position_table = parameters_.position_embedding.reshape(
             {dimension(config_.hidden_size), dimension(config_.num_position_embeddings)});
         ops::vision_pos_embed_add(position_table, pos_indices, pos_weights, x, stream);
+        if (parameters_.pre_norm) {
+            Tensor normalized = layout.pre_normalized.bind(backing);
+            ops::layer_norm(x, parameters_.pre_norm->weight, parameters_.pre_norm->bias,
+                            config_.layer_norm_eps, normalized, stream);
+            if (windows) {
+                // Whole merge blocks move, so the projector still finds each one's patches adjacent.
+                Tensor slots = layout.window_slots.bind(backing);
+                copy_host(control.window_slots.data(), slots, stream);
+                const std::int32_t width = dimension(config_.merger_width());
+                Tensor ordered           = x.view({width, tokens});
+                ops::scatter(normalized.view({width, tokens}), slots, ordered, stream);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(x.data, normalized.data, x.bytes(),
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+        }
+    }
+    Tensor window_offsets;
+    if (windows) {
+        window_offsets = layout.window_offsets.bind(backing).slice(
+            0, 0, static_cast<std::int32_t>(control.window_offsets.size()));
+        copy_host(control.window_offsets.data(), window_offsets, stream);
     }
     for (std::size_t layer = 0; layer < parameters_.layers.size(); ++layer) {
         nvtx::ScopedRange layer_range(nvtx::Name::VisionLayer, nvtx::Category::Vision,
@@ -365,37 +428,35 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                 Tensor qkv = layout.qkv.bind(backing);
                 {
                     Tensor h = layout.attention_norm.bind(backing);
-                    ops::layer_norm(x, block.norm1.weight, block.norm1.bias, 1.0e-6F, h, stream);
+                    ops::layer_norm(x, block.norm1.weight, block.norm1.bias, config_.layer_norm_eps, h, stream);
                     project(h, block.qkv, qkv, layout.qkv_scratch);
                 }
                 ops::add_bias(block.qkv_bias, qkv, stream);
                 const std::int32_t plane      = dimension(config_.hidden_size);
                 const std::size_t plane_bytes = static_cast<std::size_t>(plane) * 2;
-                Tensor q(qkv.data, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
+                Tensor q(qkv.data, DType::BF16, {head_dim, heads, patches});
                 Tensor k(static_cast<unsigned char*>(qkv.data) + plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
+                         {head_dim, heads, patches});
                 Tensor v(static_cast<unsigned char*>(qkv.data) + 2 * plane_bytes, DType::BF16,
-                         {dimension(config_.hidden_size / config_.num_heads),
-                          dimension(config_.num_heads), patches});
+                         {head_dim, heads, patches});
                 q.nb[2] = qkv.nb[1];
                 k.nb[2] = qkv.nb[1];
                 v.nb[2] = qkv.nb[1];
-                ops::rope(position_ids, dimension(config_.hidden_size / config_.num_heads),
-                          10'000.0F, q, k, ctx_.execution_view().on_stream(stream));
-                Tensor attended_heads =
-                    attended.view({dimension(config_.hidden_size / config_.num_heads),
-                                   dimension(config_.num_heads), patches});
+                ops::rope(position_ids, head_dim, config_.rope_theta, q, k,
+                          ctx_.execution_view().on_stream(stream));
+                Tensor attended_heads = attended.view({head_dim, heads, patches});
                 WorkspaceArena attention_scratch(layout.qkv_scratch.bind(backing));
-                ops::packed_softmax_attention(
-                    q, k, v,
-                    {dimension(config_.hidden_size / config_.num_heads),
-                     dimension(config_.num_heads), dimension(config_.num_heads)},
-                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(config_.hidden_size /
-                                                                           config_.num_heads))),
-                    control.segment_length, attention_scratch, attended_heads, stream);
+                const auto scale =
+                    static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+                if (config_.windowed(layer)) {
+                    ops::packed_softmax_attention(q, k, v, {head_dim, heads, heads}, scale,
+                                                  window_offsets, attention_scratch, attended_heads,
+                                                  stream);
+                } else {
+                    ops::packed_softmax_attention(q, k, v, {head_dim, heads, heads}, scale,
+                                                  control.segment_length, attention_scratch,
+                                                  attended_heads, stream);
+                }
             }
             Tensor projected = layout.projected.bind(backing);
             project(attended, block.output, projected, layout.projection_scratch);
@@ -409,11 +470,11 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
             Tensor up   = layout.mlp_up.bind(backing);
             {
                 Tensor h = layout.mlp_norm.bind(backing);
-                ops::layer_norm(x, block.norm2.weight, block.norm2.bias, 1.0e-6F, h, stream);
+                ops::layer_norm(x, block.norm2.weight, block.norm2.bias, config_.layer_norm_eps, h, stream);
                 project(h, block.fc1, up, layout.up_scratch);
             }
             ops::add_bias(block.fc1_bias, up, stream);
-            ops::gelu(up, ops::GeluMode::Tanh, stream);
+            ops::gelu(up, config_.exact_gelu ? ops::GeluMode::Exact : ops::GeluMode::Tanh, stream);
             project(up, block.fc2, down, layout.down_scratch);
             ops::add_bias(block.fc2_bias, down, stream);
             ops::residual_add(down, x, stream);
@@ -425,15 +486,30 @@ void VisionContext::encode(const VisionItemView& item, Tensor& output, DeviceSpa
                                       static_cast<std::uint64_t>(tokens64));
         Tensor normalized = layout.normalized.bind(backing);
         if (weight_stream != nullptr) { weight_stream->merger_ready(stream); }
-        ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias, 1.0e-6F,
-                        normalized, stream);
+        ops::layer_norm(x, parameters_.merger_norm.weight, parameters_.merger_norm.bias,
+                        config_.layer_norm_eps, normalized, stream);
         Tensor merged = normalized.view({dimension(config_.merger_width()), tokens});
         Tensor hidden = layout.merger_hidden.bind(backing);
         project(merged, parameters_.merger_fc1, hidden, layout.merger_first_scratch);
-        ops::add_bias(parameters_.merger_fc1_bias, hidden, stream);
+        if (parameters_.merger_fc1_bias.data != nullptr) {
+            ops::add_bias(parameters_.merger_fc1_bias, hidden, stream);
+        }
         ops::gelu(hidden, ops::GeluMode::Exact, stream);
-        project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
-        ops::add_bias(parameters_.merger_fc2_bias, output, stream);
+        if (config_.adapter) {
+            Tensor second = layout.adapter_hidden.bind(backing);
+            project(hidden, parameters_.merger_fc2, second, layout.merger_first_scratch);
+            ops::gelu(second, ops::GeluMode::Exact, stream);
+            // Back to prepared order, into the front of the workspace: `second` can lie under the
+            // output region, which only the last projection may write.
+            Tensor blocks = layout.window_blocks.bind(backing);
+            copy_host(control.window_blocks.data(), blocks, stream);
+            ops::scatter(second, blocks, hidden, stream);
+            project(hidden, *parameters_.projection, output, layout.merger_second_scratch);
+            ops::rms_normalize(output, config_.adapter->norm_eps, output, stream);
+        } else {
+            project(hidden, parameters_.merger_fc2, output, layout.merger_second_scratch);
+            ops::add_bias(parameters_.merger_fc2_bias, output, stream);
+        }
     }
 }
 
@@ -460,7 +536,7 @@ VisionPrefillSession::VisionPrefillSession(
     : device_(device), parameters_(parameters), workspace_{}, workspace_plan_(window_plan),
       prompt_(prompt), plan_(plan), bridge_staging_(bridge_staging) {
     const std::size_t column_bytes =
-        static_cast<std::size_t>(parameters.vision.value().merger_fc2.weight.n) * 2;
+        static_cast<std::size_t>(parameters.vision.value().output().weight.n) * 2;
     if (bridge_staging_.data == nullptr || bridge_staging_.bytes < column_bytes) {
         throw std::invalid_argument("Vision overlay bridge staging is too small");
     }

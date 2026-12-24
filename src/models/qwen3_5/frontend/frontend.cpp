@@ -116,19 +116,22 @@ std::uint64_t positive_u64(std::int64_t value, std::string_view field) {
     return static_cast<std::uint64_t>(value);
 }
 
-void validate_pixel_pipeline(const Json& config, std::string_view resource) {
+void validate_pixel_pipeline(const Json& config, std::string_view resource,
+                             const fi::MediaProfile& profile) {
     for (const char* flag : {"do_resize", "do_rescale", "do_normalize", "do_convert_rgb"}) {
         if (config.contains(flag) && (!config[flag].is_boolean() || !config[flag].get<bool>())) {
             throw std::invalid_argument(std::string(resource) + "." + flag +
                                         " must be enabled for the compiled pixel pipeline");
         }
     }
+    // Pillow's codes: 1 Lanczos, 3 bicubic.
     if (config.contains("resample") &&
-        (!config["resample"].is_number_integer() || config["resample"].get<int>() != 3)) {
-        throw std::invalid_argument(std::string(resource) +
-                                    ".resample must select bicubic interpolation");
+        (!config["resample"].is_number_integer() ||
+         config["resample"].get<int>() != (profile.lanczos ? 1 : 3))) {
+        throw std::invalid_argument(std::string(resource) + ".resample must select " +
+                                    (profile.lanczos ? "Lanczos" : "bicubic") + " interpolation");
     }
-    if (require_integer(config, "patch_size", resource) != 16 ||
+    if (require_integer(config, "patch_size", resource) != profile.patch ||
         require_integer(config, "temporal_patch_size", resource) != 2 ||
         require_integer(config, "merge_size", resource) != 2) {
         throw std::invalid_argument(std::string(resource) +
@@ -155,18 +158,38 @@ void validate_pixel_pipeline(const Json& config, std::string_view resource) {
     }
 }
 
-fi::ProcessorOptions processor_options(const FrontendResources& resources) {
+fi::ProcessorOptions processor_options(const FrontendResources& resources,
+                                       Architecture architecture) {
+    fi::ProcessorOptions options;
+    if (architecture == Architecture::Glimmer) {
+        options.profile = fi::MediaProfile::muse_glimmer();
+    }
     const Json image =
         parse_resource_json(resources.preprocessor_config_json, "preprocessor_config.json");
     const Json video = parse_resource_json(resources.video_preprocessor_config_json,
                                            "video_preprocessor_config.json");
-    validate_pixel_pipeline(image, "preprocessor_config.json");
-    validate_pixel_pipeline(video, "video_preprocessor_config.json");
+    validate_pixel_pipeline(image, "preprocessor_config.json", options.profile);
+    validate_pixel_pipeline(video, "video_preprocessor_config.json", options.profile);
+    if (architecture == Architecture::Glimmer) {
+        // Muse Glimmer bounds an image in tokens; it has no pixel limits of its own.
+        const auto factor = static_cast<std::uint64_t>(options.profile.factor());
+        const std::uint64_t tokens =
+            positive_u64(require_integer(image, "max_image_tokens", "preprocessor_config.json"),
+                         "max_image_tokens");
+        if (tokens > kMaximumVisionItemTokens) {
+            throw std::invalid_argument(
+                "preprocessor_config.json.max_image_tokens exceeds the Vision execution capacity");
+        }
+        options.image_min_pixels = 1;
+        options.image_max_pixels = tokens * factor * factor;
+        options.video_min_pixels = 1;
+        options.video_max_pixels = options.image_max_pixels;
+        return options;
+    }
 
     const Json& image_size = require_object(image, "size", "preprocessor_config.json");
     const Json& video_size = require_object(video, "size", "video_preprocessor_config.json");
 
-    fi::ProcessorOptions options;
     options.image_min_pixels =
         positive_u64(require_integer(image_size, "shortest_edge", "preprocessor_config.json.size"),
                      "image shortest_edge");
@@ -767,7 +790,8 @@ public:
     Impl(const FrontendResources& resources, FrontendOptions options)
         : chat_template(compile_chat_template(resources, options.chat_template_path, options.architecture)),
           tokenizer(resources.tokenizer),
-          processor(options.vision_enabled ? processor_options(resources) : fi::ProcessorOptions{}),
+          processor(options.vision_enabled ? processor_options(resources, options.architecture)
+                                           : fi::ProcessorOptions{}),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           grafts(std::move(options.grafts)), steering_names(std::move(options.steering_names)),
           lora_names(std::move(options.lora_names)), architecture(options.architecture) {
@@ -783,7 +807,8 @@ public:
             // item at the configured pixel ceilings (--vision-max-merged lowers them); a prompt
             // whose items together need more than it holds is refused.
             const std::uint64_t minimum_live =
-                fi::nominal_item_vision_tokens(processor) * kPreparedPatchBytesPerVisionToken;
+                fi::nominal_item_vision_tokens(processor) *
+                processor.profile.patch_bytes_per_token();
             if (minimum_live > options.media_live_bytes) {
                 throw std::invalid_argument(
                     "media live-byte capacity (--media-live-mib) cannot hold one Vision item at "

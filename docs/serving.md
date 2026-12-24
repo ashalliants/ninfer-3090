@@ -451,6 +451,13 @@ request log line reports `overlay=<windows>x<conc|excl|mixed>[+ahead] <ms> (evic
 restore <ms>, staged <MiB>)`, where `+ahead` marks windows that encoded beside other lanes' work,
 and the JSON record carries `vision_overlay`, including `exclusive_windows` and `ahead_windows`.
 
+Muse Glimmer 1.5 takes images the same way, from an artifact with
+[its vision tower](weight-conversion.md#muse-glimmer-15-images), in user messages and tool results. An image
+takes up to 4,096 tokens (3.2 megapixels); larger ones are scaled down. It takes no video: send frames as images.
+Its tower is 3.6 GiB, so use overlay residency on a 24 GB card, as the tuned settings do. A 1280x720 image adds
+about 0.9 s before the first token ([measurements](performance.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24));
+`--vision-max-merged` makes images smaller and faster.
+
 ## Endpoints
 
 | Method and path | Behavior |

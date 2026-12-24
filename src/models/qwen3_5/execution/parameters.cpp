@@ -368,7 +368,8 @@ public:
     VisionParameters vision(const VisionWeights& w) const {
         VisionParameters out;
         out.patch_embedding      = linear(w.patch_embedding);
-        out.patch_embedding_bias = tensor(w.patch_embedding_bias);
+        if (w.patch_embedding_bias) { out.patch_embedding_bias = tensor(*w.patch_embedding_bias); }
+        if (w.pre_norm) { out.pre_norm = norm(*w.pre_norm); }
         out.position_embedding   = tensor(w.position_embedding);
         out.layers.reserve(w.layers.size());
         for (std::size_t i = 0; i < w.layers.size(); ++i) {
@@ -397,8 +398,9 @@ public:
         out.merger_norm     = norm(w.merger_norm);
         out.merger_fc1      = linear(w.merger_fc1);
         out.merger_fc2      = linear(w.merger_fc2);
-        out.merger_fc1_bias = tensor(w.merger_fc1_bias);
-        out.merger_fc2_bias = tensor(w.merger_fc2_bias);
+        if (w.merger_fc1_bias) { out.merger_fc1_bias = tensor(*w.merger_fc1_bias); }
+        if (w.merger_fc2_bias) { out.merger_fc2_bias = tensor(*w.merger_fc2_bias); }
+        if (w.projection) { out.projection = linear(*w.projection); }
         return out;
     }
 

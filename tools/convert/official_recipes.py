@@ -388,6 +388,13 @@ def qwen4_exp_gguf(model, recipe, sources):
         )
 
 
+def glimmer_vision_bf16(model, recipe, sources):
+    """Muse Glimmer's vision tower, every trained BF16 word kept."""
+    for name, parameter in model.parameters.items():
+        if name.startswith("vision/") and parameter.projection:
+            recipe.assign(name, format="bf16", method=cast_direct)
+
+
 def glimmer_1_5_int4(model, recipe, sources):
     """Muse Glimmer 1.5 from Meta's INT4 QAT checkpoint, every trained text weight kept exactly.
 
@@ -396,10 +403,12 @@ def glimmer_1_5_int4(model, recipe, sources):
     arithmetic the model was trained for (dynamic INT8 activations). The token embedding is BF16, which
     holds every trained value exactly. The DFlash2 drafter (BF16 source) takes ggml's Q4_K quantization
     for its attention-output and MLP projections, Q4 for its feature projection and Q8 for the rest.
+    The vision tower stays BF16.
     """
     if model.config.get("model_type") != glimmer.MODEL_TYPE:
         raise ValueError("this official recipe requires the Muse Glimmer model")
     _optional(model, recipe)
+    glimmer_vision_bf16(model, recipe, sources)
     # The drafter's wide projections (BF16 source) take ggml's own Q4_K quantization, so they run on
     # the target's GGML Q4_K linears, small-T int8 route included (at Q8, or on the Q4 format's A16
     # routes, they cost a fifth of every draft-and-verify round). The feature projection's K, 5 x 6656,
@@ -426,6 +435,8 @@ def glimmer_1_5_int4(model, recipe, sources):
             method=import_encoded,
             activation_policy="AllowA8" if parameter.projection else None,
         )
+
+
 def nanbeige_bf16(model, recipe, sources):
     """Nanbeige in BF16 (direct): every projection and the embedding/head are stored as BF16.
 

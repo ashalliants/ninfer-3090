@@ -37,6 +37,12 @@ void parse_resources(FrontendResources& resources, const Config& config) {
                 throw artifact::ArtifactError(
                     "Vision processor geometry differs from component config");
             }
+            if (value.contains("max_image_tokens") &&
+                artifact::require_u64(value.at("max_image_tokens"), "max_image_tokens", true) !=
+                    config.vision->max_item_tokens) {
+                throw artifact::ArtifactError(
+                    "Vision processor max_image_tokens differs from component config");
+            }
         }
     }
     if (config.draft && config.draft->dflash2 && config.draft->dflash2->selector_top_k > count) {

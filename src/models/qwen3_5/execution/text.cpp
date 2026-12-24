@@ -957,7 +957,7 @@ TextContext::AttentionInputs TextContext::attention_inputs(const BlockParameters
     }
     if (config_.glimmer) {
         // Weightless query/key norms; the query's 3.87 is in attention_scale(). Only sliding layers rotate,
-        // the whole head, at the text positions (Glimmer has no Vision, so they are one plane of T).
+        // the whole head, at the text positions (one plane of T, media tokens included).
         if (layer < 0) { throw std::logic_error("Glimmer attention inputs need their layer"); }
         const Tensor positions = rope_for_op.view({T});
         const bool rotate      = config_.glimmer->sliding.at(static_cast<std::size_t>(layer));
@@ -1979,7 +1979,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
 
             const std::int32_t rope_axes =
-                multimodal != nullptr ? 3 : (explicit_text_positions || rope_delta_ != 0 ? 1 : 0);
+                multimodal != nullptr ? (config_.glimmer ? 1 : 3)
+                                      : (explicit_text_positions || rope_delta_ != 0 ? 1 : 0);
             const bool overlay_staging   = !vision_chunk.host_embeddings.empty();
             const auto roots             = workspace::text_prefill_roots(
                 work_, config_, len, rope_axes,
@@ -1994,9 +1995,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             std::vector<std::int32_t> rope_positions_host;
             if (multimodal != nullptr) {
                 rope_positions = roots.rope_positions;
-                rope_positions_host.resize(static_cast<std::size_t>(3) * len);
+                rope_positions_host.resize(static_cast<std::size_t>(rope_axes) * len);
                 const std::size_t prompt_tokens = multimodal->token_ids.size();
-                for (int axis = 0; axis < 3; ++axis) {
+                for (int axis = 0; axis < rope_axes; ++axis) {
                     const auto* src = multimodal->positions.data() +
                                       static_cast<std::size_t>(axis) * prompt_tokens + prompt_t0;
                     std::copy_n(src, len,

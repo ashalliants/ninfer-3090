@@ -2,11 +2,11 @@
   "schema": "ninfer.artifact-manifest",
   "schema_version": 2,
   "artifact": {
-    "filename": "glimmer15.ninfer",
-    "bytes": 19597438208,
-    "sha256": "1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a",
+    "filename": "glimmer15-vision.ninfer",
+    "bytes": 23441319168,
+    "sha256": "0f8ab7b69ca5d00c35ab3dace9a8822ed66ce3e533b814028c28451c234cbfc6",
     "container_version": 3,
-    "artifact_id": "5da448118c074f868dc2554a16cd271a",
+    "artifact_id": "82dc2ec6532148bcbc8ee08c041ccd91",
     "architecture": "MuseGlimmerForConditionalGeneration",
     "name": "Muse-Glimmer-1.5-30B-NInfer-3090",
     "components": {
@@ -134,6 +134,81 @@
           }
         },
         "target": "text"
+      },
+      "vision": {
+        "config": {
+          "model_type": "muse_glimmer_vision",
+          "depth": 50,
+          "hidden_size": 1536,
+          "intermediate_size": 8960,
+          "num_heads": 16,
+          "patch_size": 14,
+          "temporal_patch_size": 2,
+          "spatial_merge_size": 2,
+          "num_position_embeddings": 1024,
+          "layer_types": [
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "window_attention",
+            "window_attention",
+            "full_attention",
+            "window_attention",
+            "full_attention"
+          ],
+          "layer_norm_eps": 9.999999747378752e-06,
+          "rope_theta": 10000.0,
+          "projector_hidden_size": 4096,
+          "projector_norm_eps": 9.999999747378752e-06,
+          "max_image_tokens": 4096
+        },
+        "target": "text",
+        "resources": {
+          "preprocessor_config.json": "resource/vision/preprocessor_config.json",
+          "video_preprocessor_config.json": "resource/vision/video_preprocessor_config.json"
+        }
       }
     }
   },
@@ -149,12 +224,18 @@
       "revision": "f8417c127ef82fd30337acd210ea2a89c9f9f65c",
       "license": "Apache-2.0",
       "used_for": "DFlash2 drafter (BF16 source, quantized: GGML Q4_K, Q4 and Q8)"
+    },
+    "vision": {
+      "repo_id": "meta-models/Muse-Glimmer-1.5-30B",
+      "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+      "license": "Apache-2.0",
+      "used_for": "Vision tower (BF16, unchanged values; the columns of two matrices reordered) and image preprocessing settings"
     }
   },
   "conversion": {
     "recipe_id": "glimmer_1_5_int4",
     "converter_repository": "https://github.com/ashalliants/ninfer-3090",
-    "command": "python -m tools.convert --model Muse-Glimmer-1.5-30B-INT4 --recipe glimmer_1_5_int4 --components text,dflash2 --source dflash2=Muse-Glimmer-1.5-30B-assistant --name Muse-Glimmer-1.5-30B-NInfer-3090 --out glimmer15.ninfer --device cpu"
+    "command": "python -m tools.convert --model Muse-Glimmer-1.5-30B-INT4 --recipe glimmer_1_5_int4 --components text,dflash2 --source dflash2=Muse-Glimmer-1.5-30B-assistant --name Muse-Glimmer-1.5-30B-NInfer-3090 --out glimmer15.ninfer --device cpu && python -m tools.convert.add_mmproj glimmer15.ninfer Muse-Glimmer-1.5-30B glimmer15-vision.ninfer"
   },
   "runtime": {
     "repository": "https://github.com/ashalliants/ninfer-3090",
@@ -167,22 +248,22 @@
     }
   },
   "inventory": {
-    "objects": 489,
-    "tensors": 485,
-    "resources": 4,
-    "bindings": 718,
-    "uses": 475,
+    "objects": 1100,
+    "tensors": 1094,
+    "resources": 6,
+    "bindings": 1527,
+    "uses": 779,
     "formats": {
-      "bf16": 255,
+      "bf16": 864,
       "ggml_q4_k": 224,
       "q4_g64_fp16": 1,
       "q8_g32_fp16": 5
     },
     "layouts": {
-      "contiguous_le_v1": 255,
+      "contiguous_le_v1": 864,
       "ggml_blocks_v1": 224,
       "row_split_k128_v1": 6
     },
-    "payload_bytes": 19597257984
+    "payload_bytes": 23440950528
   }
 }

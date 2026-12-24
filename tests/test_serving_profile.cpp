@@ -323,6 +323,11 @@ void glimmer() {
     expect("Glimmer, eight lanes", model, kLinux, "--max-concurrency 8",
            shape + "--max-context 65536 --prefill-chunk 1024 --spec dflash2 --draft-tokens 7 "
                    "--adaptive-draft-tokens 0 --fit-context 16384");
+    ArtifactFacts images = model;
+    images.vision        = true;
+    expect_part("Glimmer with its vision tower", images, kLinux, "",
+                "--vision --vision-residency overlay");
+    expect_part("Glimmer, vision off", images, kLinux, "--no-vision", "!--vision-residency");
 }
 
 void nemochonk() {

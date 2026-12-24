@@ -148,12 +148,16 @@ for build in qwen4exp-iq2xs qwen4exp-iq2xs-mtp qwen4exp-iq2xs-mtp-vision; do
   run_sh NINFER_MODEL_DIR="$tmp/fn" -- qwen38-flash-next > /dev/null
   expect_args "Flash-Next $build" "$tmp/fn/$build.ninfer" "${tuned[@]}"
 done
+# Glimmer: the text-only build served above gives way to the one with the vision tower.
+touch "$tmp/glimmer15-vision.ninfer"
+run_sh -- glimmer15 > /dev/null
+expect_args 'Glimmer with vision' "$tmp/glimmer15-vision.ninfer" "${tuned[@]}"
 # glimmer15-uncensored: the adapter beside the model, applied unless a request says otherwise.
 expect_exit 1 'Missing the uncensoring adapter' -- glimmer15-uncensored
 mkdir -- "$tmp/glimmer15-uncensored-lora"
 touch "$tmp/glimmer15-uncensored-lora/adapter_config.json" "$tmp/glimmer15-uncensored-lora/adapter_model.safetensors"
 run_sh -- glimmer15-uncensored > /dev/null
-expect_args 'Glimmer uncensored' "$tmp/glimmer15.ninfer" "${tuned[@]}" \
+expect_args 'Glimmer uncensored' "$tmp/glimmer15-vision.ninfer" "${tuned[@]}" \
   --lora "uncensored=$tmp/glimmer15-uncensored-lora" --default-lora uncensored
 
 # Every option of profiles/launcher-flags.txt reaches the server when its variable is set.
@@ -443,7 +447,7 @@ downloader="$root/download-model.sh"
 models=(qwen38-27b qwen38-27b-qad qwen36-27b qwen36-35b-a3b glimmer15)
 artifact_of() {
   case "$1" in
-    glimmer15) printf 'glimmer15.ninfer' ;;
+    glimmer15) printf 'glimmer15-vision.ninfer' ;;
     qwen38-27b) printf 'qwen3_8_27b.ninfer' ;;
     qwen38-27b-qad) printf 'qwen3_8_27b_nvfp4_qad.ninfer' ;;
     qwen36-27b) printf 'qwen3_6_27b.ninfer' ;;

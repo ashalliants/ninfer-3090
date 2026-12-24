@@ -232,6 +232,12 @@ ninfer_add_test(ninfer_qwen3_5_vision_workspace_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"
   LIBRARIES ninfer_model_runtime ninfer_engine)
 
+# Muse Glimmer 1.5's tower on the real artifact against transformers' FP32 forward. Needs
+# NINFER_GLIMMER_VISION_GOLDEN, the output of tools/glimmer/vision_golden.py.
+ninfer_add_test(ninfer_qwen3_5_glimmer_vision_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_vision_real.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_engine)
+
 ninfer_add_test(ninfer_qwen3_5_vision_overlay_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_vision_overlay_real.cpp"
   LIBRARIES ninfer_engine)
@@ -453,6 +459,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_tools_real_test
   ninfer_qwen3_5_score_real_test
   ninfer_qwen3_5_vision_workspace_test
+  ninfer_qwen3_5_glimmer_vision_real_test
   ninfer_qwen3_5_vision_overlay_real_test
   ninfer_qwen3_5_dflash2_real_test
   ninfer_qwen3_5_adaptive_draft_real_test

@@ -148,8 +148,8 @@ class Server { static int Main(string[] args) {
         Assert-Same (Receive-Launcher $started[$i]).Args (@($plain.Args) + $case[1]) ($case[0] | ConvertTo-Json -Compress)
     }
 
-    # Each model finds its own file; Flash-Next prefers the fuller builds.
-    foreach ($pair in @('qwen38-27b-qad', 'qwen3_8_27b_nvfp4_qad'), @('qwen36-35b-a3b', 'qwen3_6_35b_a3b'), @('glimmer15', 'glimmer15'),
+    # Each model finds its own file; Flash-Next and Glimmer prefer the fuller builds.
+    foreach ($pair in @('qwen38-27b-qad', 'qwen3_8_27b_nvfp4_qad'), @('qwen36-35b-a3b', 'qwen3_6_35b_a3b'), @('glimmer15', 'glimmer15'), @('glimmer15', 'glimmer15-vision'),
         @('nemochonk', 'nemochonk-mxfp4'), @('qwen38-flash-next-iq3', 'qwen4exp-ud-iq3xxs-mtp-vision'), @('qwen38-flash-next', 'qwen4exp-iq2xs'),
         @('qwen38-flash-next', 'qwen4exp-iq2xs-mtp'), @('qwen38-flash-next', 'qwen4exp-iq2xs-mtp-vision')) {
         $path = Join-Path $archive "models\$($pair[1]).ninfer"
@@ -160,7 +160,7 @@ class Server { static int Main(string[] args) {
     $adapter = Join-Path $archive 'models\glimmer15-uncensored-lora'
     New-Item -ItemType Directory -Path $adapter | Out-Null
     'adapter_config.json', 'adapter_model.safetensors' | ForEach-Object { Set-Content -LiteralPath (Join-Path $adapter $_) -Value '' }
-    Assert-Same (Invoke-Launcher @{} 'glimmer15-uncensored').Args (@(Join-Path $archive 'models\glimmer15.ninfer') + $plain.Args[1..6] +
+    Assert-Same (Invoke-Launcher @{} 'glimmer15-uncensored').Args (@(Join-Path $archive 'models\glimmer15-vision.ninfer') + $plain.Args[1..6] +
         '--lora' + "uncensored=$adapter" + '--default-lora' + 'uncensored') 'the uncensored model applies its adapter'
 
     # The settings come out alone, so they can be saved to a file.

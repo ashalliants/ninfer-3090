@@ -717,7 +717,7 @@ class _Builder:
             self.dense(prefix, source_prefix, store, h, config["intermediate_size"])
 
     def vision(self, store, config, output_width):
-        h, intermediate = config["hidden_size"], config["intermediate_size"]
+        h = config["hidden_size"]
         ps, pt = config["patch_size"], config["temporal_patch_size"]
         self.add(
             "vision/patch_embedding",
@@ -739,57 +739,7 @@ class _Builder:
             "model.visual.pos_embed.weight",
             (config["num_position_embeddings"], h),
         )
-        for i in range(config["depth"]):
-            p, sp = f"vision/layers/{i}/", f"model.visual.blocks.{i}."
-            for role in ("norm1", "norm2"):
-                for kind in ("weight", "bias"):
-                    self.add(p + role + "_" + kind, store, sp + role + "." + kind, (h,))
-            for number, role in enumerate(("query", "key", "value")):
-                self.add(
-                    p + "attention/" + role,
-                    store,
-                    sp + "attn.qkv.weight",
-                    (h, h),
-                    source_shape=(3 * h, h),
-                    rows=((number * h, (number + 1) * h),),
-                    inputs=(p + "attention_input",),
-                )
-                self.add(
-                    p + "attention/" + role + "_bias",
-                    store,
-                    sp + "attn.qkv.bias",
-                    (h,),
-                    source_shape=(3 * h,),
-                    offset=number * h,
-                )
-            self.group(*(p + "attention/" + r for r in ("query", "key", "value")))
-            self.group(
-                *(p + "attention/" + r + "_bias" for r in ("query", "key", "value"))
-            )
-            for role, field, dims, inputs in (
-                (
-                    "attention/output",
-                    "attn.proj.weight",
-                    (h, h),
-                    (p + "attention_output",),
-                ),
-                ("attention/output_bias", "attn.proj.bias", (h,), ()),
-                (
-                    "mlp/fc1",
-                    "mlp.linear_fc1.weight",
-                    (intermediate, h),
-                    (p + "mlp_input",),
-                ),
-                ("mlp/fc1_bias", "mlp.linear_fc1.bias", (intermediate,), ()),
-                (
-                    "mlp/fc2",
-                    "mlp.linear_fc2.weight",
-                    (h, intermediate),
-                    (p + "mlp_activation",),
-                ),
-                ("mlp/fc2_bias", "mlp.linear_fc2.bias", (h,), ()),
-            ):
-                self.add(p + role, store, sp + field, dims, inputs=inputs)
+        self.vision_layers(store, config, "model.visual.blocks.")
         merger = config["spatial_merge_size"] ** 2 * h
         for role, field, dims, inputs in (
             ("norm_weight", "norm.weight", (h,), ()),
@@ -811,6 +761,72 @@ class _Builder:
                 dims,
                 inputs=inputs,
             )
+
+    def vision_layers(self, store, config, source_prefix, *, fused=True, mlp="linear_fc"):
+        """The tower's blocks. ``fused``: one ``attn.qkv`` matrix instead of q, k and v projections."""
+        h, intermediate = config["hidden_size"], config["intermediate_size"]
+        for i in range(config["depth"]):
+            p, sp = f"vision/layers/{i}/", f"{source_prefix}{i}."
+            for role in ("norm1", "norm2"):
+                for kind in ("weight", "bias"):
+                    self.add(p + role + "_" + kind, store, sp + role + "." + kind, (h,))
+            for number, role in enumerate(("query", "key", "value")):
+                for kind, dims, inputs in (
+                    ("weight", (h, h), (p + "attention_input",)),
+                    ("bias", (h,), ()),
+                ):
+                    target = p + "attention/" + role + ("_bias" if kind == "bias" else "")
+                    if not fused:
+                        self.add(
+                            target, store, sp + f"attn.{role[0]}_proj.{kind}", dims, inputs=inputs
+                        )
+                    elif kind == "weight":
+                        self.add(
+                            target,
+                            store,
+                            sp + "attn.qkv.weight",
+                            dims,
+                            source_shape=(3 * h, h),
+                            rows=((number * h, (number + 1) * h),),
+                            inputs=inputs,
+                        )
+                    else:
+                        self.add(
+                            target,
+                            store,
+                            sp + "attn.qkv.bias",
+                            dims,
+                            source_shape=(3 * h,),
+                            offset=number * h,
+                        )
+            self.group(*(p + "attention/" + r for r in ("query", "key", "value")))
+            self.group(
+                *(p + "attention/" + r + "_bias" for r in ("query", "key", "value"))
+            )
+            for role, field, dims, inputs in (
+                (
+                    "attention/output",
+                    "attn.proj.weight",
+                    (h, h),
+                    (p + "attention_output",),
+                ),
+                ("attention/output_bias", "attn.proj.bias", (h,), ()),
+                (
+                    "mlp/fc1",
+                    f"mlp.{mlp}1.weight",
+                    (intermediate, h),
+                    (p + "mlp_input",),
+                ),
+                ("mlp/fc1_bias", f"mlp.{mlp}1.bias", (intermediate,), ()),
+                (
+                    "mlp/fc2",
+                    f"mlp.{mlp}2.weight",
+                    (h, intermediate),
+                    (p + "mlp_activation",),
+                ),
+                ("mlp/fc2_bias", f"mlp.{mlp}2.bias", (h,), ()),
+            ):
+                self.add(p + role, store, sp + field, dims, inputs=inputs)
 
     def draft(self, store, config, target, backend):
         h, d = target["hidden_size"], config["head_dim"]

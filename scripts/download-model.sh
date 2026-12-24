@@ -60,10 +60,10 @@ set -euo pipefail
 #                    qwen4-35b-a3b-dflash2/ beside it, which drafts beside MTP (V100: +22% on code and
 #                    thinking, +67% on greedy maths). NINFER_DFLASH2=off skips it.
 #                    Serve it with scripts/run-v100.sh qwen4-35b-a3b.
-#   glimmer15        Muse Glimmer 1.5 30B (RTX 3090), 18.3 GiB: Meta's INT4 QAT checkpoint, its codes
+#   glimmer15        Muse Glimmer 1.5 30B (RTX 3090), 21.8 GiB: Meta's INT4 QAT checkpoint, its codes
 #                    re-encoded as Q4_K unchanged, with Meta's DFlash2 drafter converted in
-#                    (WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090, recipe glimmer_1_5_int4). Text only, one
-#                    request at a time. Serve it with scripts/run.sh glimmer15.
+#                    (WarlaxZ/Muse-Glimmer-1.5-30B-NInfer-3090, recipe glimmer_1_5_int4). Text and
+#                    images. Serve it with scripts/run.sh glimmer15.
 #   glimmer15-uncensored  glimmer15 plus an 8 MB LoRA adapter that removes most refusals
 #                    (grumd0/Muse-Glimmer-1.5-30B-NVFP4-OpenUncensored-LoRA, Apache-2.0). Serve it with
 #                    scripts/run.sh glimmer15-uncensored.
@@ -272,14 +272,14 @@ case "${1:-}" in
     ;;
   # Meta's Muse Glimmer 1.5 (Apache-2.0) with its DFlash2 drafter, pinned to the revision that holds it.
   glimmer15)
-    artifact='glimmer15.ninfer'
+    artifact='glimmer15-vision.ninfer'
     owner='WarlaxZ'
     repo='Muse-Glimmer-1.5-30B-NInfer-3090'
-    revision='36da0f3a4783bcb8d763a2c7ba25631b739fd22f'
-    expected_size=19597438208
-    expected_sha256='1408fa3c9137d109b5d5c0a1d20fbef17f425ff62ba4b95355990bbacaece44a'
+    revision='4100f4710509a898dd6334d93e4192b214dd37da'
+    expected_size=23441319168
+    expected_sha256='0f8ab7b69ca5d00c35ab3dace9a8822ed66ce3e533b814028c28451c234cbfc6'
     serve_hint="scripts/run.sh glimmer15${uncensored:+-uncensored}"
-    label='the Muse Glimmer 1.5 30B model (18.3 GiB)'
+    label='the Muse Glimmer 1.5 30B model (21.8 GiB)'
     tests_variable=''  # no real-model test reads this artifact yet
     ;;
   # Mistral's NemoChonk-Nano-95B-A7B (Mistral 5 Ecosystem Open-Weight License), the official MXFP4 experts

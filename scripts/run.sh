@@ -10,7 +10,7 @@
 #   qwen38-flash-next      Qwen3.8-Flash-Next from the IQ2_XS GGUF (preview; pins 33 GiB of RAM)
 #   qwen38-flash-next-iq3  the same model from Unsloth's UD-IQ3_XXS GGUF (preview)
 #   qwen4-35b-a3b          Qwen4-35B-A3B from Unsloth's Q8_0 GGUF (measured on a Tesla V100 only: run-v100.sh)
-#   glimmer15              Muse Glimmer 1.5 30B, text only
+#   glimmer15              Muse Glimmer 1.5 30B, text and images
 #   glimmer15-uncensored   the same model with an adapter that removes most refusals
 #   nemochonk              NemoChonk-Nano-95B-A7B (Mistral 5 Nano), text only (preview; keep it on NVMe)
 #
@@ -61,7 +61,7 @@ usage() {
   printf '  qwen38-flash-next      Qwen3.8-Flash-Next (preview)\n'
   printf '  qwen38-flash-next-iq3  Qwen3.8-Flash-Next, Unsloth UD-IQ3_XXS (preview)\n'
   printf '  qwen4-35b-a3b          Qwen4-35B-A3B (Tesla V100 only: serve it with run-v100.sh)\n'
-  printf '  glimmer15              Muse Glimmer 1.5 30B, text only\n'
+  printf '  glimmer15              Muse Glimmer 1.5 30B, text and images\n'
   printf '  glimmer15-uncensored   the same model with an adapter that removes most refusals\n'
   printf '  nemochonk              NemoChonk-Nano-95B-A7B, text only (preview)\n'
 }
@@ -83,8 +83,8 @@ case "$model_key" in
   qwen4-35b-a3b)
     artifact='qwen4_35b_a3b_q8_0_vision.ninfer'; title='Qwen4-35B-A3B (Q8_0)'
     note='Loads in a few minutes: about 32 GiB of experts are pinned in host RAM. Measured on a Tesla V100 32 GB only (run-v100.sh)' ;;
-  glimmer15)            artifact='glimmer15.ninfer'; title='Muse Glimmer 1.5 30B' ;;
-  glimmer15-uncensored) artifact='glimmer15.ninfer'; title='Muse Glimmer 1.5 30B, uncensored' ;;
+  glimmer15)            artifact='glimmer15-vision.ninfer'; title='Muse Glimmer 1.5 30B' ;;
+  glimmer15-uncensored) artifact='glimmer15-vision.ninfer'; title='Muse Glimmer 1.5 30B, uncensored' ;;
   nemochonk)
     artifact='nemochonk-mxfp4.ninfer'; title='NemoChonk-Nano-95B-A7B (Mistral 5 Nano)'
     note='Experts that fit neither the card nor RAM are read from the model file while it answers: keep it on NVMe' ;;
@@ -107,7 +107,8 @@ if [[ -n "${NINFER_MODEL_DIR:-}" ]]; then
   model_dir="$NINFER_MODEL_DIR"
 else
   model_dir="$root/models"
-  [[ -f "$model_dir/$artifact" ]] || model_dir="$script_dir/models"
+  [[ -f "$model_dir/$artifact" || ( "$artifact" == 'glimmer15-vision.ninfer' && -f "$model_dir/glimmer15.ninfer" ) ]] ||
+    model_dir="$script_dir/models"
 fi
 MODEL="${NINFER_MODEL:-$model_dir/$artifact}"
 if [[ -z "${NINFER_MODEL:-}" && "$model_key" == 'qwen38-flash-next' ]]; then
@@ -115,6 +116,11 @@ if [[ -z "${NINFER_MODEL:-}" && "$model_key" == 'qwen38-flash-next' ]]; then
   for candidate in qwen4exp-iq2xs-mtp-vision.ninfer qwen4exp-iq2xs-mtp.ninfer; do
     if [[ -f "$model_dir/$candidate" ]]; then MODEL="$model_dir/$candidate"; break; fi
   done
+fi
+# Glimmer: without the build with the vision tower, the older text-only download still runs.
+if [[ -z "${NINFER_MODEL:-}" && "$artifact" == 'glimmer15-vision.ninfer' && ! -f "$MODEL" && -f "$model_dir/glimmer15.ninfer" ]]; then
+  MODEL="$model_dir/glimmer15.ninfer"
+  note='This model file is text only. For images, get the new one: download-model.sh glimmer15'
 fi
 model_folder="$(dirname -- "$MODEL")"
 HOST="${NINFER_HOST:-127.0.0.1}"

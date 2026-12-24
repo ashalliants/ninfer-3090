@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -79,7 +80,40 @@ struct PreprocessStats {
     [[nodiscard]] std::string summary() const;
 };
 
+// What a model's prompt and pixels look like around the shared media pipeline. The defaults are
+// Qwen3.5's; muse_glimmer() is Muse Glimmer 1.5's. The model's processor configuration is checked
+// against the profile when the Frontend is built.
+struct MediaProfile {
+    // Pixels along a patch's side; a Vision token covers 2 x 2 patches.
+    int patch = 16;
+    // The grid nearest the image's own shape within the token limit, with no lower size limit and
+    // no aspect limit, instead of Qwen's rounded, area-scaled one.
+    bool nearest_aspect_grid = false;
+    // Lanczos resampling instead of bicubic.
+    bool lanczos = false;
+    std::string_view image_pad = "<|image_pad|>";
+    std::string_view video_pad = "<|video_pad|>";
+    // Text the processor writes around an image's token run. Qwen's template writes its own.
+    std::string_view image_open, image_close;
+    // Every token advances the position by one, media tokens included, instead of Qwen's
+    // three-axis media positions.
+    bool sequential_positions = false;
+    bool video                = true;
+
+    [[nodiscard]] static MediaProfile muse_glimmer();
+
+    [[nodiscard]] int factor() const noexcept { return patch * 2; }
+    [[nodiscard]] std::size_t patch_features() const noexcept {
+        return std::size_t{3} * 2 * static_cast<std::size_t>(patch) *
+               static_cast<std::size_t>(patch);
+    }
+    [[nodiscard]] std::uint64_t patch_bytes_per_token() const noexcept {
+        return kRawPatchesPerVisionToken * patch_features() * sizeof(std::uint16_t);
+    }
+};
+
 struct ProcessorOptions {
+    MediaProfile profile;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
@@ -121,7 +155,7 @@ struct ProcessedInput {
     std::vector<std::int32_t> positions;
     std::int32_t rope_delta = 0;
     std::vector<VisionItem> vision_items;
-    // One immutable row-major [raw_patches, 1536] payload per Vision item.
+    // One immutable row-major [raw_patches, profile.patch_features()] payload per Vision item.
     std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> media_payloads;
     std::optional<RewriteCheckpointSpec> rewrite_checkpoint;
     std::vector<std::uint32_t> rewrite_execution_frontiers;
@@ -151,7 +185,8 @@ struct EncodedChat {
 
 EncodedChat
 encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
-                     std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max());
+                     std::size_t maximum_tokens = std::numeric_limits<std::size_t>::max(),
+                     const MediaProfile& profile = {});
 
 class Processor {
 public:

@@ -244,7 +244,7 @@ struct SequencePlannerImpl {
 };
 
 // Largest merged-token count one media item may occupy under these startup options.
-[[nodiscard]] std::uint32_t vision_item_token_bound(std::uint32_t capacity,
+[[nodiscard]] std::uint32_t vision_item_token_bound(std::uint32_t capacity, const VisionConfig& vision,
                                                     const models::LoadOptions& features);
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>

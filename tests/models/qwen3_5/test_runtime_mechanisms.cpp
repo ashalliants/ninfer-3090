@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -424,6 +425,63 @@ void test_vision_control() {
            "Vision suffix control contents");
 }
 
+// A windowed tower (Muse Glimmer): window order, its positions and the reference's position-table
+// reads, on a 6 x 4 patch grid with windows of 4 x 4 patches and a 4 x 4 table.
+void test_windowed_vision_control() {
+    q36::PreparedPromptData prompt;
+    prompt.token_ids.resize(6);
+    prompt.token_types.assign(6, static_cast<std::uint8_t>(q36::PromptModality::Image));
+    prompt.prepare.media_items   = 1;
+    prompt.prepare.raw_patches   = 24;
+    prompt.prepare.vision_tokens = 6;
+    const auto control_of = [&](std::int32_t height, std::int32_t width) {
+        prompt.vision_items = {q36::VisionItem{.modality    = q36::PromptModality::Image,
+                                               .grid        = {.temporal = 1, .height = height, .width = width},
+                                               .patch_begin = 0,
+                                               .patch_count = 24,
+                                               .token_spans = {{.begin = 0, .count = 6}}}};
+        q36::VisionConfig config;
+        config.spatial_merge_size = 2;
+        config.position_grid_side = 4;
+        config.window_side        = 4;
+        config.swapped_rope_axes  = true;
+        config.position_sampling  = q36::VisionPositionSampling::SwappedHalfPixelZeros;
+        return q36::build_vision_control(prompt, q36::plan_vision_control(prompt, config), 0).items.at(0);
+    };
+    // Wide: 2 x 3 merge blocks; the first window takes the left 2 x 2, the second the last column.
+    const auto wide = control_of(4, 6);
+    expect(wide.window_blocks == std::vector<std::int32_t>({0, 1, 3, 4, 2, 5}) &&
+               wide.window_slots == std::vector<std::int32_t>({0, 1, 4, 2, 3, 5}) &&
+               wide.window_offsets == std::vector<std::int32_t>({0, 16, 24}) && wide.segment_length == 24,
+           "Vision window order and bounds");
+    // Slot 4 is merge block 2, patches (0..1, 4..5); the axes are x + 1 then y + 1.
+    expect(std::vector<std::int32_t>(wide.position_ids.begin() + 16, wide.position_ids.begin() + 20) ==
+                   std::vector<std::int32_t>({5, 6, 5, 6}) &&
+               std::vector<std::int32_t>(wide.position_ids.begin() + 40, wide.position_ids.begin() + 44) ==
+                   std::vector<std::int32_t>({1, 1, 2, 2}),
+           "Vision window positions");
+    // Tall: patch (1, 0) has raster index 4, which the reference decodes in rows of h = 6 as (0, 4) of
+    // a w x h = 4 x 6 grid: row (0.5 * 4/4 - 0.5) = 0, column 4.5 * 4/6 - 0.5 = 2.5.
+    const auto tall = control_of(6, 4);
+    const auto taps = [&](std::size_t patch) {
+        std::vector<float> table(16, 0.0F);
+        for (std::size_t i = 0; i < 4; ++i) {
+            table[static_cast<std::size_t>(tall.position_table_indices[patch * 4 + i])] +=
+                tall.position_table_weights[patch * 4 + i];
+        }
+        return table;
+    };
+    const auto close = [](float a, float b) { return std::abs(a - b) < 1.0e-6F; };
+    // Prepared order is by merge block, so patch (1, 0) is the third.
+    const auto second = taps(2);
+    expect(close(second[2], 0.5F) && close(second[3], 0.5F), "Vision half-pixel position taps");
+    // Patch (0, 0): column 0.5 * 4/6 - 0.5 = -1/6, whose tap outside the table counts zero.
+    const auto corner = taps(0);
+    float sum         = 0.0F;
+    for (const float weight : corner) { sum += weight; }
+    expect(close(corner[0], 5.0F / 6.0F) && close(sum, 5.0F / 6.0F), "Vision position taps past the table's edge");
+}
+
 q36::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
     q36::PreparedPromptData prompt;
     prompt.token_ids   = {10, 248056, 248056, 11};
@@ -648,6 +706,7 @@ int main() {
     test_scoring_replay_records();
     test_mtp_alignment();
     test_vision_control();
+    test_windowed_vision_control();
     test_prefix_identity();
     test_regular_prefix_identity();
     if (failures != 0) {

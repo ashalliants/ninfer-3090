@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/prompt_layout.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -257,20 +258,40 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
     if (result.messages.empty()) inspect_glimmer_messages(output, result);
     if (result.messages.empty()) inspect_mistral_messages(output, result);
 
-    // Each media input contributes one complete Qwen placeholder in input order.
+    // Each media input contributes one complete placeholder in input order: a pad inside the
+    // template's own vision wrapper (Qwen), or a bare pad whose wrapper the processor writes with
+    // the item's tokens (Muse Glimmer).
+    struct Pad {
+        std::string_view token;
+        Modality modality;
+        std::string_view open, close;
+    };
+    constexpr std::array kPads{
+        Pad{"<|image_pad|>", Modality::Image, kVisionStart, kVisionEnd},
+        Pad{"<|video_pad|>", Modality::Video, kVisionStart, kVisionEnd},
+        Pad{"<|patch|>", Modality::Image, {}, {}},
+        Pad{"<|video|>", Modality::Video, {}, {}},
+    };
+    // A bare pad is only a placeholder in Muse Glimmer's own prompt format.
+    const bool bare_pads = find_marker(output, kGlimmerMessage, 0) != std::string::npos;
     for (std::size_t pos = 0; pos < source.size();) {
-        const auto image = find_marker(output, "<|image_pad|>", pos);
-        const auto video = find_marker(output, "<|video_pad|>", pos);
-        const auto pad   = std::min(image, video);
-        if (pad == std::string::npos) break;
-        const auto modality = pad == image ? Modality::Image : Modality::Video;
-        const std::string_view token =
-            modality == Modality::Image ? "<|image_pad|>" : "<|video_pad|>";
-        if (pad < kVisionStart.size() ||
-            source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
-            source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
-            !template_bytes(output, pad - kVisionStart.size(),
-                            pad + token.size() + kVisionEnd.size())) {
+        std::size_t pad  = std::string::npos;
+        const Pad* found = nullptr;
+        for (const Pad& candidate : kPads) {
+            if (candidate.open.empty() && !bare_pads) continue;
+            const auto at = find_marker(output, candidate.token, pos);
+            if (at < pad) {
+                pad   = at;
+                found = &candidate;
+            }
+        }
+        if (found == nullptr) break;
+        const auto modality     = found->modality;
+        const auto token        = found->token;
+        const auto [open, close] = std::pair{found->open, found->close};
+        if (pad < open.size() || source.substr(pad - open.size(), open.size()) != open ||
+            source.substr(pad + token.size(), close.size()) != close ||
+            !template_bytes(output, pad - open.size(), pad + token.size() + close.size())) {
             throw std::invalid_argument(
                 "chat template media pad requires a complete Qwen vision wrapper");
         }
@@ -279,7 +300,8 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
             throw std::invalid_argument(
                 "chat template media placeholders must match input count, type and order");
         }
-        result.media_placeholders.push_back({{pad, pad + token.size()}, modality, index});
+        result.media_placeholders.push_back(
+            {{pad, pad + token.size()}, modality, index, pad + token.size() + close.size()});
         pos = pad + token.size();
     }
     if (result.media_placeholders.size() != media.size()) {
