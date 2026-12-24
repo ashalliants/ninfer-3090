@@ -16,7 +16,7 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO_ROOT)
@@ -342,6 +342,24 @@ def test_a_wrong_status_for_an_expected_error_is_flagged():
                             for f in report["failures"]), f"over-long accepted: {code} {report['failures'][:1]}")
 
 
+@contextmanager
+def ends_after_samples(count):
+    """End a run's traffic at its count-th sample, not at a time: on a busy machine a sample is slow."""
+    original = soak.Soak.sample_once
+
+    def sample_once(self):
+        sample = original(self)
+        if len(self.samples) >= count:
+            self.stop.set()
+        return sample
+
+    soak.Soak.sample_once = sample_once
+    try:
+        yield
+    finally:
+        soak.Soak.sample_once = original
+
+
 def test_growing_rss_is_flagged_and_flat_rss_is_not():
     for growing, expected in ((True, 1), (False, 0)):
         server, _ = fake_server("clean")
@@ -353,8 +371,9 @@ def test_growing_rss_is_flagged_and_flat_rss_is_not():
             reading["n"] += 1
             return 1000.0 + (reading["n"] * 200.0 if growing else (reading["n"] % 2))
         try:
-            code, report, output = run_soak(server, ["--kinds", "chat", "--rss-growth-mib", "100"],
-                                            rss_reader=reader)
+            with ends_after_samples(6):
+                code, report, output = run_soak(server, ["--kinds", "chat", "--rss-growth-mib", "100"],
+                                                rss_reader=reader, minutes="1")
         finally:
             server.shutdown()
         check(report["rss"]["samples"] >= 6, f"too few rss samples: {report['rss']}")
