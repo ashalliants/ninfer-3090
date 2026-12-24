@@ -16,7 +16,9 @@ add_executable(ninfer_context_cost_measure_test
   ${PROJECT_SOURCE_DIR}/bench/context_cost/context_cost_measure.cpp)
 
 target_include_directories(ninfer_context_cost_measure_test PRIVATE
-  ${PROJECT_SOURCE_DIR}/bench/context_cost)
+  ${PROJECT_SOURCE_DIR}/bench/context_cost
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src)
 
 add_test(NAME ninfer_context_cost_measure_test COMMAND ninfer_context_cost_measure_test)
 

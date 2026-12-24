@@ -101,7 +101,9 @@ std::string usage(const char* executable) {
         << "  --max-context <tokens>     prefill measurement context (default: 8192)\n"
         << "  --prefill-chunk <tokens>   prefill measurement chunk (default: 1024)\n"
         << "  --kv-dtype <" << ninfer::kv_format_names() << ">  prefill KV cache (default: bf16)\n"
-        << "  --prefill-cublas           prefill with the cuBLAS GEMM route\n"
+        << "  --prefill-cublas           prefill with the cuBLAS GEMM route (default: "
+        << (ninfer::kPrefillCublasDefault ? "on" : "off") << ")\n"
+        << "  --no-prefill-cublas        prefill without it\n"
         << "  --gdn-state-fp16           prefill with FP16 GDN recurrent state\n"
         << "  --transfer-warmup <n>      warmups per transfer point (default: 2)\n"
         << "  --transfer-reps <n>        samples per transfer point (default: 9)\n"
@@ -149,6 +151,8 @@ Options parse_options(int argc, char** argv) {
             options.measurement.kv_cache = ninfer::parse_kv_format(value("--kv-dtype"));
         } else if (argument == "--prefill-cublas") {
             options.measurement.prefill_cublas = true;
+        } else if (argument == "--no-prefill-cublas") {
+            options.measurement.prefill_cublas = false;
         } else if (argument == "--gdn-state-fp16") {
             options.measurement.gdn_state_fp16 = true;
         } else if (argument == "--transfer-warmup") {

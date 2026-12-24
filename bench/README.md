@@ -244,7 +244,8 @@ It has two independent suites:
   It uses synthetic non-compressible buffers and never inspects an artifact or loads a model.
 - `prefill` loads one artifact through the public Engine and measures its Text/Vision recomputation
   cost without speculation, under the prefill configuration it is given: `--kv-dtype` (default bf16),
-  `--prefill-cublas`, `--gdn-state-fp16` and `--prefill-chunk`. Its result is keyed only by hardware class
+  `--prefill-cublas` / `--no-prefill-cublas` (default: the card's, as the server's: on for a Tesla
+  V100 build, off for an RTX 3090 build), `--gdn-state-fp16` and `--prefill-chunk`. Its result is keyed only by hardware class
   and the actual Text/Vision `prefill_signature`.
 
 The runtime models are:
