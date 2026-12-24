@@ -570,6 +570,8 @@ manifest.
 .\scripts\build.ps1 -Package         # ... and build the release archive
 ```
 
+From a plain `cmd` window, or by double-clicking, use `scripts\build.bat`: the same build with the same options.
+
 ```bash
 ./scripts/build.sh --test --package
 ```
