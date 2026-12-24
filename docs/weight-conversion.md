@@ -696,8 +696,19 @@ The Engram table (`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`, the build's last sha
 token, so it is not stored in the artifact. `--ngram-out PATH` also writes it as a separate volume (one row per
 4 KiB read, the rows' GGUF bytes exactly, never replacing an existing file; any drive) and binds the artifact to
 that volume's id; `--ngram-reuse PATH` binds to an existing volume of the same table (header, size and 512
-sampled rows are checked). Without either the artifact records the volume's geometry but no id. Nothing loads
-the artifact until the model's runtime lands (milestone 4 of the [DSV4 plan](maintainer/dsv4-flash-plan.md)).
+sampled rows are checked). Without either the artifact records the volume's geometry but no id.
+
+`ninfer` and `ninfer-serve` load the artifact, one request at a time. They read the Engram table only from a
+folder given with `--engram-dir DIR`, not from a volume named here. This writes the folder (about 112 GB):
+
+```bash
+python -m tools.convert.dsv4_engram_volume \
+  /models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf /models/dsv4-engram
+```
+
+Without the folder the model still answers, at reduced quality, and startup says so. The routed experts (132 GB)
+stay in the artifact file and are read as they are needed, so put it on the fastest drive that has room. The
+[DSV4 plan](maintainer/dsv4-flash-plan.md) has the design, the measurements and what is not done.
 
 ## Write a conversion method
 
