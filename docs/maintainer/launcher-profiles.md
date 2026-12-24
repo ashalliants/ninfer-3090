@@ -37,12 +37,15 @@ vision-only launchers are gone: `tuned` serves vision in overlay residency, whic
 10 MiB, and `NINFER_VISION=off` turns it off.
 
 The Qwen3.8-27B `tuned` profile has three speculative variants, selected with `NINFER_SPEC`. Each
-carries the context, lane count and prefill chunk that fit it:
+carries the context, lane count and prefill chunk that fit it. On the RTX 3090 `dflash2` is the default
+for one and two lanes and `mtp` from three
+([measurements](../performance.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)), unless
+`--ngram-draft-tokens` or `--adaptive-draft-tokens` is given, which keeps `dflash2`:
 
 | `NINFER_SPEC` | flags | context (Linux / Windows) | lanes (Linux / Windows) |
 |---|---|---|---|
-| `dflash2` (default) | `--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --prefill-cublas --prefill-chunk 4096 --kv-dtype rk4v4 --gdn-state-fp16 --vision --vision-residency overlay` | 262,144 / 188,416 | 1 / 1 |
-| `mtp` | `--spec mtp --draft-tokens 3 --lm-head-draft --prefill-cublas --prefill-chunk 2048 --kv-dtype rk4v4 --gdn-state-fp16 --vision --vision-residency overlay` | 262,144 / 262,144 | 2 / 2 |
+| `dflash2` (default up to two lanes) | `--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --prefill-cublas --prefill-chunk 4096 --kv-dtype rk4v4 --gdn-state-fp16 --vision --vision-residency overlay` | 262,144 / 188,416 | 1 / 1 |
+| `mtp` (default from three lanes) | `--spec mtp --draft-tokens 3 --lm-head-draft --prefill-cublas --prefill-chunk 2048 --kv-dtype rk4v4 --gdn-state-fp16 --vision --vision-residency overlay` | 262,144 / 262,144 | 2 / 2 |
 | `none` | the `mtp` set without speculation | 262,144 / 262,144 | 2 / 2 |
 
 Every variant but `none`, and `int8` and `c8`, also passes (the `qwen38-27b-qad` profile does not: its token embedding is Q8) `--hot-embedding-rows 8192`: the token embedding moves to pinned RAM and only its first 8,192 rows stay in VRAM,

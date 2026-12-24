@@ -24,7 +24,7 @@
 #
 # SETTINGS come from environment variables, and one you set always wins. The ones people reach for:
 #
-#   NINFER_CONCURRENCY=4      requests served at once
+#   NINFER_CONCURRENCY=4      requests served at once (the 27B on an RTX 3090 drafts with MTP from three)
 #   NINFER_CONTEXT=65536      context, in tokens
 #   NINFER_SPEC=mtp           speculation: dflash2, mtp or none, as the model has them
 #   NINFER_VISION=off         text only, for the models that take images

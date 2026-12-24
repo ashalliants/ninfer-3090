@@ -126,9 +126,12 @@ void qwen3_5(Settings& s, const ArtifactFacts& a, const ServingHost& host,
              const GivenOptions& given) {
     const bool moe   = a.model == ServedModel::Qwen35BMoe;
     const bool nvfp4 = a.model == ServedModel::Qwen27BNvfp4;
-    // DFlash2 decodes one request fastest on the 3090; MTP on the V100, and for the NVFP4 weights
-    // on both.
-    const bool prefer_dflash2 = a.dflash2 && !moe && !nvfp4 && !host.volta;
+    // DFlash2 decodes one request fastest on the 3090; MTP on the V100, for the NVFP4 weights on
+    // both, and from three lanes, where it is faster in all and leaves room for several times the
+    // KV. An option only DFlash2 takes at three lanes keeps it.
+    const bool many_lanes     = a.mtp && lanes_or(given, 1U) >= 3 &&
+                            !given.has("ngram-draft-tokens") && !given.has("adaptive-draft-tokens");
+    const bool prefer_dflash2 = a.dflash2 && !moe && !nvfp4 && !host.volta && !many_lanes;
     const std::string spec    = given.value_or("spec", prefer_dflash2 ? "dflash2"
                                                        : a.mtp        ? "mtp"
                                                                       : "none");

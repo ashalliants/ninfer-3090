@@ -224,7 +224,7 @@ rows in VRAM and read the rest from pinned RAM (`--hot-embedding-rows 8192`): th
 bit, no measured speed change, 622 MiB more for the KV cache. That day, on a desktop holding about
 1.5 GiB, the DFlash2 profile started at 188,416 with 1.48-1.61 GiB free with them and fitted to
 182,272 without them; the MTP profile's two lanes at 262,144 started with 1.90 GiB free (1.17 GiB
-without). With `NINFER_SPEC=mtp` and three or more lanes, each request is capped at 131,072 tokens
+without). With MTP and three or more lanes (the default drafter there since 2026-12-24), each request is capped at 131,072 tokens
 and the shared pool is sized to the card: on Windows 11 at the 315 W limit, 330,240 tokens at four
 lanes (932 MiB free), so four 75-84K-token agent sessions with ~95% cached follow-ups all ran at
 once: 119.9 tok/s aggregate against 98.7 with the earlier one-context pool (+21%), a batch of 56.7 s

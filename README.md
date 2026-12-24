@@ -249,6 +249,7 @@ The platform guides cover GPU checks, Docker, native builds and model mounts:
 |---|---|
 | `run qwen38-27b` | **Recommended.** Qwen3.8-27B, one user, DFlash2, cuBLAS prefill; 188K on Windows, 262K headless |
 | `NINFER_SPEC=mtp` + `run qwen38-27b` | Qwen3.8-27B at the full 262K with two lanes, MTP3 instead of DFlash2 |
+| `NINFER_CONCURRENCY=4` + `run qwen38-27b` | Several users at once: from three lanes the 27B drafts with MTP3 by itself, up to 131K each from a pool of about 330K tokens; [24-37% faster at four users](docs/performance.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24) than DFlash2 |
 | `run qwen38-27b-qad` | NVIDIA's NVFP4 QAD build of Qwen3.8-27B: closer to full precision, slower decode; MTP3, two lanes, 262K (preview: measured on the V100, not yet on the RTX 3090) |
 | `run qwen36-35b-a3b` | Qwen3.6-35B-A3B, MTP3, cuBLAS prefill, vision; 213K with two lanes on Windows, 262K with three on Linux |
 | `run glimmer15` | Meta's Muse Glimmer 1.5 30B: DFlash2 15/7 with n-gram copies, 64K context, text only; `NINFER_CONCURRENCY=N` serves N requests at once (`NINFER_SPEC=none`: up to 134,144 tokens, slower decode) |
@@ -368,7 +369,8 @@ DFlash2 round and runs it while a request's drafts are mostly rejected. See
 
 `NINFER_SPEC=mtp` swaps to `--spec mtp --draft-tokens 3` and `--prefill-chunk 2048`, which runs
 the full 262,144 tokens with two lanes sharing the pool. From three lanes (`NINFER_CONCURRENCY=3` or
-more) it caps each request at 131,072 tokens instead and sizes the lanes' shared pool to the card
+more) MTP is the default on the RTX 3090, being faster there than DFlash2 (`NINFER_SPEC=dflash2` goes
+back; so does asking for n-gram copies or an adaptive window, which need it). It caps each request at 131,072 tokens instead and sizes the lanes' shared pool to the card
 (`--kv-capacity auto --device-state-slots 0`): four long agent sessions then run at once rather than
 two: 119.9 tok/s aggregate against 98.7 (+21%), and the worst first-token wait 13 s instead of 41 s.
 
@@ -382,7 +384,7 @@ off. Measurements are in [performance](docs/performance.md#qwen38-27b-hot-embedd
 | **`tuned`** (default, DFlash2), Windows | 1 | 188,416 | rk4v4 | starts with 1.48-1.61 GiB spare (2026-11-26, desktop holding 1.5 GiB); without the hot embedding rows it fitted to 182,272 that day; 196,608 started once in two tries |
 | `tuned` (default, DFlash2), Linux | 1 | 262,144 | rk4v4 | headless extrapolation; fitted to the free memory if it does not fit |
 | `NINFER_SPEC=mtp` | 2 | 262,144 | rk4v4 | starts with 1.90 GiB free on Windows (1.17 GiB without the hot embedding rows, 2026-11-26) |
-| `NINFER_SPEC=mtp NINFER_CONCURRENCY=4` | 4 | 131,072 each, pool sized to the card | rk4v4 | pool 330,240 tokens on Windows, 932 MiB free (2026-11-26): four 75-84K-token agent sessions all run at once, 119.9 tok/s aggregate against 98.7 with the old one-context pool |
+| `NINFER_CONCURRENCY=4` (MTP3 from three lanes) | 4 | 131,072 each, pool sized to the card | rk4v4 | pool 330,240 tokens on Windows, 932 MiB free (2026-11-26): four 75-84K-token agent sessions all run at once, 119.9 tok/s aggregate against 98.7 with the old one-context pool |
 | `int8` | 1 | 65,536 | int8 | 2.85 GiB left unused |
 
 **Accuracy vs context: the profiles keep plain `rk4v4` on purpose.** It is the smallest KV format,
@@ -1006,6 +1008,9 @@ recorded (the headline table above is the reproducible re-measurement):
 | 2 | 238.2 | **313.5** | +31.6% |
 | 4 | 387.4 | **406.2** | +4.9% |
 | 8 | **522.8** | does not fit | — |
+
+On mixed work with the tuned settings MTP3 is ahead from three lanes, and has been the default there since
+2026-12-24: [248.9 tok/s against 200.6 at four](docs/performance.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24).
 
 **Prefill** reaches 2,989 tok/s at 4K with `--prefill-cublas --prefill-chunk 4096` (+0.156%
 perplexity) and 1,649 tok/s on the default route. NInfer processes one long prefill at a time, so

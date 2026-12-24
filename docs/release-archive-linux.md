@@ -44,6 +44,9 @@ For the longest context shared by two lanes instead, `NINFER_SPEC=mtp ./run.sh q
 MTP profile at 262,144 tokens with a smaller prefill chunk: slower decode, more
 context.
 
+For several users at once, `NINFER_CONCURRENCY=4 ./run.sh qwen38-27b`: from three lanes the server drafts with MTP by
+itself, which is faster there, and shares one pool of about 330,000 tokens, up to 131,072 each.
+
 `./run.sh qwen38-27b int8` and `./run.sh qwen38-27b c8` are the older INT8 profiles — one user at
 65,536 tokens, and eight concurrent users at 8,192 each.
 

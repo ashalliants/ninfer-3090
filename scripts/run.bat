@@ -28,7 +28,7 @@ rem   run.bat qwen38-27b
 rem
 rem SETTINGS come from environment variables, and one you set always wins. The ones people reach for:
 rem
-rem   NINFER_CONCURRENCY=4      requests served at once
+rem   NINFER_CONCURRENCY=4      requests served at once (the 27B on an RTX 3090 drafts with MTP from three)
 rem   NINFER_CONTEXT=65536      context, in tokens
 rem   NINFER_SPEC=mtp           speculation: dflash2, mtp or none, as the model has them
 rem   NINFER_VISION=off         text only, for the models that take images
