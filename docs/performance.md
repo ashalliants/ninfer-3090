@@ -343,6 +343,14 @@ When the VRAM expert cache holds under 95% of the routed experts (Flash-Next) a 
 reads rows from the drive meanwhile (one run read 1,795 blocks, 1.25 s, on a 1,024-token answer); runs above waited
 for it. RTX 3090 NOT RUN.
 
+## Ternary Bonsai 2.5 verification on Volta (2026-12-22)
+
+On an 80-SM Tesla V100 PCIe at 150 W, Ternary Bonsai 2.5 27B with MTP3 and INT8 KV
+served a sorting tutorial at 84.4–88.3 tok/s at 2K (per-run medians) and 73.2–75.4 at 16K.
+Two simultaneous 2K requests reached 82.4–87.0 tok/s aggregate, up from 64.7–65.6 with
+`NINFER_SM70_T2_HMMA=0`. Some narrow operators slowed down, and four of six greedy outputs
+changed between settings. See the [full sweep and serving conditions](tesla-v100.md#ternary-verification-on-an-80-sm-v100).
+
 ## Tesla V100 (`sm_70`): prompt processing ported from volta-revival-35B (2026-12-16)
 
 The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)
