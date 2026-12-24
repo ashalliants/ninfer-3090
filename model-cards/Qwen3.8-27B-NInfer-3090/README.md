@@ -18,7 +18,7 @@ tags:
 
 > **Maintained at [ashalliants/ninfer-3090](https://github.com/ashalliants/ninfer-3090)**: the engine, converter and release builds these artifacts are made and tested with. Releases, issues and updates live there, and a star helps others find it.
 
-![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against the best published figures, per workload](assets/rtx3090-qwen38-27b.svg)
+![Qwen3.8-27B on one RTX 3090: ashalliants/ninfer-3090 against other published figures, per workload](assets/rtx3090-qwen38-27b.svg)
 
 ![Qwen3.8-27B on one RTX 3090: llama.cpp against NInfer-3090, up to 2.1x the decode speed](assets/llamacpp-vs-ninfer-27b.svg)
 
@@ -172,11 +172,11 @@ Before the small-T Q6 kernel, the 6-bit head's 8-token verify took 2.56 ms again
 upstream's 8-bit head and cancelled DFlash2's gain (−0.6% on the bench); with it the head reads
 at about 850 GB/s from 3 to 8 tokens.
 
-**Against the best published figures (2026-11-26).** Through `ninfer-serve` with the launcher's
+**Against other published figures (2026-11-26).** Through `ninfer-serve` with the launcher's
 settings (DFlash2 K7 + draft head + n-gram copies, `rk4v4` KV), greedy, on one RTX 3090 under Windows
 at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that followed it):
 
-| Workload | This artifact | Best other published figure on one RTX 3090 |
+| Workload | This artifact | Another engine's published figure on one RTX 3090 |
 |---|---:|---:|
 | Code, six prompts, 1,024 tokens each | **194.6 tok/s** | 140 (open-jet megakernel, Q4_K_M) |
 | Chat, syv-ai's eight prompts | **133.2 tok/s** | 131.2 (syv-ai HyperQwen, greedy) |
@@ -185,8 +185,11 @@ at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that 
 | Eight requests at once (MTP3, INT8 KV) | **421.4 tok/s** | 407.3 (syv-ai HyperQwen) |
 | Prefill, 1.2K-token prompt | **2,367 tok/s** | 1,940 at 1K (syv-ai HyperQwen) |
 
-The other figures are their authors' own, from different machines, quants and power limits. Method
-and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
+The other figures are their authors' own, from different machines, quants and power limits. They are not the highest
+published: open-jet's [later benchmarks](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), at 480 W, report
+166.5 tok/s on short prompts, 48.7 without drafts and 116.4 at 101.6K context
+([current comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#against-other-engines)). Method
+and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26).
 
 **Against llama.cpp.** Decode speed on one RTX 3090, one stream, greedy, 8K context. The llama.cpp
 figures are not ours: they are Hsiu-Chi Tsai's
@@ -241,7 +244,7 @@ against 68.9 s, and the worst first-token wait 13.4 s against 41.0 s.
 `rk4v4` in the first twelve full-attention layers and `int8` in the last four, which on a Tesla V100
 halved `rk4v4`'s perplexity penalty (+1.69 against +3.56 millinats from `int8`) for 22% more KV per
 token, and decoded 3% faster than `rk4v4` there. On a 24 GB card that trades context for accuracy;
-see [the README](https://github.com/ashalliants/ninfer-3090#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in).
+see [the README](https://github.com/ashalliants/ninfer-3090/blob/master/docs/kv-formats.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in).
 
 ## Run it
 

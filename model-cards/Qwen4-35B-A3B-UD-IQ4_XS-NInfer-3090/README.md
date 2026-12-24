@@ -34,7 +34,7 @@ and it needs this fork's executables, **built after v0.24.0** (see Run it).
 **Speed on one RTX 3090** (five-prompt greedy mean, 600 tokens, 315 W): **269.3 tok/s** with RadixArk's DFlash2
 drafter beside MTP (276.6 over six prompts), **248.6** with MTP alone and **171.4** with no drafts.
 Per prompt and the comparison with other engines' reported figures are below and in the
-[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06);
+[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06);
 their figures are their own, from other machines and prompts, and were not re-run.
 
 ## What the conversion does

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1635" width="960" height="1635" role="img" aria-label="Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against the best published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).">
-  <title>Qwen3.8-27B on one RTX 3090: against the best published figures</title>
-  <desc>Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against the best published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 1668" width="960" height="1668" role="img" aria-label="Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against other published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).">
+  <title>Qwen3.8-27B on one RTX 3090: against other published figures</title>
+  <desc>Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against other published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -20,11 +20,11 @@
     }
   </style>
   <defs><pattern id="hatch-rtx3090-qwen38-27b" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="6" height="6" class="hatchbg"/><line x1="0" y1="0" x2="0" y2="6" class="hatchln" stroke-width="2"/></pattern></defs>
-  <rect x="1" y="1" width="958" height="1633" rx="14" class="surface" stroke-width="1"/>
-  <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">Qwen3.8-27B on one RTX 3090: against the best published figures</text>
-  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 against the fastest figure any other engine publishes for this model on one RTX 3090, per</text>
-  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">workload. Above 1.0x means ours is faster. Every other figure is the author&#x27;s own, from a different machine, quant</text>
-  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">and power limit, so read the ratios as indicative.</text>
+  <rect x="1" y="1" width="958" height="1666" rx="14" class="surface" stroke-width="1"/>
+  <text x="32.0" y="48.0" class="t1" font-size="22" font-weight="700" text-anchor="start">Qwen3.8-27B on one RTX 3090: against other published figures</text>
+  <text x="32.0" y="72.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">ashalliants/ninfer-3090 against figures other engines had published for this model on one RTX 3090, as compared on</text>
+  <text x="32.0" y="91.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">2026-11-26. Above 1.0x means ours is faster. Every other figure is the author&#x27;s own, from a different machine,</text>
+  <text x="32.0" y="110.0" class="t2" font-size="13.5" font-weight="400" text-anchor="start">quant and power limit, so read the ratios as indicative.</text>
   <text x="302.0" y="163.0" class="t1" font-size="14" font-weight="700" text-anchor="start">Decode</text>
   <text x="629.0" y="163.0" class="t1" font-size="14" font-weight="700" text-anchor="start">Prefill</text>
   <text x="928.0" y="163.0" class="t3" font-size="11" font-weight="400" text-anchor="end">dashed line: 1.0x, same speed</text>
@@ -89,8 +89,8 @@
   <text x="32.0" y="704.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">syv-ai&#x27;s 381 is its figure for answers that quote the prompt, at 25K context.</text>
   <path class="ours" d="M32.0,725.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Ours, launcher settings</title></path>
   <text x="52.0" y="735.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Ours, launcher settings</text>
-  <path class="rep" d="M236.8,725.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Best other published figure (reported)</title></path>
-  <text x="256.8" y="735.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Best other published figure (reported)</text>
+  <path class="rep" d="M236.8,725.0 h10.0 a4,4 0 0 1 4,4 v4.0 a4,4 0 0 1 -4,4 h-10.0 z"><title>Another engine&#x27;s published figure (reported)</title></path>
+  <text x="256.8" y="735.0" class="t2" font-size="12.5" font-weight="400" text-anchor="start">Another engine&#x27;s published figure (reported)</text>
   <line x1="182.0" y1="751.0" x2="182.0" y2="951.0" class="base" stroke-width="1"/>
   <text x="182.0" y="965.0" class="t3" font-size="11" font-weight="400" text-anchor="middle">0</text>
   <line x1="338.5" y1="751.0" x2="338.5" y2="951.0" class="grid" stroke-width="1"/>
@@ -104,31 +104,31 @@
   <text x="172.0" y="773.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">no drafts</text>
   <path class="ours" d="M182.0,755.0 h70.7 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-70.7 z"><title>Ours, launcher settings: no drafts 47.7 tok/s</title></path>
   <text x="261.7" y="765.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">47.7</text>
-  <path class="rep" d="M182.0,770.0 h63.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-63.1 z"><title>Best other published figure (reported): no drafts 42.9 tok/s (open-jet)</title></path>
+  <path class="rep" d="M182.0,770.0 h63.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-63.1 z"><title>Another engine&#x27;s published figure (reported): no drafts 42.9 tok/s (open-jet)</title></path>
   <text x="254.1" y="780.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">42.9</text>
   <text x="284.8" y="780.5" class="t3" font-size="10.5" font-weight="400" text-anchor="start">open-jet</text>
   <text x="172.0" y="814.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">chat (syv-ai&#x27;s prompts)</text>
   <path class="ours" d="M182.0,796.0 h204.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-204.5 z"><title>Ours, launcher settings: chat (syv-ai&#x27;s prompts) 133.2 tok/s</title></path>
   <text x="395.5" y="806.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">133.2</text>
-  <path class="rep" d="M182.0,811.0 h201.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-201.3 z"><title>Best other published figure (reported): chat (syv-ai&#x27;s prompts) 131.2 tok/s (syv-ai, greedy)</title></path>
+  <path class="rep" d="M182.0,811.0 h201.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-201.3 z"><title>Another engine&#x27;s published figure (reported): chat (syv-ai&#x27;s prompts) 131.2 tok/s (syv-ai, greedy)</title></path>
   <text x="392.3" y="821.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">131.2</text>
   <text x="429.7" y="821.5" class="t3" font-size="10.5" font-weight="400" text-anchor="start">syv-ai, greedy</text>
   <text x="172.0" y="855.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">code</text>
   <path class="ours" d="M182.0,837.0 h300.5 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-300.5 z"><title>Ours, launcher settings: code 194.6 tok/s</title></path>
   <text x="491.5" y="847.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">194.6</text>
-  <path class="rep" d="M182.0,852.0 h215.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-215.1 z"><title>Best other published figure (reported): code 140 tok/s (open-jet)</title></path>
+  <path class="rep" d="M182.0,852.0 h215.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-215.1 z"><title>Another engine&#x27;s published figure (reported): code 140 tok/s (open-jet)</title></path>
   <text x="406.1" y="862.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">140</text>
   <text x="430.1" y="862.5" class="t3" font-size="10.5" font-weight="400" text-anchor="start">open-jet</text>
   <text x="172.0" y="896.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">file rewrite</text>
   <path class="ours" d="M182.0,878.0 h597.6 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-597.6 z"><title>Ours, launcher settings: file rewrite 384.4 tok/s</title></path>
   <text x="788.6" y="888.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">384.4</text>
-  <path class="rep" d="M182.0,893.0 h592.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-592.3 z"><title>Best other published figure (reported): file rewrite 381 tok/s (syv-ai, 25K)</title></path>
+  <path class="rep" d="M182.0,893.0 h592.3 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-592.3 z"><title>Another engine&#x27;s published figure (reported): file rewrite 381 tok/s (syv-ai, 25K)</title></path>
   <text x="783.3" y="903.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">381</text>
   <text x="807.3" y="903.5" class="t3" font-size="10.5" font-weight="400" text-anchor="start">syv-ai, 25K</text>
   <text x="172.0" y="937.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">98K-token context</text>
   <path class="ours" d="M182.0,919.0 h143.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-143.1 z"><title>Ours, launcher settings: 98K-token context 94.0 tok/s</title></path>
   <text x="334.1" y="929.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">94.0</text>
-  <path class="rep" d="M182.0,934.0 h146.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-146.1 z"><title>Best other published figure (reported): 98K-token context 95.9 tok/s (open-jet)</title></path>
+  <path class="rep" d="M182.0,934.0 h146.1 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-146.1 z"><title>Another engine&#x27;s published figure (reported): 98K-token context 95.9 tok/s (open-jet)</title></path>
   <text x="337.1" y="944.5" class="t2" font-size="11.5" font-weight="400" text-anchor="start">95.9</text>
   <text x="367.8" y="944.5" class="t3" font-size="10.5" font-weight="400" text-anchor="start">open-jet</text>
   <text x="808.0" y="981.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
@@ -187,11 +187,13 @@
   <path class="ours" d="M32.0,1455.0 h506.2 a4,4 0 0 1 4,4 v6.0 a4,4 0 0 1 -4,4 h-506.2 z"><title>Ours 98K-token prompt: 1,899</title></path>
   <text x="548.2" y="1466.5" class="t1" font-size="12" font-weight="600" text-anchor="start">1,899</text>
   <line x1="32" y1="1489.0" x2="928" y2="1489.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="1507.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai&#x27;s batch mode reports about 1,035</text>
-  <text x="32.0" y="1522.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">tok/s at 64 requests; NInfer is built for one to eight.</text>
-  <text x="32.0" y="1540.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Quants differ: ours is this fork&#x27;s Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet</text>
-  <text x="32.0" y="1555.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Unsloth&#x27;s Q4_K_M. Conditions and sources for every figure: docs/performance.md, &quot;Qwen3.8-27B against the best published RTX 3090</text>
-  <text x="32.0" y="1570.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">figures&quot;.</text>
-  <text x="32.0" y="1591.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, Windows 11, CUDA 12.8 · 315 W limit · 2026-11-26 · ours: master 178d3b5e (Release, launcher settings); 98K with</text>
-  <text x="32.0" y="1606.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">the small-T P-tile fix · competitors measured on this box unless marked “reported”</text>
+  <text x="32.0" y="1507.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Not included: open-jet&#x27;s benchmarks of 2026-11-06, at a 480 W limit, report 166.5 tok/s on short prompts, 48.7 without drafts, 423.7</text>
+  <text x="32.0" y="1522.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">for four agents and 116.4 at 101.6K context, all above ours. Current comparison: docs/performance.md.</text>
+  <text x="32.0" y="1540.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai&#x27;s batch mode reports about 1,035</text>
+  <text x="32.0" y="1555.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">tok/s at 64 requests; NInfer is built for one to eight.</text>
+  <text x="32.0" y="1573.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Quants differ: ours is this fork&#x27;s Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet</text>
+  <text x="32.0" y="1588.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Unsloth&#x27;s Q4_K_M. Conditions and sources for every figure: docs/performance.md, &quot;Qwen3.8-27B against the best published RTX 3090</text>
+  <text x="32.0" y="1603.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">figures&quot;.</text>
+  <text x="32.0" y="1624.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One RTX 3090 24 GB, Windows 11, CUDA 12.8 · 315 W limit · 2026-11-26 · ours: master 178d3b5e (Release, launcher settings); 98K with</text>
+  <text x="32.0" y="1639.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">the small-T P-tile fix · competitors measured on this box unless marked “reported”</text>
 </svg>

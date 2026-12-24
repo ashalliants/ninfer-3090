@@ -192,7 +192,7 @@ which has one type throughout.
   here because the expert cache keeps 95% of the experts beside them, accounted for +10% without drafts, +11%
   with MTP2 and +5% with DFlash2 (`--no-hc-int8`: 145.0, 208.9, 229.6). Holding the n-gram volume in RAM with
   `--ngram-ram-mib auto --ngram-flag-wait` added 1.8% with DFlash2 in another sitting. Against other engines:
-  [docs/performance.md](../performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+  [docs/performance.md](../performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
   Not measured: quality (perplexity, KL divergence, tasks), prefill, long contexts.
 - **The rest not measured.** No speed, quality or end-to-end serve has been run on the other quants yet. Only their
   headers were checked: every one passes the converter's checks (tensor names, shapes and formats), and the

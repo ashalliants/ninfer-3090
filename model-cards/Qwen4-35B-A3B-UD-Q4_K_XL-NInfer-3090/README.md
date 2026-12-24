@@ -37,7 +37,7 @@ DFlash2 beside MTP, 248.6 with MTP2 and 171.4 without drafts. That is above ever
 (FreeToken's 198 on code, llama.cpp's 147.6-158.6), inference.rs's 141 without drafts and Strata's DFlash2
 259 (276.6 over six prompts, 1.07x), and **below inference.rs's DFlash2 265 on code** (244.8, 0.92x). Their
 figures are their own, from other machines and prompts, not re-run here; every source and condition is in the
-[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
 
 ## What the conversion does
 

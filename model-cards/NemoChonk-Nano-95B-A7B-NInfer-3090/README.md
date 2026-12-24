@@ -58,7 +58,7 @@ sessions with matching results, no thermal throttling:
 TTFT is 0.2-0.6 s for a short prompt. Every routed expert was pinned in RAM, with 4,469 of them cached in VRAM: an
 expert that is routed and not there is copied once, into the place of the one least worth keeping, while the block's mixer still runs.
 With two requests or more, the experts the next block will probably route are copied ahead as well. Details and the measurements below the engine are in the
-[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22).
+[repository's performance notes](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#rtx-3090-sm_86-nemochonk-nano-95b-a7b-2026-12-22).
 
 ## A lossless conversion
 

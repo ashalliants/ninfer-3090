@@ -628,7 +628,7 @@ python3 tools/bench/run_chat_decode.py --prompts bench/fixtures/chat_prompts.jso
 ```
 
 The prompt file is one JSON object per line with a `prompt` string. The comparisons in
-[docs/performance.md](../../docs/performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
+[docs/performance.md](../../docs/performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
 use the eight thinking-off prompts of syv-ai/qwen38-27b-rtx3090's `bench/prompts_real.jsonl`, which
 is that project's file and is not vendored here. `bench/fixtures/chat_prompts.jsonl` is this
 repository's own set of 24 mixed prompts (code in eight languages, prose, maths, translation and

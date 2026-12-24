@@ -237,7 +237,7 @@ was performed. Answer accuracy, prompt compliance, and perplexity were not measu
 
 ## Vision residency on RTX 3090 (`groupwise-int`, sm_86)
 
-Measured by this fork, not upstream — see the [hardware label](../performance.md#rtx-3090-sm_86-findings-this-fork).
+Measured by this fork, not upstream — see the [hardware label](measurement-log.md#rtx-3090-sm_86-findings--this-fork).
 
 Dedicated RunPod RTX 3090 (24 GiB, driver 580.159, CUDA 13.1 build, nothing else on the GPU).
 Server flags common to every row: `--kv-capacity auto --max-concurrency 1 --prefill-chunk 1024
@@ -364,7 +364,7 @@ prompt's speed is not a fixed property of a build.
 
 Copy rounds (n-gram arm) cost nothing on text that does not copy: `tg512` is 60.5 against 60.1
 without the flag, with identical rounds and acceptance, and the idle-cost question in
-[performance.md](../performance.md#n-gram-copy-drafting-rtx-3090-qwen38-27b) is not visible in
+[performance.md](measurement-log.md#n-gram-copy-drafting-rtx-3090-qwen38-27b) is not visible in
 this run set. Not measured here: agent replay on master (documented separately), the serving
 layer (TTFT, restore overlap), two lanes, perplexity, and short prompts on rk8v4 or INT8 KV.
 

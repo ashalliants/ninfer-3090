@@ -76,7 +76,7 @@ work as they do for Qwen.
 - The tower does not fit beside DFlash2 at a useful context when resident (32,768 tokens miss by 1.7 GiB), so the
   launcher profile uses overlay. Overlay and resident gave the same answers to six greedy requests at a
   6,144-token context, where both fit.
-- Cost: [encode times](../performance.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
+- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
   context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).

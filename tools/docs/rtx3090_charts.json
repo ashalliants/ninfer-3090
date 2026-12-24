@@ -3,14 +3,14 @@
     "gpu": "One RTX 3090 24 GB, Windows 11, CUDA 12.8",
     "power": "315 W limit",
     "date": "2026-11-26",
-    "sources": "docs/performance.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26"
+    "sources": "docs/performance/measurement-log.md#qwen38-27b-against-the-best-published-rtx-3090-figures-2026-11-26"
   },
   "charts": [
     {
       "file": "rtx3090-qwen38-27b.svg",
-      "title": "Qwen3.8-27B on one RTX 3090: against the best published figures",
-      "subtitle": "ashalliants/ninfer-3090 against the fastest figure any other engine publishes for this model on one RTX 3090, per workload. Above 1.0x means ours is faster. Every other figure is the author's own, from a different machine, quant and power limit, so read the ratios as indicative.",
-      "desc": "Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against the best published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).",
+      "title": "Qwen3.8-27B on one RTX 3090: against other published figures",
+      "subtitle": "ashalliants/ninfer-3090 against figures other engines had published for this model on one RTX 3090, as compared on 2026-11-26. Above 1.0x means ours is faster. Every other figure is the author's own, from a different machine, quant and power limit, so read the ratios as indicative.",
+      "desc": "Qwen3.8-27B on one RTX 3090, ashalliants/ninfer-3090 against other published figures. Chat, one request, vs syv-ai HyperQwen: 1.02x decode (133.2 vs 131.2), 1.22x prefill. Code vs open-jet: 1.39x (194.6 vs 140). No drafts vs open-jet: 1.11x (47.7 vs 42.9). 98K-token context vs open-jet: 0.98x (94.0 vs 95.9). Eight requests at once vs syv-ai: 1.03x (421.4 vs 407.3).",
       "build": "master 178d3b5e (Release, launcher settings); 98K with the small-T P-tile fix",
       "panels": [
         {"type": "ratio", "columns": ["Decode", "Prefill"], "max": 1.6,
@@ -43,7 +43,7 @@
          "groups": ["no drafts", "chat (syv-ai's prompts)", "code", "file rewrite", "98K-token context"],
          "series": [
            {"name": "Ours, launcher settings", "kind": "ours", "values": [47.7, 133.2, 194.6, 384.4, 94.0]},
-           {"name": "Best other published figure (reported)", "kind": "reported", "values": [42.9, 131.2, 140, 381, 95.9],
+           {"name": "Another engine's published figure (reported)", "kind": "reported", "values": [42.9, 131.2, 140, 381, 95.9],
             "labels": ["open-jet", "syv-ai, greedy", "open-jet", "syv-ai, 25K", "open-jet"]}
          ]},
         {"type": "grouped", "title": "Several requests at once, aggregate decode (tok/s)",
@@ -66,6 +66,7 @@
          ]}
       ],
       "notes": [
+        "Not included: open-jet's benchmarks of 2026-11-06, at a 480 W limit, report 166.5 tok/s on short prompts, 48.7 without drafts, 423.7 for four agents and 116.4 at 101.6K context, all above ours. Current comparison: docs/performance.md.",
         "Where we lose: at 98K tokens of context open-jet reports 95.9 tok/s against our 94.0 (0.98x). syv-ai's batch mode reports about 1,035 tok/s at 64 requests; NInfer is built for one to eight.",
         "Quants differ: ours is this fork's Q4/Q5 group-quant mix (17.0 GiB), syv-ai runs W4A16 AutoRound with int8 Marlin layers, open-jet Unsloth's Q4_K_M. Conditions and sources for every figure: docs/performance.md, \"Qwen3.8-27B against the best published RTX 3090 figures\"."
       ]
