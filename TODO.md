@@ -60,7 +60,8 @@ kv int8, on one 3090:
   | 4 | 387.4 | 406.2 | +4.9% | 3.54 / 5.63 |
   | 8 | 522.8 | **does not fit** | - | - |
 
-  DFlash2 is faster at every level it can run, and the lead shrinks with concurrency exactly as the
+  DFlash2 is faster at every level it can run in this sweep (superseded from three lanes on 2026-12-24: on
+  mixed work with the tuned settings MTP3 is 17-37% faster there, and is the default), and the lead shrinks with concurrency exactly as the
   mechanism predicts -- speculation pays because a multi-column round costs about one sweep of the
   weights, and batching already amortises that sweep, so the baseline catches up. Acceptance itself
   does not degrade: tokens per round holds flat across all levels.
@@ -68,7 +69,7 @@ kv int8, on one 3090:
   What stops it is memory, not throughput. The draft weights are 18.3 GiB against 16.7; at C8 the
   runtime reservation needs 4.64 GB against 3.78 GB free, a 4096-token KV still needs 4.24 GB, and
   only 2048 fits -- too little for eight streams. **The sweep includes C8, so it stays on MTP3; a
-  C1-C4 deployment should use DFlash2.**
+  C1-C2 deployment should use DFlash2.**
 
   **An earlier version of this measurement said the opposite and it was wrong twice over**: it left
   thinking mode on while the CLI comparisons had it off, which changes the generated text and so the

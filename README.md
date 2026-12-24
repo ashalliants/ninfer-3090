@@ -1007,6 +1007,9 @@ recorded (the headline table above is the reproducible re-measurement):
 | 4 | 387.4 | **406.2** | +4.9% |
 | 8 | **522.8** | does not fit | — |
 
+On mixed work with the tuned settings MTP3 is ahead from three lanes, and has been the default there since
+2026-12-24: [248.9 tok/s against 200.6 at four](docs/performance.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24).
+
 **Prefill** reaches 2,989 tok/s at 4K with `--prefill-cublas --prefill-chunk 4096` (+0.156%
 perplexity) and 1,649 tok/s on the default route. NInfer processes one long prefill at a time, so
 cohort batching speeds up decode but not prompt ingestion.

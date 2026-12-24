@@ -29,9 +29,11 @@ OUTPUT_TOKENS = int(os.environ.get("NINFER_BENCH_OUTPUT_TOKENS", "1024"))
 PREFILL_PROMPT_CHARACTERS = int(os.environ.get("NINFER_BENCH_PREFILL_CHARS", "28000"))
 COHORTS = tuple(int(value) for value in os.environ.get("NINFER_BENCH_COHORTS", "1,2,4,8").split(","))
 KV_DTYPE = os.environ.get("NINFER_BENCH_KV_DTYPE", "int8")
-# Speculative backend and draft window. **This sweep stays on MTP3, for memory rather than speed.**
+# Speculative backend and draft window. **This sweep stays on MTP3.**
 #
-# DFlash2 at K=7 is faster at every concurrency it can run. Aggregate decode tok/s through the serve
+# DFlash2 at K=7 is faster at one and two lanes. From three, MTP3 is faster on mixed work with the
+# tuned settings (17-37% in all, 2026-12-24: "MTP by default from three lanes" in docs/performance.md),
+# though this older sweep, whose prompts were not recorded, had DFlash2 slightly ahead at four. Aggregate decode tok/s through the serve
 # path, thinking off, decode time taken from the server's own request log:
 #
 #   C        MTP3   DFlash2 K=7   change
@@ -48,7 +50,7 @@ KV_DTYPE = os.environ.get("NINFER_BENCH_KV_DTYPE", "int8")
 # What stops it is memory. The draft model's weights are 18.3 GiB against 16.7, and at C8 the
 # runtime reservation needs 4.64 GB where 3.78 GB remains; dropping to a 4096-token KV still needs
 # 4.24 GB, and only a 2048-token KV fits, which is too little for eight streams to do useful work.
-# This sweep includes C8, so it stays on MTP3. A C1-C4 deployment should use DFlash2:
+# This sweep includes C8, so it stays on MTP3. A C1-C2 deployment should use DFlash2:
 # NINFER_BENCH_SPEC=dflash2.
 #
 # Swept on realistic generation (mean of a reasoning, a code and a summarisation prompt, greedy,
