@@ -121,6 +121,12 @@ On this card MTP is the drafter to use. Volta has no int8 tensor-core instructio
 ternary GEMMs used to emulate them; prefill now dequantises each ternary matrix to FP16 exactly and
 runs cuBLAS, and decode runs a native `dp4a` kernel.
 
+On an 80-SM V100 PCIe at 150 W, Bonsai 2.5 27B with MTP3 and INT8 KV served one sorting
+tutorial request at a time. The default attention split caps gave 82.5–83.0 tok/s at 2K
+(per-process medians), 70.8–71.4 at 17K and 59.2 at 45K. The largest operator
+gains were at multiple rows. This experiment measured single-stream serving only.
+See the [full comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100).
+
 ### Bonsai 2 on an RTX 3090 (previous artifact)
 
 Everything below was measured on the previous artifact, Ternary Bonsai 2 27B, which has the same

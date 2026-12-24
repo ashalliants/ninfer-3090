@@ -166,6 +166,8 @@ These are the model defaults it sets:
 | `NINFER_GGML_STAGED=0` | Flash-Next | Returns the GGML dense linears' verify GEMVs (2-8 columns) to the kernel that casts the input in every CTA, instead of the default staged route that casts it once per call: the same output, about 2% slower decode on code |
 | `NINFER_DRAFT_A8=0` | 27B, DFlash2 | Runs the DFlash2 drafter's linears on its A16 kernels instead of the default int8-activation `dp4a` route: about 9 ms slower per K = 7 round, the same acceptance on most measured prompts |
 | `NINFER_SM70_VERIFY_ATTN_HMMA=0` | 27B | Runs the INT8-KV small-T attention on the CUDA-core kernels (two-token launches for a verify) instead of the default FP16 tensor-core kernel: an MTP3 round at 172K tokens takes 110 ms instead of 52, at 43K 50 instead of 36 |
+| `NINFER_SM70_ATTN_WAVE_CAP=0` | 27B | Keeps the small-T attention split caps sized for 80-82 SMs (20 splits on the tensor-core kernel, 41 on the CUDA-core one) instead of sizing to the device and sharing the tensor-core budget across rows. At batch one on a 68-SM CMP 100-210 the two-token to eight-token attention call takes 1.2-1.6x as long at 8K-98K keys (op bench) |
+| `NINFER_SM70_HMMA_SPLITS=N` | 27B | Forces the tensor-core small-T attention to N splits per row and KV head (1-64), for measurement |
 | `NINFER_SM70_Q6_STREAM_WIDE=0` | 27B, DFlash2 | Runs the Q6 output head of a verify wider than eight columns (DFlash2 at two requests, or `--draft-tokens` 8-15) on the emulated `mma.sync` kernel instead of the default int8-activation `dp4a` passes of eight: 9.9 instead of 2.6 ms per 16-column round |
 | `NINFER_SM70_Q8_PREFILL_CUBLAS=0` | 35B-A3B | Prefills the Q8 mixer projections (GDN and attention input projections, both 2,048 x 4,096 output projections) on their emulated `mma.sync` kernels instead of the default cuBLAS FP16 route: 1,160 instead of 2,411 tok/s at 4.2K tokens |
 | `NINFER_SM70_T2_PREFILL_CUBLAS=0` | Ternary Bonsai | Prefills the ternary projections on the emulated int8 `mma` kernels instead of the default FP16 cuBLAS route: 325 instead of 1,095 tok/s at 1,024 tokens |
@@ -443,6 +445,70 @@ full-attention layers are the sensitive ones, so a little `int8` there buys back
 loss. On this card `int8` stays the right choice (it fits 262K at two lanes with 5.2 GiB free and
 prefills fastest); the mixes are for when KV bytes are short. See
 [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in).
+
+### INT8 attention split caps on an 80-SM V100
+
+The largest latency reduction was 45% at batch four, four query tokens and 2,048 cached keys.
+For batches two to four at widths four and eight, 26 of 30 medians fell. Four rose, at worst by
+4.2% for three rows, eight tokens and 98,304 keys. Across **all 80** cases, 52 medians fell,
+five tied and 23 rose. At one row there was no consistent benefit (eight lower, two tied,
+ten higher). The largest increase, 14% at one row, eight tokens and 8,192 keys, came on a
+route where both settings cap at 20. The sweep includes run-to-run variation.
+
+Tesla V100-PCIE-12GB (driver label, 16,384 MiB reported, 80 SMs), 150 W, CUDA 12.8, 2026-12-22,
+`96b8ffd40`. One sweep per setting with `NINFER_SM70_ATTN_WAVE_CAP=0` then 1. Four-second
+samples recorded no thermal slowdown and a peak of 78 °C. A split change can alter the reduction
+order and output bits. The tensor-core budget is 20 splits shared across rows on this card
+(20, 10, 6 and 5 per row at batch 1–4). The one-row CUDA-core limit moves from 41 to 40.
+Multi-row INT8 CUDA-core calls use the device wave search above 8,198 visible keys.
+
+`ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4 --kv-dtype int8
+--batch 1,2,3,4 --tokens 1,2,4,8 --context 2048,8192,16384,40960,98304 --mapping fragmented
+--execution graph --cache cold --warmup 10 --repeat 61`. Columns are cached keys per row.
+
+Operator medians in microseconds, **off → on**. Lower is faster. Each cell uses 10 warmups and 61 timed graph samples.
+
+| Batch / width | 2048 | 8192 | 16384 | 40960 | 98304 |
+|---|---:|---:|---:|---:|---:|
+| 1 / 1 | 47.1 → 47.1 | 96.3 → 103.4 | 151.6 → 154.6 | 344.1 → 336.9 | 771.1 → 771.1 |
+| 1 / 2 | 63.5 → 62.5 | 115.7 → 124.9 | 162.8 → 165.9 | 334.8 → 337.9 | 726.0 → 743.4 |
+| 1 / 4 | 77.8 → 76.8 | 131.1 → 141.3 | 192.5 → 186.4 | 425.0 → 423.9 | 974.9 → 964.6 |
+| 1 / 8 | 82.9 → 89.1 | 146.4 → 166.9 | 248.8 → 248.8 | 570.4 → 555.0 | 1343.5 → 1356.8 |
+| 2 / 1 | 74.8 → 70.7 | 164.9 → 165.9 | 292.9 → 279.6 | 655.4 → 651.3 | 1457.2 → 1486.8 |
+| 2 / 2 | 101.4 → 101.4 | 215.0 → 164.9 | 337.9 → 300.0 | 671.7 → 651.3 | 1486.8 → 1439.7 |
+| 2 / 4 | 130.0 → 90.1 | 250.9 → 192.5 | 397.3 → 341.0 | 865.3 → 824.3 | 1986.6 → 1941.5 |
+| 2 / 8 | 143.4 → 101.4 | 285.7 → 250.9 | 495.6 → 460.8 | 1169.4 → 1125.4 | 2757.6 → 2634.8 |
+| 3 / 1 | 96.3 → 96.3 | 220.2 → 219.1 | 517.1 → 413.7 | 1025.0 → 987.1 | 2172.9 → 2297.9 |
+| 3 / 2 | 137.2 → 137.2 | 327.7 → 248.8 | 481.3 → 460.8 | 971.8 → 987.1 | 2217.0 → 2293.8 |
+| 3 / 4 | 189.4 → 117.8 | 361.5 → 286.7 | 567.3 → 525.3 | 1318.9 → 1314.8 | 3017.7 → 3121.2 |
+| 3 / 8 | 220.2 → 137.2 | 426.0 → 375.8 | 756.7 → 703.5 | 1731.6 → 1779.7 | 4047.9 → 4219.9 |
+| 4 / 1 | 109.6 → 114.7 | 279.6 → 292.9 | 536.6 → 549.9 | 1362.9 → 1188.9 | 2887.7 → 2823.2 |
+| 4 / 2 | 150.5 → 160.8 | 418.8 → 273.4 | 621.6 → 522.2 | 1369.1 → 1205.2 | 2974.7 → 2879.5 |
+| 4 / 4 | 238.6 → 132.1 | 482.3 → 342.0 | 753.7 → 656.4 | 1785.9 → 1645.6 | 3978.2 → 3885.1 |
+| 4 / 8 | 280.6 → 158.7 | 562.2 → 472.1 | 1022.0 → 861.2 | 2305.0 → 2323.5 | 5455.9 → 5376.0 |
+
+**Bonsai 2.5 27B serving on the same build and card.** Fresh processes with the switch
+on, off, off, on. Each used MTP3, INT8 KV, 65,536 context, two lanes configured, one active,
+a 2,048-token prefill chunk and no host cache or extra device state slots. After a warmup,
+the model wrote sorting tutorials for seeded records. Prompts contained 2,049, 17,409 and
+46,083 tokens, all uncached. Each generated 256 greedy tokens with thinking disabled. Rates
+count 255 tokens from first visible text to stream completion. The 2K row takes the median of
+three requests per process. The longer rows each use one request per process.
+
+Served decode in tokens/s by process, in run order. The change compares the means of the two legs per setting.
+
+| Prompt × streams | On | Off | Off | On | Change |
+|---|---:|---:|---:|---:|---:|
+| 2K × 1 | 83.0 | 82.3 | 82.3 | 82.5 | +0.5% |
+| 17K × 1 | 70.8 | 71.3 | 71.4 | 71.4 | -0.3% |
+| 45K × 1 | 59.2 | 59.1 | 59.2 | 59.2 | +0.2% |
+
+The five visible replies matched across all processes. Individual 2K rates ranged from
+80.7–84.2 tok/s. Small differences from two runs per setting do not establish a speedup.
+The previous run on `d51c54c80` recorded thermal slowdown in its last two legs and was
+excluded. This repeat started each server at or below 55 °C and the longest prompt at or
+below 65 °C. Four-second sampling recorded 78 power-limited samples, a peak of 78 °C
+and no thermal slowdown.
 
 ### Ternary Bonsai 2.5 27B
 

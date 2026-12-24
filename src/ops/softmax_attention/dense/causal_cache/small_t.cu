@@ -154,6 +154,32 @@ std::int32_t causal_small_t_wave_filled_splits(std::int32_t lower, std::int32_t 
 
 } // namespace
 
+namespace {
+// NINFER_SM70_ATTN_WAVE_CAP=0 keeps the 3090-sized 41-split cap (same-binary A/B).
+bool sm70_attn_wave_cap() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NINFER_SM70_ATTN_WAVE_CAP");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return enabled;
+}
+// The grid has one CTA per (KV head, split, batch row). A single row fits 20 splits on
+// 80 SMs and 17 on 68. Divide that budget across rows before applying the per-call tier.
+// Forced and legacy counts are per row and remain independent of the batch size.
+int sm70_hmma_splits(int sms, int batch_size) {
+    static const int forced = [] {
+        if (const char* v = std::getenv("NINFER_SM70_HMMA_SPLITS")) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= 64) { return n; }
+        }
+        return 0;
+    }();
+    if (forced > 0) { return forced; }
+    if (!sm70_attn_wave_cap()) { return static_cast<int>(kVoltaVerifyHmmaSplits); }
+    return std::max(1, sm70_hmma_splits_for_sm_count(sms) / std::max(1, batch_size));
+}
+} // namespace
+
 bool causal_sm70_verify_hmma_enabled() noexcept {
     if constexpr (kCardProfile.int8_verify_fp16_tensor_cores) {
         static const bool enabled = [] {
@@ -195,14 +221,46 @@ std::int32_t causal_attention_split_capacity(std::int32_t q_heads, std::int32_t 
         const int capacity =
             causal_small_t_launch_capacity<CausalD256H24Kv4>(envelope, tokens, cache_storage);
         if (causal_sm70_verify_hmma(q_heads, tokens, cache_storage, envelope.max_visible_keys)) {
-            // One CTA per SM: past one wave a grid of 41 splits x 4 heads would run a nearly empty
-            // second one. The device policy takes min(its tier, this), as the reducer does.
-            return std::min(capacity, kVoltaVerifyHmmaSplits);
+            return std::min(capacity, sm70_hmma_splits(multiprocessor_count, batch_size));
         }
+#if defined(NINFER_SM70)
+        if (batch_size == 1 && cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap()) {
+            // The 41-split cap is one two-CTA/SM wave on the 3090's 82 SMs (geometry.cuh). The sm_70
+            // INT8 partial kernels also run two CTAs per SM (128 registers x 256 threads), so on an
+            // 80-SM V100 the 164 CTAs are 1.03 waves and on a 68-SM CMP 100-210 1.21: a second wave
+            // of 4 / 28 CTAs that costs a whole CTA duration. Cap the splits at one wave of this
+            // device, but never below the page-table bound (no split above kCausalSmallTSplitKeys
+            // keys). The device policy takes min(its tier, this), as the reducer does.
+            const int sms = multiprocessor_count;
+            if (sms > 0) {
+                const int wave  = sm70_one_sequence_wave_splits(sms);
+                const int pages = div_up(static_cast<int>(envelope.max_visible_keys),
+                                         kCausalSmallTSplitKeys);
+                return std::min(capacity, std::max(wave, pages));
+            }
+        }
+#endif
         if (batch_size > 1) {
             // Keep splits within 62 pages of keys while the capacity allows; the capacity itself
             // keeps them within kCausalSmallTSplitKeys (small_t.cuh) past the split cap.
             const int page_limit = div_up(static_cast<int>(envelope.max_visible_keys), 3968);
+#if defined(NINFER_SM70)
+            // sm_70: the INT8 partial kernels run two CTAs per SM at every width (128 registers x
+            // 256 threads); fill this device's waves (68 or 80 SMs) instead of the 160/320-CTA
+            // targets below, which leave a 68-SM card's last wave part-empty (320 CTAs = 2.35 waves).
+            // Past 8198 keys only, as on the 3090 route below: below that the residency is not
+            // known (Bc = 64 runs one CTA per SM), and plain multi-lane decode on an 80-SM V100
+            // must keep its existing split counts and output bits.
+            if (cache_storage == KvCacheStorage::Int8Group64 && sm70_attn_wave_cap() &&
+                envelope.max_visible_keys > 8198) {
+                const int sms = multiprocessor_count;
+                if (sms > 0) {
+                    const int lower = std::min(capacity, std::max(4, page_limit));
+                    return causal_small_t_wave_filled_splits(
+                        lower, capacity, CausalD256H24Kv4::KVHeads * batch_size, 2 * sms);
+                }
+            }
+#endif
             // Past 8198 keys the grid's waves are known, so fill them. Every INT8-family partial
             // route runs two CTAs per SM there (launch_tc_partial_i8); the fp8, nvfp4 and k8v4
             // kernels report their own residency. The CTA targets below date from a 170-SM card
@@ -390,6 +448,7 @@ void causal_attention_small_t_launch(
 void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, float scale,
                                             const PagedKVLayerView& cache,
                                             CausalAttentionExecutionEnvelope envelope,
+                                            std::int32_t multiprocessor_count,
                                             Tensor& partial_acc, Tensor& partial_m,
                                             Tensor& partial_l, Tensor& out, cudaStream_t stream) {
     if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
@@ -414,6 +473,7 @@ void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& pos, 
         .column_begin  = 0,
         .width         = q.ne[2],
         .batch_size    = 1,
+        .multiprocessor_count = multiprocessor_count,
     };
     const PagedKVBatchLayerView batch_cache = single_row_paged_kv_batch_view(cache);
     if (q.ne[1] == CausalD256H24Kv4::QHeads) {

@@ -602,7 +602,7 @@ SmallTWorkspace allocate_small_t_workspace(Allocator& workspace, std::int32_t q_
 template <typename Launch>
 void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
                             KvCacheStorage cache_storage, CausalAttentionExecutionEnvelope envelope,
-                            Tensor& out, Launch&& launch) {
+                            std::int32_t multiprocessor_count, Tensor& out, Launch&& launch) {
     for (std::int32_t begin = 0; begin < q.ne[2];
          begin +=
          causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
@@ -611,7 +611,8 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
             q.ne[2] - begin);
         auto chunk_scope = workspace.scope();
         const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], count, cache_storage, envelope);
+            detail::causal_attention_split_capacity(q.ne[1], count, cache_storage, envelope,
+                                                     1, multiprocessor_count);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
         Tensor q_chunk          = q.slice(2, begin, count);
         Tensor position_chunk   = positions.slice(0, begin, count);
@@ -646,14 +647,15 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
 void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, float scale,
                                    const PagedKVLayerView& cache,
                                    CausalAttentionExecutionEnvelope envelope,
-                                   WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+                                   WorkspaceArena& workspace, Tensor& out, DeviceExecutionView execution) {
     for_each_small_t_chunk(
-        q, positions, workspace, cache.storage, envelope, out,
+        q, positions, workspace, cache.storage, envelope, execution.multiprocessor_count, out,
         [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
             SmallTWorkspace& partial, Tensor& out_chunk) {
             detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
-                                                           envelope, partial.acc, partial.m,
-                                                           partial.l, out_chunk, stream);
+                                                           envelope, execution.multiprocessor_count,
+                                                           partial.acc, partial.m, partial.l,
+                                                           out_chunk, execution.stream);
         });
 }
 #endif
@@ -1167,16 +1169,18 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     const detail::CausalAttentionRoute route =
         detail::causal_attention_resolve_route(q.ne[1], q.ne[2], 1, cache.storage, envelope);
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
-        launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, stream);
+        launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, execution);
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], q.ne[2], cache.storage, envelope);
+            detail::causal_attention_split_capacity(q.ne[1], q.ne[2], cache.storage, envelope,
+                                                     1, execution.multiprocessor_count);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits, 1);
         detail::causal_attention_cached_small_t_launch(
-            q, positions, scale, cache, envelope, partial.acc, partial.m, partial.l, out, stream);
+            q, positions, scale, cache, envelope, execution.multiprocessor_count, partial.acc,
+            partial.m, partial.l, out, stream);
         return;
     }
     detail::causal_attention_prompt_attention_launch(q, positions, scale, cache, envelope, workspace,
