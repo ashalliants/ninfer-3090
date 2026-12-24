@@ -898,6 +898,22 @@ void test_sidecar() {
     bad = manifest;
     bad["version"] = 2;
     refused("another manifest version is refused", bad, config);
+    // A volume that was not written to the end, then none at all: refused by name, before anything reads a row.
+    const auto refused_naming = [&](const std::string& text, const char* label) {
+        std::string message;
+        try {
+            (void)dsv4::load_engram_sidecar(dir, config);
+        } catch (const std::exception& error) { message = error.what(); }
+        check(message.find(text) != std::string::npos && message.find(dir.string()) != std::string::npos,
+              std::string(label) + " (got: " + message + ")");
+    };
+    write_manifest(manifest);
+    std::filesystem::resize_file(dir / "engram.volume", table.file_bytes - 4096);
+    refused_naming("engram.volume is missing or not " + std::to_string(table.file_bytes) + " bytes", "a partly written volume is refused");
+    std::filesystem::remove(dir / "engram.volume");
+    refused_naming("engram.volume is missing or not", "a folder without its volume is refused");
+    (void)write_volume(dir / "engram.volume", random_iq4_rows(config.engram.table_rows, 3), config.engram.table_rows, id);
+    (void)dsv4::load_engram_sidecar(dir, config); // whole again: the refusals below have their own causes
     dsv4::TextConfig other = config;
     other.vocab_size       = 4999;
     refused("a token map of another length than the vocabulary is refused", manifest, other);
