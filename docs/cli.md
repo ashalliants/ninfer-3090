@@ -444,7 +444,9 @@ each); a 2,500-token edit of the same file 96.1 -> 122.2; a 584-token edit 94.4 
 900-token sampled rerun (temperature 0.7) 96.3 -> 121.5; a 700-token chat answer 75.8 -> 73.6
 (-3%); a 600-token thinking answer 64.6 -> 64.0; an 85K-token prompt with a 34-token answer 45.4
 -> 45.4. Every output was identical with and without the flag (same text, same hash).
-`NINFER_MTP_COPY_OFF=1` with the flag matched the flag-off speed (95.9 and 75.1). Not tested:
+`NINFER_MTP_COPY_OFF=1` with the flag matched the flag-off speed (95.9 and 75.1). On an RTX 3090 (315 W), Qwen3.8-27B with
+the tuned MTP settings returning a file went from about 151 to 406 tok/s, and prompts that copy little lost about 0.5%
+([measurements](performance.md)). Not tested:
 grammar-constrained requests, LoRA, logprobs, or more than one request in a round (copies are not
 taken there). A real workload sits between the answers that copy nothing (about -3% here) and
 the ones that return their input.
