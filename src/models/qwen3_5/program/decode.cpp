@@ -63,6 +63,24 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
             card.set_steering(ordinary.steering.slice(0, 0, batch_size));
         }
 
+        if (const int width = state.lookup_width) {
+            card.set_lookup_verification();
+            auto hidden = ordinary.hidden.view({ordinary.hidden.ne[0], width, 1});
+            auto logits = ordinary.logits.view({ordinary.logits.ne[0], width, 1});
+            auto target = ordinary.sampled_tokens.view({width, 1});
+            card.target_verify_batch(
+                ordinary.tokens.view({width, 1}), ordinary.cache_positions.view({width, 1}),
+                ordinary.rope_positions.view({width, 1}), ordinary.lookup_width,
+                ordinary.text_kv_table_rows.slice(0, 0, 1),
+                ordinary.state_source_slots.slice(0, 0, 1), envelope, hidden, logits, target);
+            CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, ordinary.egress.data,
+                                       sizeof(qwen3_5::OrdinaryDecodeEgress),
+                                       cudaMemcpyDeviceToHost, state.execution.device.stream));
+            if (state.execution.tripwire) {
+                state.execution.tripwire->drain(state.execution.device.stream);
+            }
+            return;
+        }
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
         Tensor rope_positions     = ordinary.rope_positions.slice(0, 0, batch_size);
@@ -223,9 +241,9 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
     request.sampling_host     = config;
     apply_relaxed_drafting(request.sampling_host);
     request.speculative_stats = SpeculativeStats{
-        .backend               = speculative_backend,
-        .enabled               = speculative_backend != SpeculativeBackend::None,
-        .draft_window          = draft_window,
+        .backend      = speculative_backend,
+        .enabled      = speculative_backend != SpeculativeBackend::None || ngram_draft_tokens != 0,
+        .draft_window = draft_window,
         .accepted_per_position = std::vector<std::uint64_t>(draft_window, 0),
         .ngram_draft_tokens    = ngram_draft_tokens,
         .adaptive_draft_tokens = adaptive_draft_tokens,
@@ -462,7 +480,36 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
         // A round with an adapted row runs the adapted graphs, which read each row's slot from
         // the ingress; a base round runs the base graphs, which carry no LoRA work.
         const bool adapted = adapted_round(lanes);
-        if (use_cuda_graph) {
+        NgramMatch copy;
+        // A window cannot cross a plain decode graph tier: the next tier may
+        // accumulate the same keys in a different order.
+        const auto tier_end =
+            use_cuda_graph && ngram_draft_tokens && !mtp_plain
+                ? ordinary_graphs.select(1, maximum_frontier).max_execution_frontier
+                : capacity - 1;
+        if (!mtp_plain && ngram_draft_tokens && !adapted && !parameters.steering &&
+            !(masks && masks->constrained(0)) && !round_logprobs_top_k(lanes) &&
+            budgets[0].generated_tokens_remaining > ngram_draft_tokens &&
+            tier_end - maximum_frontier >= ngram_draft_tokens) {
+            auto& request = requests[lanes.front()];
+            if (request.ngram && request.sampling_host.temperature <= 0 &&
+                !request.sampling_host.token_counts) {
+                // Require the full window. An incomplete match or short budget takes the
+                // ordinary graph, so no padded column can append a cache row.
+                copy = request.ngram->propose_for_round(
+                    active_sequence(lanes.front()).ledger, ngram_draft_tokens, ngram_draft_tokens,
+                    request.ngram_backoff.required_match(ngram_min_match));
+            }
+        }
+        const auto width = static_cast<std::uint32_t>(copy.tokens.size() + 1);
+        if (width > 1) {
+            envelope = {maximum_frontier + 1, maximum_frontier + width};
+            if (use_cuda_graph) {
+                auto& profile = lookup_graphs.select(1, maximum_frontier);
+                envelope = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+                executable = &lookup_graphs.install(profile);
+            }
+        } else if (use_cuda_graph) {
             DecodeGraphFamily& graphs = adapted ? ordinary_lora_graphs : ordinary_graphs;
             DecodeGraphProfile& profile =
                 graphs.select(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
@@ -493,7 +540,17 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                     backend_kv_addresses->bound_row(*sequence.kv->backend);
                 mtp_host_ingress->target_valid_columns[row] = 1;
             }
-            ensure_sequence_kv_mapped(sequence, frontier + 1, mtp_plain ? frontier + 1 : 0);
+            if (width > 1) {
+                ordinary_host_ingress->lookup_width = static_cast<std::int32_t>(width);
+                for (std::uint32_t i = 1; i < width; ++i) {
+                    ordinary_host_ingress->tokens[i] = copy.tokens[i - 1];
+                    ordinary_host_ingress->cache_positions[i] =
+                        checked_i32(frontier + i, "copy position");
+                    ordinary_host_ingress->rope_positions[i] =
+                        ordinary_host_ingress->cache_positions[i] + sequence.rope_delta;
+                }
+            }
+            ensure_sequence_kv_mapped(sequence, frontier + width, mtp_plain ? frontier + 1 : 0);
         }
 
         execution::OrdinaryBatchContext schedule_state{
@@ -506,6 +563,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             *ordinary_host_egress,
             state_images->continuation_hidden_store()};
 
+        if (width > 1) schedule_state.lookup_width = static_cast<std::int32_t>(width);
         mark_workspace_usage(workspace_plan.ordinary_round);
         if (mtp_plain) {
             execution::MtpPlainBatchContext plain{schedule_state, *decoder->mtp_cache(),
@@ -542,6 +600,37 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             RequestControl& request    = requests[lanes[row]];
             const std::uint32_t base_E = sequence.execution_frontier;
             const std::uint32_t base_S = sequence.ledger_frontier;
+            if (width > 1) {
+                // Each target column predicts the next ID. Publish the matched prefix and
+                // the first correction (or the bonus after a complete match).
+                auto& ids              = ordinary_host_egress->sampled_tokens;
+                std::uint32_t accepted = 0;
+                while (accepted < width - 1 && ids[accepted] == copy.tokens[accepted]) ++accepted;
+                const auto produced = accepted + 1;
+                std::span<TokenId> licensed(ids.data(), produced);
+                if (!license_tokens(licensed)) token_domain_faults[row] = true;
+                lookup_count = static_cast<std::int32_t>(produced);
+                auto& stats  = request.speculative_stats;
+                ++stats.rounds;
+                ++stats.ngram_rounds;
+                stats.ngram_drafted_tokens += width - 1;
+                stats.drafted_tokens += width - 1;
+                stats.ngram_accepted_tokens += accepted;
+                stats.accepted_tokens += accepted;
+                request.ngram_backoff.record(width - 1, accepted);
+                request.pending   = PendingCandidate{.kind          = PendingKind::Speculative,
+                                                     .base_E        = base_E,
+                                                     .base_S        = base_S,
+                                                     .produced      = produced,
+                                                     .verify_drafts = width - 1};
+                request.lifecycle = Lifecycle::Pending;
+                request.timings.decode_seconds += seconds;
+                return {.tokens     = std::span<const TokenId>(ids.data(), width),
+                        .row_counts = std::span<const std::int32_t>(&lookup_count, 1),
+                        .row_stride = width,
+                        .timing     = timing.finish()};
+            }
+            if (!mtp_plain && ngram_draft_tokens) ++request.speculative_stats.fallback_steps;
             TokenId& token             = ordinary_host_egress->sampled_tokens[row];
             if (!license_tokens(std::span<TokenId>(&token, 1))) { token_domain_faults[row] = true; }
             sequence.text_kv_valid = base_E + 1;

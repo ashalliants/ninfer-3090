@@ -226,7 +226,7 @@ The table lists executable defaults. The examples above select INT8 KV and MTP3.
 | `--draft-model DIR` | `--spec dflash2` with Inkling-2 or Qwen4-35B-A3B only (refused otherwise): drafts with a DFlash2 drafter read from its Hugging Face release directory (`config.json` and `model.safetensors`). Inkling-2: Inco's (`incoai/Inkling-2-Mini-DFlash2`) in DSpark's place, with DSpark's round options and defaults. Qwen4-35B-A3B: RadixArk's (`RadixArk/Qwen4-35B-A3B-Dflash2`) beside MTP, with MTP's options (`--mtp-joint-acceptance`, `--cpu-verify-misses`, ...), `--draft-tokens 7` and `--draft-min-p` (default 0.5); one request at a time. `--draft-tokens` 1 to 7; only the speed changes, never the output. See [Speculative decoding](#speculative-decoding) | unset |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 (Inkling-2 `--spec dflash2 --draft-model`: `1..7`; NemoChonk `--spec mtp`: `1..4`, required, and `--ngram-draft-tokens` and `--mtp-batch-drafts` are refused) | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|15` | Copy up to 15 tokens from earlier request text. Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
+| `--ngram-draft-tokens 0\|2..7\|15` | `15` copies up to 15 tokens from earlier request text, beside `--spec dflash2` or `--spec mtp`; `2..7` enables standalone MiniCPM5 lookup on a Tesla V100 (one lane, K8I4, context up to 8192). Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
 | `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [Adaptive draft window](#adaptive-draft-window) | `0` (off) |
 | `--draft-tree auto\|on\|off` | Muse Glimmer with `--spec dflash2`: a greedy request's round verifies the best tree of the drafter's candidates (as many as the chain had drafts, at the same verify width) instead of one chain, and accepts the longest branch the target agrees with. Every token is still the target's own choice; the text can differ from a chain run at a near-tie, as it can between draft lengths. Sampled, penalised and constrained requests keep the chain. `auto` uses it where it is supported (BF16 KV cache, one device); `on` refuses to start elsewhere; `off` keeps the chain. Measured on an RTX 3090: 12-16% faster greedy decode; see [DFlash maintainer notes](maintainer/dflash.md#tree-verification) | `auto` |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |
@@ -380,6 +380,24 @@ seven, both with the optimized proposal head. Draft counts of eight and above ad
 topology class on the 27B, which reserves about 64 MiB more per lane.
 
 ### N-gram copy drafting
+
+On a Tesla V100, MiniCPM5 can copy from its prompt or committed output with the target model alone.
+Leave `--spec` unset and choose a window of 2 to 7 drafts. For example, use a
+prompt file containing source text and an instruction to edit it.
+
+```bash
+./build/apps/ninfer models/minicpm5-15b-a2.5b.ninfer \
+  --prompt "Return the following file verbatim. $(cat example.cpp)" \
+  --max-context 8192 --kv-dtype k8i4 --temperature 0 --ngram-draft-tokens 3
+```
+
+Use one execution lane. When a suffix matches at least `--ngram-min-match` tokens
+(default 12) and the source offers a full window plus two further tokens,
+the target verifies all drafts together. It emits the matching prefix and one
+target token. Short tails, misses, positive temperatures, penalties, constraints,
+log-probability requests and adapted rounds use ordinary decoding. Acceptance
+backoff raises the match requirement after unprofitable copies. Only committed
+tokens enter the lookup history.
 
 `--ngram-draft-tokens 15` (with `--spec dflash2`) adds copy rounds. Before each round the request's
 own text is searched for the last 12 or more tokens written (`--ngram-min-match`): the prompt, each

@@ -2577,6 +2577,22 @@ The Qwen3.6-27B NVFP4 MTP3 phase table comes from a corpus C=1 point whose full 
 not published here. Qwen3.8 measurements use FP8 E4M3 row-256 KV; the Qwen3.6 measurements
 use INT8 group-64 KV. Each model page records its build and run conditions.
 
+### MiniCPM5 standalone lookup
+
+Measured on the [combined MiniCPM5 series](https://github.com/jajmangold/ninfer-3090/tree/9f07d2217b483fa5154c104245275163bc22a2bc)
+with the mixed Q4/Q5/Q6/Q8 15B-A2.5B conversion, one 80-SM V100 at 150 W, CUDA 12.8,
+one lane, greedy decoding, graphs, 8,192 context, 256-token chunks and no prefix reuse.
+Medians of five requests after one warmup exclude model load. Concurrent model loads
+affected some initial runs. [Full results and ranges](https://github.com/ashalliants/ninfer-3090/pull/831).
+
+With K8I4 and a 741-token seeded file copy generating 192 tokens, seven drafts raised
+decode from 215.4 to 301.7 tok/s. All 161 proposals were accepted over 23 rounds.
+Total time fell from 2,189 to 2,026 ms. No copy triggered on chat (215.2 to 212.6 tok/s)
+or a 512-token synthetic input (222.1 to 216.9 tok/s). The latter took 1,743 ms with
+lookup versus 1,578 ms without. Three drafts on the copy task yielded 200.9 tok/s
+initially and 287.3 on repeat. Use lookup for repetitive inputs. These runs predate K8I4's
+rotated values and have not been repeated with them.
+
 ## Reading the results
 
 | Question | Metric to use |

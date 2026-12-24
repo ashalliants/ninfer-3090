@@ -136,6 +136,11 @@ int test_cli_contract() {
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",
                "output settings");
 
+    const auto lookup = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                        "--ngram-draft-tokens", "3"});
+    failures += expect(lookup.speculative.ngram_draft_tokens == 3 &&
+                           lookup.speculative.backend == ninfer::SpeculativeBackend::None,
+                       "standalone lookup options");
     const auto ngram =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "dflash2",
                         "--draft-tokens", "7", "--ngram-draft-tokens", "15", "--ngram-min-match",

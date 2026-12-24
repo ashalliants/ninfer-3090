@@ -575,9 +575,10 @@ std::string sampler_str(const ninfer::ResolvedSamplingParameters& sampling) {
 }
 
 std::string speculative_str(const GenerationMetrics& metrics) {
-    if (metrics.speculative_backend == SpeculativeBackend::None) { return "off"; }
+    const bool lookup = metrics.speculative_backend == SpeculativeBackend::None;
+    if (lookup && metrics.speculative_ngram_draft_tokens == 0) { return "off"; }
     std::ostringstream out;
-    out << product::speculative_backend_name(metrics.speculative_backend) << ' ' << std::fixed
+    out << (lookup ? "lookup" : product::speculative_backend_name(metrics.speculative_backend)) << ' ' << std::fixed
         << std::setprecision(2);
     if (metrics.speculative_rounds > 0) {
         const double per_round = 1.0 + static_cast<double>(metrics.speculative_accepted_tokens) /

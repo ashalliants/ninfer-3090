@@ -96,6 +96,7 @@ struct OrdinaryBatchContext {
     const qwen3_5::OrdinaryDecodeIngress& host_ingress;
     qwen3_5::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    std::int32_t lookup_width = 0;
 };
 
 struct MtpBatchContext {

@@ -1261,6 +1261,10 @@ full 262,144-token context that one 24 GB card refuses. On 2x RTX A4000 the 27B 
 tokens with 24.1 tok/s decode (52.6 with MTP3) and 825 tok/s prefill. The tables, the cases checked
 and the design are in `docs/maintainer/pipeline-parallel-plan.md`.
 
+### MiniCPM5 standalone lookup
+
+On the combined MiniCPM5 series, [`--ngram-draft-tokens 7`](docs/performance.md#minicpm5-standalone-lookup) raised seeded file-copy decode from 215.4 to 301.7 tok/s on an 80-SM V100. Chat slowed by 1.2%.
+
 ## Current limits
 
 - One model per process, on one GPU or split into pipeline stages with `--devices` (Linux). No

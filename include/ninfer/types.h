@@ -170,12 +170,11 @@ struct SpeculativeOptions {
     // window is never accepted and then ignored.
     bool dspark_window_explicit = false;
     ProposalHead proposal_head = ProposalHead::Full;
-    // N-gram copy drafting beside DFlash2: when the committed text's tail already occurred in the
-    // request (its prompt, a tool result or its own output), a round verifies what followed it,
-    // up to this many drafts, instead of the draft model's proposal. Verification licenses every
-    // token, so a wrong copy costs throughput and never changes output. 0 disables it. The product
-    // flags accept only 15; the Engine accepts 1..15 at least draft_tokens so benchmarks can measure
-    // other verify widths. Requires DFlash2.
+    // Verify a continuation copied from an earlier occurrence of the committed suffix.
+    // Zero disables copying. Standalone MiniCPM5 generation accepts 2..7 with backend
+    // None, one lane, uniform K8I4 and context up to 8192. Only eligible greedy steps
+    // use lookup. With DFlash2 the product selects 15 and the Engine also accepts
+    // smaller positive widths at least as large as draft_tokens.
     std::uint32_t ngram_draft_tokens = 0;
     // Tail tokens a copy must match before it is proposed, 4..64.
     std::uint32_t ngram_min_match = 12;

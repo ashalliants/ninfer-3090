@@ -292,7 +292,20 @@ int main() {
                                        "--lookup-ngram", "5"});
                       }) && help.find("--lookup-ngram") == std::string::npos,
                       "CLI still accepts or advertises the removed --lookup-ngram");
-    // N-gram copy drafting: off by default, 15 is the only window, and it rides DFlash2.
+    for (const char* window : {"2", "7"}) {
+        const auto lookup = parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                   "--ngram-draft-tokens", window});
+        failures += check(lookup.speculative.backend == ninfer::SpeculativeBackend::None &&
+                              lookup.speculative.ngram_draft_tokens == std::stoul(window),
+                          "standalone lookup must not select a neural drafter");
+    }
+    for (const char* window : {"1", "8"}) {
+        failures += check(rejects([window] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                           "--ngram-draft-tokens", window});
+                          }),
+                          "invalid standalone lookup width");
+    }
     failures += check(route_defaults.speculative.ngram_draft_tokens == 0 &&
                           route_defaults.speculative.ngram_min_match == 12,
                       "n-gram copy drafting is on by default or its minimum match moved");

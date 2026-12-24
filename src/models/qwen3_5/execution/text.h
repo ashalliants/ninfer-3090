@@ -141,6 +141,7 @@ public:
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
 
     // Debug probes for NaN/Inf/overflow (--numeric-tripwire). Null, the default, launches nothing.
+    void set_lookup_verification() noexcept { lookup_verification_ = true; }
     void set_tripwire(NumericTripwire* tripwire) noexcept { tripwire_ = tripwire; }
     // A verification batch over a draft tree (ninfer/ops/draft_tree.h): the ancestor masks I64
     // [W,B] its attention applies; null for the sequential block.
@@ -550,6 +551,7 @@ private:
     const LogprobsOutput* logprobs_             = nullptr;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
+    bool lookup_verification_                   = false;
     NumericTripwire* tripwire_                  = nullptr;
 };
 

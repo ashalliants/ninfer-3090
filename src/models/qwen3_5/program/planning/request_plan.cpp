@@ -310,7 +310,8 @@ UnitDemand ProgramImpl::next_unit(const SequenceState& sequence, const RequestCo
         const auto available = std::min(tokens - 1U, capacity - frontier - 1U);
         // A masked-draft round may verify an n-gram copy at the widest family's window, so it
         // reserves that window; without copies it is the draft window.
-        const auto extent = speculative_backend == SpeculativeBackend::None ? 0U
+        const auto extent = speculative_backend == SpeculativeBackend::None
+                                ? std::min(available, ngram_draft_tokens)
                             : speculative_backend == SpeculativeBackend::Mtp
                                 ? (ngram_draft_tokens != 0
                                        // A copy round may verify the copy window's drafts.

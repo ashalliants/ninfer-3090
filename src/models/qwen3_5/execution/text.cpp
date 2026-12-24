@@ -65,6 +65,10 @@
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
+// Preserve one-token projection and FFN arithmetic when verifying a copied passage.
+bool decode_columns(bool lookup, int batch, int width) {
+    return lookup && batch == 1 && width > 1;
+}
 
 void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stream) {
     if (source == nullptr || destination.dtype != DType::I32 || !destination.is_contiguous() ||
@@ -795,7 +799,15 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor flat_logits = logits.view({dimension(config_.vocab_size), columns});
         Tensor flat_tokens = target_tokens.view({columns});
         ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, !config_.glimmer && !config_.minicpm5, flat_hidden, stream);
-        project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
+        if (decode_columns(lookup_verification_, batch, width)) {
+            for (int j = 0; j < width; ++j) {
+                Tensor output = flat_logits.slice(1, j, 1);
+                project_logits(flat_hidden.slice(1, j, 1), *lm_head_, config_, output, work_,
+                               stream);
+            }
+        } else {
+            project_logits(flat_hidden, *lm_head_, config_, flat_logits, work_, stream);
+        }
         if (tripwire_ != nullptr) {
             tripwire_->probe(flat_hidden, tripwire_site(TripwireProbe::FinalHidden), stream);
             tripwire_->probe(flat_logits, tripwire_site(TripwireProbe::FinalLogits), stream);
@@ -1021,6 +1033,32 @@ bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
         const ops::CausalAttentionTree tree{active_tree_masks_ != nullptr ? *active_tree_masks_
                                                                           : Tensor{}};
         const auto cache = batch_text_kv_->batch_layer_view(fidx);
+#if defined(NINFER_SM70)
+        if (lookup_verification_ && width > 4) {
+            // Above 64 query rows the grouped plan splits the CTA budget over
+            // multiple tiles and changes the KV partition. Full lookup windows
+            // have no padding, so process at most four consecutive queries at once.
+            for (int j = 0; j < width; j += 4) {
+                const int n   = std::min(4, width - j);
+                auto out      = a.slice(2, j, n);
+                auto envelope = *active_causal_attention_envelope_;
+                if (envelope.max_visible_keys - envelope.min_visible_keys + 1 ==
+                    static_cast<unsigned>(width)) {
+                    envelope.min_visible_keys += j;
+                    envelope.max_visible_keys = envelope.min_visible_keys + n - 1;
+                }
+                ops::causal_softmax_attention(
+                    qn.slice(2, j, n), kn.slice(2, j, n), v.slice(2, j, n),
+                    position_batch.slice(0, j, n).view({n}), Tensor{}, kv_table_rows,
+                    {dimension(config_.attention->head_dim),
+                     dimension(config_.attention->num_attention_heads),
+                     dimension(config_.attention->num_key_value_heads)},
+                    attention_scale(), ops::CausalAttentionWindow{attention_window(fidx)}, cache,
+                    envelope, work_, out, ctx_.execution_view());
+            }
+            return false;
+        }
+#endif
         if (kCardProfile.gated_attention_decode && gate && T == 1 &&
             active_tree_masks_ == nullptr && attention_window(fidx) == 0 &&
             q_batch.ne[0] == 128 && q_batch.ne[1] == 32 && k_batch.ne[1] == 2 &&
@@ -1435,6 +1473,15 @@ void TextContext::mlp_tail(const BlockParameters& weights, Tensor& x, Phase phas
                            const ops::SparseMoeHints& hints, const Tensor* glimmer_next_input_norm) {
     if (config_.glimmer) {
         glimmer_mlp_tail(weights, x, phase, glimmer_next_input_norm);
+        return;
+    }
+    if (phase == Phase::Verify && std::holds_alternative<DenseParameters>(weights.ffn) &&
+        decode_columns(lookup_verification_, active_sequence_batch_, x.ne[1])) {
+        for (int j = 0; j < x.ne[1]; ++j) {
+            auto scope    = work_.scope();
+            Tensor column = x.slice(1, j, 1);
+            mlp_tail(weights, column, phase, hints);
+        }
         return;
     }
     Tensor h = workspace::post_mixer_hidden(work_, config_, x.ne[1]);

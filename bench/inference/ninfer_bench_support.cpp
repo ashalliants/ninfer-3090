@@ -440,7 +440,7 @@ std::string usage_text(std::string_view program) {
         << "  --draft-tokens <n>         MTP, DFlash, DFlash2: 1..15\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
            "backend\n"
-        << "  --ngram-draft-tokens <0|15> n-gram copy drafting beside DFlash2 (default: 0, off)\n"
+        << "  --ngram-draft-tokens <0|2..7|15> MiniCPM5 lookup or DFlash2 copy (default: 0, off)\n"
         << "  --ngram-min-match <n>       tokens a copy must match first, 4..64 (default: 12)\n"
         << "  --adaptive-draft-tokens <0|N> adaptive DFlash2 draft window (default: 0, off)\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"

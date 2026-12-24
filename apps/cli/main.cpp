@@ -210,8 +210,13 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
     const ninfer::SpeculativeStats& speculative = result.speculative;
     if (speculative.enabled) {
-        const std::string backend = ninfer::product::speculative_backend_name(speculative.backend);
-        print_metric(backend + " draft window", std::to_string(speculative.draft_window));
+        const bool standalone = speculative.backend == ninfer::SpeculativeBackend::None &&
+                                speculative.ngram_draft_tokens != 0;
+        const std::string backend =
+            standalone ? "lookup" : ninfer::product::speculative_backend_name(speculative.backend);
+        print_metric(
+            backend + " draft window",
+            std::to_string(standalone ? speculative.ngram_draft_tokens : speculative.draft_window));
         print_metric(backend + " rounds", std::to_string(speculative.rounds));
         print_metric(backend + " fallback steps", std::to_string(speculative.fallback_steps));
         print_metric(backend + " drafted tokens", std::to_string(speculative.drafted_tokens));

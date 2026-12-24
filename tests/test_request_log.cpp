@@ -798,6 +798,17 @@ int main() {
                               Json{{"bytes", 0}, {"seconds", 0.0}},
                       "first-output transfer resource, direction or integer precision changed");
 
+    GenerationOutcome lookup = outcome;
+    lookup.metrics.speculative_backend = ninfer::SpeculativeBackend::None;
+    lookup.metrics.speculative_ngram_draft_tokens = 7;
+    const auto compact = format_request_done(context, lookup);
+    failures += check(compact.find("speculative=lookup") != std::string::npos &&
+                          compact.find("ngram 40 rounds 540/600") != std::string::npos,
+                      "standalone lookup counters missing from compact log");
+    lookup.metrics.speculative_ngram_draft_tokens = 0;
+    failures += check(format_request_done(context, lookup).find("speculative=off") != std::string::npos,
+                      "ordinary decode should report speculation off");
+
     const OperationalRecord pretty_done = render_request_done(context, outcome);
     failures += check(
         pretty_done.message ==

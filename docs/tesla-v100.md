@@ -1467,6 +1467,10 @@ come over the PCIe link when needed.
   the experts it actually uses. Refilling it in one burst stalled the first seconds of decode on
   this link.
 
+### MiniCPM5 standalone lookup
+
+On the combined MiniCPM5 series, [`--ngram-draft-tokens 7`](performance.md#minicpm5-standalone-lookup) raised seeded file-copy decode from 215.4 to 301.7 tok/s on an 80-SM V100. Chat slowed by 1.2%.
+
 ## Limits
 
 - **Linux only, prebuilt or from source.** The release archive is `ninfer-v100-linux-x64-<version>.tar.gz`; `scripts/v100_build.sh` builds the same thing from a checkout.

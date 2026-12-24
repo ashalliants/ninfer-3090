@@ -46,6 +46,17 @@ namespace {
 
 using execution::dimension;
 
+// Only the K8I4 cache has been qualified for lookup, before its values were stored rotated.
+template <typename Storage>
+bool lookup_cache(Storage storage) {
+#if defined(NINFER_SM70)
+    if constexpr (requires { Storage::Int8KeyInt4Value; }) {
+        return storage == Storage::Int8KeyInt4Value;
+    }
+#endif
+    return false;
+}
+
 // DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
 // attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
@@ -332,16 +343,17 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
 
     out.round = qwen3_5::begin_round_state_layout(
-        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
-                                         .output_rows    = dimension(config.vocab_size),
-                                         .batch_capacity = plan.max_concurrency,
-                                         .draft_window   = verify_drafts,
-                                         .backend        = plan.speculative_backend,
-                                         .causal_scoring = plan.causal_scoring,
+        builder, qwen3_5::RoundStateSpec{.hidden             = dimension(config.hidden_size),
+                                         .output_rows        = dimension(config.vocab_size),
+                                         .batch_capacity     = plan.max_concurrency,
+                                         .draft_window       = verify_drafts,
+                                         .backend            = plan.speculative_backend,
+                                         .causal_scoring     = plan.causal_scoring,
                                          .score_decode_width = plan.scoring_decode_window,
                                          .draft_context_rows = plan.draft_context_rows,
                                          .mtp_plain_rounds   = mtp_plain_rounds(plan),
-                                         .draft_tree         = plan.draft_tree});
+                                         .draft_tree         = plan.draft_tree,
+                                         .lookup_width       = standalone_lookup_width(plan)});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -706,6 +718,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     }
 
     if (!plan.causal_scoring) {
+        if (const auto lookup_columns = standalone_lookup_width(plan)) {
+            const auto width = static_cast<std::int32_t>(lookup_columns);
+            WorkspaceLayoutBuilder lookup;
+            matrix(lookup, DType::BF16, dimension(config.hidden_size), width);
+            target_body(lookup, 1, width, qwen3_5::TextPhase::Verify, GdnWorkspacePath::Snapshot, 1,
+                        1, width, text_envelope);
+            linear_scratch(lookup, parameters.text.output_head, 1, 1);
+            out.ordinary_round = finish(lookup);
+        }
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
             WorkspaceLayoutBuilder ordinary;
@@ -1244,9 +1265,21 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         // for the next round). Its window is bounded by the 16-column verification domain and may
         // equal the drafter's own window (a copy family of its own, keyed by kind; batched rounds
         // then propose straight into the frame).
-        if (options.speculative.backend != SpeculativeBackend::DFlash2 &&
-            options.speculative.backend != SpeculativeBackend::Mtp) {
-            throw std::invalid_argument("n-gram copy drafting requires the DFlash2 or MTP backend");
+        if (options.speculative.backend == SpeculativeBackend::None) {
+            if (architecture_name(parameters.model.config().text.architecture) !=
+                    "MiniCPM5MoEForCausalLM" || options.max_concurrency != 1 ||
+                options.purpose != EnginePurpose::Generation ||
+                options.speculative.ngram_draft_tokens < 2 ||
+                options.speculative.ngram_draft_tokens > 7 ||
+                options.max_context <= options.speculative.ngram_draft_tokens ||
+                !lookup_cache(options.kv_cache) ||
+                !options.kv_layers.empty() || options.max_context > 8192) {
+                throw std::invalid_argument("standalone lookup requires a Tesla V100 build, MiniCPM5 generation, one "
+                                            "lane, K8I4, max context <=8192 and 2..7 drafts");
+            }
+        } else if (options.speculative.backend != SpeculativeBackend::DFlash2 &&
+                   options.speculative.backend != SpeculativeBackend::Mtp) {
+            throw std::invalid_argument("n-gram copy drafting requires standalone MiniCPM5 or the DFlash2 or MTP backend");
         }
         if (options.speculative.ngram_draft_tokens > kDFlashDecodeMaximumDrafts ||
             options.speculative.ngram_draft_tokens < options.speculative.draft_tokens) {
@@ -1435,7 +1468,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         };
         if (impl->speculative_backend == SpeculativeBackend::None) {
             impl->graph_allowance_bytes =
-                checked_mul(with_adapted(12ULL * kMiB, 1), impl->max_concurrency,
+                checked_mul(with_adapted((12ULL + 12ULL * impl->ngram_draft_tokens) * kMiB, 1), impl->max_concurrency,
                             "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             const auto profiles =
