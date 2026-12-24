@@ -19,8 +19,8 @@ AttentionWeights bind_attention(Bindings& b, const TextConfig& config, const std
     out.key        = b.parameter(p + "attention/key", {k, h}, {p + "mixer_input"});
     out.gate       = b.parameter(p + "attention/gate", {q, h}, {p + "mixer_input"});
     out.value      = b.parameter(p + "attention/value", {k, h}, {p + "mixer_input"});
-    // Glimmer's query/key norms are weightless (their WeightIds stay unset).
-    if (config.architecture != Architecture::Glimmer) {
+    // Glimmer's query/key norms are weightless and MiniCPM5 has none (their WeightIds stay unset).
+    if (config.architecture != Architecture::Glimmer && config.architecture != Architecture::MiniCPM5) {
         out.query_norm = b.direct(p + "attention/query_norm", {a.head_dim});
         out.key_norm   = b.direct(p + "attention/key_norm", {a.head_dim});
     }
@@ -69,8 +69,13 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& config, const std::string& pr
     const auto ir     = moe.moe_intermediate_size;
     const auto shared = moe.shared_expert_intermediate_size;
     MoeWeights out;
-    out.router       = b.parameter(p + "router", {moe.num_experts, h}, {input});
-    out.shared_score = b.parameter(p + "shared_score", {1, h}, {input});
+    out.router = b.parameter(p + "router", {moe.num_experts, h}, {input});
+    if (config.architecture == Architecture::MiniCPM5) {
+        // Sigmoid+bias routing with an ungated shared expert: no shared_score row exists.
+        out.router_bias = b.direct(p + "router_bias", {moe.num_experts}, QType::FP32);
+    } else {
+        out.shared_score = b.parameter(p + "shared_score", {1, h}, {input});
+    }
     out.experts.reserve(moe.num_experts);
     for (std::uint32_t e = 0; e < moe.num_experts; ++e) {
         const auto ep = p + "experts/" + std::to_string(e) + "/";
@@ -138,14 +143,15 @@ std::vector<WeightId> layer_weights(const BlockWeights& block) {
     }
     const auto& moe = std::get<MoeWeights>(block.ffn);
     out.push_back(moe.router);
-    out.push_back(moe.shared_score);
+    if (moe.shared_score != WeightId{}) { out.push_back(moe.shared_score); }
+    if (moe.router_bias != WeightId{}) { out.push_back(moe.router_bias); }
     for (const auto& expert : moe.experts) { add_dense(expert); }
     add_dense(moe.shared);
     return out;
 }
 
 BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string& p,
-                        MixerKind mixer) {
+                        MixerKind mixer, std::uint32_t layer) {
     BlockWeights out;
     out.input_norm = b.direct(p + "input_norm", {config.hidden_size});
     if (config.architecture == Architecture::Glimmer) {
@@ -161,7 +167,10 @@ BlockWeights bind_block(Bindings& b, const TextConfig& config, const std::string
     } else {
         out.mixer = bind_gdn(b, config, p);
     }
-    if (const auto* dense = std::get_if<DenseConfig>(&config.ffn)) {
+    if (config.architecture == Architecture::MiniCPM5 &&
+        layer < config.minicpm5->first_k_dense_replace) {
+        out.ffn = bind_dense(b, config.hidden_size, config.minicpm5->dense_intermediate_size, p);
+    } else if (const auto* dense = std::get_if<DenseConfig>(&config.ffn)) {
         out.ffn = bind_dense(b, config.hidden_size, dense->intermediate_size, p);
     } else {
         out.ffn = bind_moe(b, config, p);
@@ -261,7 +270,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     out.layers.reserve(config.num_hidden_layers);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         out.layers.push_back(
-            bind_block(b, config, "text/layers/" + std::to_string(i) + "/", config.layer_types[i]));
+            bind_block(b, config, "text/layers/" + std::to_string(i) + "/", config.layer_types[i], i));
         // A layer lives on its stage. The embedding, final norm and head stay on rank 0 with the
         // round state, sampling and prefill buffers that reach them directly: the last stage sends
         // the residual back, one extra hop per forward pass.

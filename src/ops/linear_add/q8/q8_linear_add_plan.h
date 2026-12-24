@@ -42,6 +42,7 @@ enum class Q8LinearAddScheduleId {
     MmaExactR64C128,
     MmaExactR128C64,
     MmaExactR128C80,
+    DecodeR4,
 };
 
 struct Q8LinearAddPlan {

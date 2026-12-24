@@ -15,13 +15,11 @@ namespace {
 constexpr int kRowsPerBlock = 8;
 constexpr int kStages       = 2;
 
-template <int RowsPerCta>
+template <int RowsPerCta, int K = 6144, int Unroll = 24>
 void launch_decode(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
-    using Schedule = Q8A16GemvSchedule<RowsPerCta, 1, 2, 6144, 24>;
-    // The schedule bakes K=6144; the launcher checks the weight, this checks the activation, so a
-    // K=4096 geometry fails here instead of reading past the end of x (an all-NaN column).
+    using Schedule = Q8A16GemvSchedule<RowsPerCta, 1, 2, K, Unroll>;
     if (x.ne[0] != Schedule::kStaticK) {
-        throw std::invalid_argument("q8 linear_add decode: kernel is specialised for K=6144");
+        throw std::invalid_argument("q8 linear_add decode: activation width does not match schedule");
     }
     const LinearBf16Output output{static_cast<__nv_bfloat16*>(residual_out.data),
                                   residual_out.ne[0]};
@@ -42,6 +40,18 @@ void launch_variant(const Tensor& x, const Weight& w, Tensor& residual_out, cuda
 
 void q8_linear_add_decode_r4_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                     cudaStream_t stream) {
+#if defined(NINFER_SM70)
+    if (w.k == 4096) {
+        if (x.ne[1] > 1) {
+            const LinearBf16Output output{static_cast<__nv_bfloat16*>(residual_out.data), w.n};
+            launch_q8_decode_columns<4096, 4>(q8_linear_operands(x, w), output,
+                LinearResidualAddEpilogue{{output.data, output.rows, 0}}, stream);
+            return;
+        }
+        launch_decode<4, 4096, 4>(x, w, residual_out, stream);
+        return;
+    }
+#endif
     launch_decode<4>(x, w, residual_out, stream);
 }
 

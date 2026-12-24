@@ -72,12 +72,13 @@ int q8_a16_conformance() {
     // tail used to go unconditionally to the DecodeR16 kernel, which bakes in K=6144 and so read
     // past the end of x on the K=4096 geometry -- an all-NaN output column, not a failure. 96 was
     // covered here but 97 was not. Keep 33/65/97 on both shapes.
-    constexpr std::array<std::int32_t, 4> kK4096RouteStarts{2, 49, 129, 641};
+    constexpr std::array<std::int32_t, 3> kDecodeReplay{4, 5, 8};
+    constexpr std::array<std::int32_t, 6> kK4096RouteStarts{2, 5, 9, 49, 129, 641};
     constexpr std::array<std::int32_t, 8> kK4096RouteInteriors{1,  24,  96,  256,
                                                               1024, 33,  65,  97};
     failures += ninfer::test::linear_add::run_shape(
         "Q8_A16 LinearAdd", WeightFormat::Q8G32F16S,
-        ShapeCase{2048, 4096, 419U, kK4096RouteStarts, kK4096RouteInteriors});
+        ShapeCase{2048, 4096, 419U, kK4096RouteStarts, kK4096RouteInteriors, kDecodeReplay});
 
     constexpr std::array<std::int32_t, 32> kK6144RouteStarts{
         2,    49,   129,  192,  193,  257,  385,  400,  401,  448,  449,

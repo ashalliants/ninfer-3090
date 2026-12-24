@@ -142,6 +142,38 @@ void check(std::uint32_t capacity, std::uint32_t draft_window, const MtpGraphAtt
     }
 }
 
+// The copy-family contract: a mixed-speculation copy round verifies 15 drafts but proposes only
+// the neural window (3) for the next round. Its profiles must still cover the whole frontier
+// range without holes, exactly like the equal-width case check() covers.
+void check_copy(std::uint32_t capacity, std::uint32_t verify_drafts,
+                std::uint32_t proposal_drafts, const MtpGraphAttention& attention) {
+    const auto profiles = ninfer::models::qwen3_5::detail::mtp_graph_profiles(
+        capacity, verify_drafts, proposal_drafts, attention);
+    const auto label    = "copy capacity=" + std::to_string(capacity) +
+                       " verify=" + std::to_string(verify_drafts) +
+                       " proposal=" + std::to_string(proposal_drafts) +
+                       " heads=" + std::to_string(attention.geometry.query_heads) +
+                       " kv=" + std::to_string(static_cast<int>(attention.storage));
+    if (profiles.empty()) {
+        std::cerr << label << ": no profiles\n";
+        ++failures;
+        return;
+    }
+    std::uint32_t expected_min = 0;
+    for (const auto& profile : profiles) {
+        if (profile.min != expected_min || profile.max < profile.min) {
+            std::cerr << label << ": frontier coverage has a hole at [" << profile.min << ","
+                      << profile.max << "]\n";
+            ++failures;
+        }
+        expected_min = profile.max + 1;
+    }
+    if (profiles.back().max != capacity - 1) {
+        std::cerr << label << ": coverage stops at " << profiles.back().max << "\n";
+        ++failures;
+    }
+}
+
 // The same contract for a DFlash round's target verify (T=K+1 over E+K+1 keys, batch B): every
 // profile replays one launch shape over its whole frontier range, and a class never mixes node
 // counts.
@@ -364,6 +396,18 @@ int main() {
                         }
                     }
                 }
+            }
+        }
+    }
+    // Copy-family profiles: verify width 15 proposing the neural window (K=15, P=3), plus the
+    // narrow-verify/wide-proposal direction.
+    for (const AttentionHeadGeometry geometry : kGeometries) {
+        for (const std::uint32_t capacity : {2048U, 16384U}) {
+            for (const KvCacheStorage storage : kStorages) {
+                const MtpGraphAttention attention{
+                    .geometry = geometry, .storage = storage, .multiprocessor_count = 82};
+                check_copy(capacity, 15, 3, attention);
+                check_copy(capacity, 3, 15, attention);
             }
         }
     }

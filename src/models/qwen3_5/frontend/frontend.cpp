@@ -232,6 +232,13 @@ void validate_tokenizer_config(const FrontendResources& resources, Architecture 
         }
         return;
     }
+    if (architecture == Architecture::MiniCPM5) {
+        // MiniCPM5: the chat template writes bos_token (<s>) itself; pad is </s>.
+        if (tokenizer_config.value("bos_token", std::string{}) != "<s>") {
+            throw std::invalid_argument("tokenizer_config.json must name <s> as the MiniCPM5 BOS");
+        }
+        return;
+    }
     if (tokenizer_config.value("add_bos_token", true) ||
         tokenizer_config.value("add_prefix_space", true)) {
         throw std::invalid_argument(

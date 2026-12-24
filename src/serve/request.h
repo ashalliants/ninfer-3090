@@ -49,6 +49,7 @@ struct RequestLimits {
     // request receives its remaining context once its prompt is prepared.
     std::optional<int> default_max_tokens;
     int max_context = 8192; // --max-context, the upper bound of any derived budget
+    ToolConstraintMode chat_tool_default = ToolConstraintMode::Basic;
 };
 
 enum class ContentKind {

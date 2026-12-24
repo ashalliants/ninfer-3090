@@ -17,15 +17,26 @@ namespace ninfer::ops::detail {
 namespace {
 
 constexpr int kHidden           = 2048;
-constexpr int kRouterRows       = 257;
-constexpr int kTopK             = 8;
 constexpr int kRouterPartitions = 4;
+
+// The kernel-side routing descriptor for one launch (uniform across every warp).
+inline SparseMoeRouteParams route_params(const SparseMoeWeights& weights) {
+    return {weights.experts,
+            weights.sigmoid_routing
+                ? static_cast<const float*>(weights.router_bias.data)
+                : nullptr,
+            weights.routed_scale, weights.sigmoid_routing, weights.shared_gated};
+}
+
+inline int router_rows(const SparseMoeWeights& weights) {
+    return weights.experts + (weights.shared_gated ? 1 : 0);
+}
 constexpr int kRouterWarps      = 4;
 
 template <int Tokens>
 __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x,
                                              const __nv_bfloat16* __restrict__ router,
-                                             float* __restrict__ partial_scores) {
+                                             float* __restrict__ partial_scores, int router_rows_in) {
     static_assert(Tokens >= 1 && Tokens <= kSparseMoeSmallTMax);
     __shared__ float partial[kRouterWarps][Tokens];
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
@@ -66,7 +77,7 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
             for (int source_warp = 0; source_warp < kRouterWarps; ++source_warp) {
                 sum += partial[source_warp][token];
             }
-            partial_scores[(static_cast<std::int64_t>(token) * kRouterRows + row) *
+            partial_scores[(static_cast<std::int64_t>(token) * router_rows_in + row) *
                                kRouterPartitions +
                            partition] = sum;
         }
@@ -77,21 +88,23 @@ __global__ void sparse_moe_small_t_s1_kernel(const __nv_bfloat16* __restrict__ x
 // memory, so the block no longer has to be wide enough to hold the whole decode window.
 constexpr int kS2Threads = 128;
 
+template <int TopK, bool ParallelSigmoid = false>
 __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores,
+                                             const SparseMoeRouteParams route, int router_rows_in,
                                              int* __restrict__ token_ids,
                                              float* __restrict__ token_alpha,
                                              float* __restrict__ shared_scale) {
-    __shared__ float scores[kRouterRows];
-    __shared__ float selected_logits[kTopK];
+    __shared__ float scores[257];
+    __shared__ float selected_logits[TopK];
     const int tid   = static_cast<int>(threadIdx.x);
     const int token = static_cast<int>(blockIdx.x);
     if (tid == 0) { pdl::trigger_dependents(); }
     pdl::wait_for_dependencies();
-    for (int row = tid; row < kRouterRows; row += kS2Threads) {
+    for (int row = tid; row < router_rows_in; row += blockDim.x) {
         float sum = 0.0f;
 #pragma unroll
         for (int partition = 0; partition < kRouterPartitions; ++partition) {
-            sum += partial_scores[((static_cast<std::int64_t>(token) * kRouterRows + row) *
+            sum += partial_scores[((static_cast<std::int64_t>(token) * router_rows_in + row) *
                                    kRouterPartitions) +
                                   partition];
         }
@@ -99,26 +112,64 @@ __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_s
     }
     __syncthreads();
 
+#if defined(NINFER_SM70)
+    if constexpr (ParallelSigmoid) {
+        select_sigmoid_top16_160(scores, route.bias, route.scale, token_ids + token * TopK,
+                                 token_alpha + token * TopK);
+        if (tid == 0) shared_scale[token] = route.shared_gated ? sigmoid(scores[160]) : 1.0f;
+        return;
+    }
+#endif
     if (tid < 32) {
-        sparse_moe_select_top8_warp(scores, token_ids + token * kTopK, token_alpha + token * kTopK,
-                                    shared_scale + token, selected_logits);
+        sparse_moe_select_topk_warp<TopK>(scores, route, token_ids + token * TopK,
+                                          token_alpha + token * TopK, shared_scale + token,
+                                          selected_logits);
     }
 }
 
 template <int Tokens>
 void launch_s1(const __nv_bfloat16* x, const __nv_bfloat16* router, float* partial_scores,
-               cudaStream_t stream) {
+               int router_rows_in, cudaStream_t stream) {
     sparse_moe_small_t_s1_kernel<Tokens>
-        <<<kRouterRows * kRouterPartitions, kRouterWarps * 32, 0, stream>>>(x, router,
-                                                                            partial_scores);
+        <<<router_rows_in * kRouterPartitions, kRouterWarps * 32, 0, stream>>>(
+            x, router, partial_scores, router_rows_in);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha, float* shared_scale,
-               std::int32_t tokens, cudaStream_t stream) {
+template <int TopK>
+void launch_s2_t(const float* partial_scores, const SparseMoeRouteParams& route,
+                 int router_rows_in, int* token_ids, float* token_alpha, float* shared_scale,
+                 std::int32_t tokens, cudaStream_t stream) {
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned int>(tokens)), dim3(kS2Threads), 0, stream},
-        sparse_moe_small_t_s2_kernel, partial_scores, token_ids, token_alpha, shared_scale));
+        sparse_moe_small_t_s2_kernel<TopK>, partial_scores, route, router_rows_in, token_ids,
+        token_alpha, shared_scale));
+}
+
+void launch_s2(const SparseMoeWeights& weights, const float* partial_scores, int* token_ids,
+               float* token_alpha, float* shared_scale, std::int32_t tokens, cudaStream_t stream) {
+    switch (weights.top_k) {
+    case 8:
+        launch_s2_t<8>(partial_scores, route_params(weights), router_rows(weights), token_ids,
+                       token_alpha, shared_scale, tokens, stream);
+        return;
+    case 16:
+#if defined(NINFER_SM70)
+        // One thread per expert, as in single-token decode.
+        if (weights.experts == 160 && weights.sigmoid_routing && tokens <= 5) {
+            CUDA_CHECK(pdl::launch_dependent(
+                {dim3(static_cast<unsigned int>(tokens)), dim3(160), 0, stream},
+                sparse_moe_small_t_s2_kernel<16, true>, partial_scores, route_params(weights),
+                router_rows(weights), token_ids, token_alpha, shared_scale));
+            return;
+        }
+#endif
+        launch_s2_t<16>(partial_scores, route_params(weights), router_rows(weights), token_ids,
+                        token_alpha, shared_scale, tokens, stream);
+        return;
+    default:
+        throw std::invalid_argument("sparse_moe small-T: unsupported top_k");
+    }
 }
 
 void launch_s3_tiled(const Tensor& x, const SparseMoeWeights& weights,
@@ -293,9 +344,10 @@ void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
-                          static_cast<float*>(workspace.scratch.data), stream);
+                          static_cast<float*>(workspace.scratch.data), router_rows(weights),
+                          stream);
     });
-    launch_s2(static_cast<const float*>(workspace.scratch.data),
+    launch_s2(weights, static_cast<const float*>(workspace.scratch.data),
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
               static_cast<float*>(workspace.shared_scale.data), plan.tokens, stream);

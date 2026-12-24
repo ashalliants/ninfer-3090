@@ -63,4 +63,14 @@ prepare_sparse_moe_weights(const WeightInput& router, const WeightInput& shared_
                            std::span<const WeightInput> expert_down, const WeightInput& shared_gate,
                            const WeightInput& shared_up, const WeightInput& shared_down);
 
+/// Generalized form: `routing` selects the expert count/top-k and the routing math;
+/// `router_bias` is the prepared FP32 [experts] selection-bias tensor (read only under
+/// sigmoid routing); when `routing.shared_gated` is false, `shared_score` is unused and may
+/// be default-constructed. The overload above is the Qwen3.5-MoE special case.
+[[nodiscard]] SparseMoeWeights prepare_sparse_moe_weights(
+    const WeightInput& router, const WeightInput& shared_score,
+    std::span<const WeightInput> expert_gate_up, std::span<const WeightInput> expert_down,
+    const WeightInput& shared_gate, const WeightInput& shared_up, const WeightInput& shared_down,
+    const Tensor& router_bias, const SparseMoeRouting& routing);
+
 } // namespace ninfer::ops

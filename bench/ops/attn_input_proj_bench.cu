@@ -36,7 +36,7 @@ constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 const double kRtx5090DramGBs = bench::device_specs().dram_spec_gbs;
 
 
-enum class Format : std::uint8_t { Q4Q5, Q8Qgkv, Q8Qkv, Q8DFlash2Qkv, Bf16, Nvfp4, Fp8, All };
+enum class Format : std::uint8_t { Q4Q5, Q8Qgkv, Q8Mini, Q8Qkv, Q8DFlash2Qkv, Bf16, Nvfp4, Fp8, All };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
 
@@ -76,7 +76,7 @@ struct Measurement {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: ninfer_attn_input_proj_bench "
-                 "[--format q4q5|q8-qgkv|q8-qkv|q8-dflash2-qkv|bf16|nvfp4|fp8|all] "
+                 "[--format q4q5|q8-qgkv|q8-8704|q8-qkv|q8-dflash2-qkv|bf16|nvfp4|fp8|all] "
                  "[--nvfp4-policy a16|a4] [--fp8-policy a16|a8] "
                  "[--tokens T,...] [--cache cold|warm|both] [--execution eager|graph] "
                  "[--warmup N] [--repeat N] [--profile] [--csv-out PATH]\n",
@@ -126,6 +126,8 @@ Options parse_options(int argc, char** argv) {
                 options.format = Format::Q4Q5;
             else if (value == "q8-qgkv")
                 options.format = Format::Q8Qgkv;
+            else if (value == "q8-8704")
+                options.format = Format::Q8Mini;
             else if (value == "q8-qkv")
                 options.format = Format::Q8Qkv;
             else if (value == "q8-dflash2-qkv")
@@ -139,7 +141,7 @@ Options parse_options(int argc, char** argv) {
             else if (value == "all")
                 options.format = Format::All;
             else
-                usage("--format expects q4q5, q8-qgkv, q8-qkv, q8-dflash2-qkv, bf16, nvfp4, "
+                usage("--format expects q4q5, q8-qgkv, q8-8704, q8-qkv, q8-dflash2-qkv, bf16, nvfp4, "
                       "fp8, or all");
         } else if (argument == "--nvfp4-policy") {
             const std::string_view value(next("--nvfp4-policy requires a value"));
@@ -497,6 +499,11 @@ int main(int argc, char** argv) {
             auto weight = bench::make_row_split_weight(QType::Q8_G32_FP16, 9216, 2048, 2048, 507U);
             run_four_output(options, "q8-qgkv", QType::Q8_G32_FP16, ops::LinearPolicy::A16Only,
                             true, 2048, 4096, 512, 9216, weight, flush, stream, results);
+        }
+        if (selected(options.format, Format::Q8Mini)) {
+            auto weight = bench::make_row_split_weight(QType::Q8_G32_FP16, 8704, 2048, 2048, 507U);
+            run_four_output(options, "q8-8704", QType::Q8_G32_FP16, ops::LinearPolicy::A16Only,
+                            false, 2048, 4096, 256, 8704, weight, flush, stream, results);
         }
         if (selected(options.format, Format::Q8Qkv)) {
             run_q8_qkv(options, "q8-qkv", 2048, flush, stream, results);

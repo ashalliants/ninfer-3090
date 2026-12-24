@@ -8,10 +8,8 @@
 #include <cstring>
 #include <stdexcept>
 
-#if defined(NINFER_SM70)
 #include <cuda_fp16.h>
 #include <mma.h>
-#endif
 
 namespace ninfer::ops::detail {
 
@@ -27,7 +25,6 @@ bool sparse_moe_prefill_hmma_enabled() {
 #endif
 }
 
-#if defined(NINFER_SM70)
 namespace {
 
 constexpr int kHidden       = 2048;
@@ -443,11 +440,15 @@ __global__ __launch_bounds__(kThreads) void hmma_q8_shared_down_kernel(
 } // namespace
 
 bool sparse_moe_prefill_shared_hmma_enabled() {
+#if defined(NINFER_SM70)
     static const bool enabled = [] {
         const char* value = std::getenv("NINFER_SM70_MOE_PREFILL_SHARED_HMMA");
         return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
     }();
     return enabled;
+#else
+    return false;
+#endif
 }
 
 void sparse_moe_prefill_hmma_shared_gate_up(const __nv_bfloat16* x, const std::uint8_t* codes,
@@ -472,6 +473,7 @@ void sparse_moe_prefill_hmma_shared_down(const __nv_bfloat16* activation,
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if defined(NINFER_SM70)
 void sparse_moe_prefill_hmma_q4_gate_up(const __nv_bfloat16* x, const int* packed_token,
                                         const int* expert_offsets, const int* route_job_experts,
                                         const int* route_job_columns, const int* route_job_count,
@@ -519,20 +521,6 @@ void sparse_moe_prefill_hmma_down(QType qtype, const __nv_bfloat16* activation,
 }
 
 #else
-
-bool sparse_moe_prefill_shared_hmma_enabled() { return false; }
-
-void sparse_moe_prefill_hmma_shared_gate_up(const __nv_bfloat16*, const std::uint8_t*,
-                                            const std::uint8_t*, __nv_bfloat16*, int, int,
-                                            cudaStream_t) {
-    throw std::logic_error("sparse_moe prefill hmma: sm_70 builds only");
-}
-
-void sparse_moe_prefill_hmma_shared_down(const __nv_bfloat16*, const std::uint8_t*,
-                                         const std::uint8_t*, const float*, const float*,
-                                         __nv_bfloat16*, int, int, cudaStream_t) {
-    throw std::logic_error("sparse_moe prefill hmma: sm_70 builds only");
-}
 
 void sparse_moe_prefill_hmma_q4_gate_up(const __nv_bfloat16*, const int*, const int*, const int*,
                                         const int*, const int*, const std::uint8_t*,

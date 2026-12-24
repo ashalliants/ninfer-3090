@@ -310,11 +310,14 @@ UnitDemand ProgramImpl::next_unit(const SequenceState& sequence, const RequestCo
         const auto available = std::min(tokens - 1U, capacity - frontier - 1U);
         // A masked-draft round may verify an n-gram copy at the widest family's window, so it
         // reserves that window; without copies it is the draft window.
-        const auto extent       = speculative_backend == SpeculativeBackend::None
-                                      ? std::min(available, ngram_draft_tokens)
-                                  : speculative_backend == SpeculativeBackend::Mtp
-                                      ? std::min({available, draft_window, sequence.mtp_draft_count})
-                                      : std::min(available, max_verify_drafts);
+        const auto extent = speculative_backend == SpeculativeBackend::None
+                                ? std::min(available, ngram_draft_tokens)
+                            : speculative_backend == SpeculativeBackend::Mtp
+                                ? (ngram_draft_tokens != 0
+                                       // A copy round may verify the copy window's drafts.
+                                       ? std::min(available, max_verify_drafts)
+                                       : std::min({available, draft_window, sequence.mtp_draft_count}))
+                                : std::min(available, max_verify_drafts);
         demand.main_frontier    = frontier + extent + 1U;
         demand.backend_frontier = speculative_backend == SpeculativeBackend::Mtp
                                       ? std::min(capacity, frontier + extent + draft_window)

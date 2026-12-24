@@ -14,6 +14,7 @@
 #include "ops/linear/t2/t2_prefill_i8.cuh"
 #include "ops/linear/t2/t2_small_t_i8.cuh"
 #include "ops/linear/t2/t2_small_t_dp4a.cuh"
+#include "ops/linear/t2/t2_small_t_hmma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -96,6 +97,9 @@ SmallBand small_band() {
     return band;
 }
 
+// Widest call that quantises the FP16 plane of the sm_70 verify kernel.
+inline constexpr std::int32_t kT2HmmaMaxTokens = 16;
+
 enum class Route : std::uint8_t { None, SmallT, Prefill };
 
 Route route(std::int32_t tokens) {
@@ -143,6 +147,80 @@ int sm70_dp4a_rows() {
     return rows;
 }
 
+// The tensor-core verify kernel (t2_small_t_hmma.cuh) for 8-column tiles of calls up to
+// kT2HmmaMaxTokens wide: NINFER_SM70_T2_HMMA=0 keeps every width on dp4a (same-binary A/B).
+bool sm70_hmma() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_SM70_T2_HMMA");
+        return value == nullptr || std::string(value) != "0";
+    }();
+    return enabled;
+}
+
+// NINFER_SM70_T2_HMMA_MIN=n overrides the narrowest tile that takes it (benchmark A/B).
+int sm70_hmma_min_override() {
+    static const int value = [] {
+        const char* text = std::getenv("NINFER_SM70_T2_HMMA_MIN");
+        return text != nullptr ? std::max(1, std::atoi(text)) : 0;
+    }();
+    return value;
+}
+
+// The narrowest tile where the tensor cores beat dp4a (GB/s of the weight stream, CMP 100-210): dp4a costs one dp4a per four weights and column, the MMA kernel is flat in T at
+// ~250-400 GB/s. The long-K and short-row shapes (5120 x 6144 / 17408) win from two columns, the
+// text-layer row counts (7168..34816 x 5120) from three, the vocabulary head from six.
+int hmma_min_cols(const Weight& w) {
+    if (const int forced = sm70_hmma_min_override(); forced > 0) { return forced; }
+    if (w.k >= 6144) { return 2; }
+    if (w.n > 65536) { return 6; }
+    return 3;
+}
+
+template <class Schedule, class Epilogue>
+void hmma_gemm(const T2A8Activations& x, SmallColumns tile, const SmallParent<Epilogue>& first,
+               const SmallParent<Epilogue>* second, cudaStream_t stream) {
+    const auto blocks = [&](const Weight& w) { return w.n / Schedule::kRows; };
+    const auto& other = second != nullptr ? *second : first;
+    const T2I8Parents<Epilogue> parents{{static_cast<const std::uint8_t*>(first.weight->qdata),
+                                         static_cast<const std::uint8_t*>(other.weight->qdata)},
+                                        {static_cast<const std::uint8_t*>(first.weight->scales),
+                                         static_cast<const std::uint8_t*>(other.weight->scales)},
+                                        {first.epilogue, other.epilogue},
+                                        blocks(*first.weight)};
+    const std::int32_t total =
+        parents.first_blocks + (second != nullptr ? blocks(*second->weight) : 0);
+    const __half* plane =
+        x.plane + static_cast<std::int64_t>(tile.col0 / kT2HmmaColumns) *
+                      t2_hmma_plane_tile_halves(x.input_rows);
+    t2_small_t_hmma_kernel<Schedule, Epilogue>
+        <<<static_cast<unsigned>(total), Schedule::kThreads, 0, stream>>>(
+            plane, x.scales, parents, x.input_rows, tile.col0, tile.cols);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Whether the tile runs on the tensor cores, and with which split: four warps over each 32-row
+// tile's K (the best or within 5% of it on every text-layer shape), two tiles per CTA on the head.
+template <class Epilogue>
+bool hmma_tile(const T2A8Activations& x, SmallColumns tile, const SmallParent<Epilogue>& first,
+               const SmallParent<Epilogue>* second, cudaStream_t stream) {
+    if (x.plane == nullptr || (tile.col0 % kT2HmmaColumns) != 0 ||
+        tile.cols < hmma_min_cols(*first.weight)) {
+        return false;
+    }
+    const bool wide = first.weight->n > 65536;
+    const std::int32_t rows = wide ? 64 : 32;
+    if ((first.weight->n % rows) != 0 || (second != nullptr && (second->weight->n % rows) != 0) ||
+        (x.input_rows % kT2HmmaStepK) != 0) {
+        return false;
+    }
+    if (wide) {
+        hmma_gemm<T2HmmaSchedule<2, 4>>(x, tile, first, second, stream);
+    } else {
+        hmma_gemm<T2HmmaSchedule<1, 4>>(x, tile, first, second, stream);
+    }
+    return true;
+}
+
 template <int Rows, int Columns, class Epilogue>
 void dp4a_gemm(const T2A8Activations& x, SmallColumns span, const SmallParent<Epilogue>& first,
                const SmallParent<Epilogue>* second, cudaStream_t stream) {
@@ -173,6 +251,7 @@ void dp4a_columns(const T2A8Activations& x, SmallColumns span, const SmallParent
                   const SmallParent<Epilogue>* second, cudaStream_t stream) {
     for (std::int32_t c0 = span.col0; c0 < span.col0 + span.cols; c0 += 8) {
         const SmallColumns tile{c0, std::min<std::int32_t>(8, span.col0 + span.cols - c0)};
+        if (hmma_tile(x, tile, first, second, stream)) { continue; }
         if (tile.cols == 1) {
             dp4a_gemm<Rows, 1>(x, tile, first, second, stream);
         } else if (tile.cols == 2) {
@@ -463,6 +542,17 @@ bool t2_a8_small_t_dp4a() {
 #endif
 }
 
+bool t2_a8_small_t_hmma(std::int32_t tokens) {
+#if defined(NINFER_SM70)
+    const SmallBand band = small_band();
+    return sm70_dp4a() && sm70_hmma() && tokens >= 2 && tokens <= kT2HmmaMaxTokens &&
+           tokens >= band.lo && tokens <= band.hi;
+#else
+    (void)tokens;
+    return false;
+#endif
+}
+
 bool t2_a8_admits(LinearPolicy policy) {
     return policy == LinearPolicy::AllowA8Int || policy == LinearPolicy::AllowA8IntDecode ||
            policy == LinearPolicy::AllowPrefillCublas ||
@@ -495,10 +585,21 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
     const SmallBand band = small_band();
     if (band.lo <= band.hi && max_tokens >= band.lo) {
         const std::size_t tokens = static_cast<std::size_t>(std::min(max_tokens, band.hi));
-        bytes = std::max(bytes, round(tokens * static_cast<std::size_t>(input_rows)) +
-                                    round(static_cast<std::size_t>(kT2I8MaxColumns) *
-                                          static_cast<std::size_t>(input_rows / a8::kGroup) *
-                                          sizeof(__half)));
+        std::size_t small = round(tokens * static_cast<std::size_t>(input_rows)) +
+                            round(static_cast<std::size_t>(kT2I8MaxColumns) *
+                                  static_cast<std::size_t>(input_rows / a8::kGroup) * sizeof(__half));
+        // The FP16 plane is written by any hmma-routed call in the band, so reserve it when the
+        // widest routed width (band.lo clamped into 2..kT2HmmaMaxTokens, at most `tokens`) exists —
+        // asking about width 2 alone under-reserves when NINFER_T2_I8_SMALL sets lo above 2.
+        const std::int32_t routed_lo = std::max(band.lo, 2);
+        const std::int32_t routed_hi =
+            std::min({band.hi, kT2HmmaMaxTokens, static_cast<std::int32_t>(tokens)});
+        if (routed_lo <= routed_hi && t2_a8_small_t_hmma(routed_lo)) {
+            const std::size_t widest = static_cast<std::size_t>(routed_hi);
+            small += round((widest + 7) / 8 * 8 * static_cast<std::size_t>(input_rows) *
+                           sizeof(__half));
+        }
+        bytes = std::max(bytes, small);
     }
     return bytes;
 }
@@ -522,8 +623,55 @@ bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input
         taken == Route::SmallT ? static_cast<std::size_t>(kT2I8MaxColumns) : columns;
     (void)layout.alloc_bytes(columns * static_cast<std::size_t>(input_rows));
     (void)layout.alloc_bytes(scale_columns * groups * sizeof(__half));
+    if (taken == Route::SmallT && t2_a8_small_t_hmma(tokens)) {
+        (void)layout.alloc_bytes((columns + 7) / 8 * 8 * static_cast<std::size_t>(input_rows) *
+                                 sizeof(__half));
+    }
     return true;
 }
+
+// t2_small_t_i8_quantize_kernel plus the FP16 plane of t2_small_t_hmma_kernel: the same codes and
+// scales bit for bit, and each code also as a binary16 at its plane position (columns from `tokens`
+// up to the next multiple of 8 written as zeros; the grid covers them).
+__global__ void t2_small_t_hmma_quantize_kernel(const __nv_bfloat16* __restrict__ x, std::int32_t k,
+                                                std::int32_t tokens, std::int8_t* __restrict__ codes,
+                                                __half* __restrict__ scales,
+                                                __half* __restrict__ plane) {
+    const int lane   = static_cast<int>(threadIdx.x) & 31;
+    const int group  = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) +
+                       (static_cast<int>(threadIdx.x) >> 5);
+    const int token  = static_cast<int>(blockIdx.y);
+    const int groups = k / kT2I8ActivationK;
+    if (group >= groups) { return; }
+    __half* tile = plane + static_cast<std::int64_t>(token / kT2HmmaColumns) *
+                               t2_hmma_plane_tile_halves(k);
+    const int kk = group * kT2I8ActivationK + 2 * lane;
+    const int c  = token % kT2HmmaColumns;
+    __half* scale = scales + group * kT2I8MaxColumns + token;
+    if (token >= tokens) {
+        if (lane == 0) { *scale = __float2half(0.0F); }
+        tile[t2_hmma_plane_index(c, kk)]     = __float2half(0.0F);
+        tile[t2_hmma_plane_index(c, kk + 1)] = __float2half(0.0F);
+        return;
+    }
+    const std::int64_t offset = static_cast<std::int64_t>(token) * k + kk;
+    const float2 value = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(x + offset));
+    float amax         = fmaxf(fabsf(value.x), fabsf(value.y));
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, mask));
+    }
+    amax            = fmaxf(amax, 1.0e-20F);
+    const float inv = 127.0F / amax;
+    const int low   = max(-127, min(127, __float2int_rn(value.x * inv)));
+    const int high  = max(-127, min(127, __float2int_rn(value.y * inv)));
+    *reinterpret_cast<std::uint16_t*>(codes + offset) =
+        static_cast<std::uint16_t>((low & 0xFF) | ((high & 0xFF) << 8));
+    tile[t2_hmma_plane_index(c, kk)]     = __int2half_rn(low);
+    tile[t2_hmma_plane_index(c, kk + 1)] = __int2half_rn(high);
+    if (lane == 0) { *scale = __float2half(amax / 127.0F); }
+}
+
 
 T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t input_rows = x.ne[0];
@@ -544,6 +692,17 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
         const int groups     = input_rows / kT2I8ActivationK;
         const dim3 grid(static_cast<unsigned>((groups + kWarps - 1) / kWarps),
                         static_cast<unsigned>((tokens + 7) / 8 * 8));
+        if (t2_a8_small_t_hmma(tokens)) {
+            const DeviceSpan plane = workspace.alloc_bytes(
+                static_cast<std::size_t>((tokens + 7) / 8 * 8) *
+                static_cast<std::size_t>(input_rows) * sizeof(__half));
+            auto* plane_data = reinterpret_cast<__half*>(plane.data);
+            t2_small_t_hmma_quantize_kernel<<<grid, kWarps * 32, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x.data), input_rows, tokens, code_data,
+                scale_data, plane_data);
+            CUDA_CHECK(cudaGetLastError());
+            return {code_data, scale_data, tokens, input_rows, plane_data};
+        }
         t2_small_t_i8_quantize_kernel<<<grid, kWarps * 32, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x.data), input_rows, tokens, code_data,
             scale_data);

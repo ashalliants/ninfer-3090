@@ -33,9 +33,11 @@ struct RouteSpec {
     Q5LinearAddScheduleId schedule;
 };
 
-constexpr std::array<SupportSpec, 2> kSupports{{
+constexpr std::array<SupportSpec, 3> kSupports{{
     {5120, 6144, 6144},
     {5120, 17408, 17408},
+    // MiniCPM5 layer-0 dense down projection [2048, 8192].
+    {2048, 8192, 8192},
 }};
 
 // The 2..10 band is measured too (2026-09-09, same bench, --tokens 1,2,4,6,8,10,12,16, medians of
@@ -165,7 +167,19 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes) noexcep
            expected == static_cast<std::int64_t>(kAnyCols) + 1;
 }
 
-static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes),
+// MiniCPM5's k=8192 down projection: bands borrowed from the k=6144 table; unmeasured for this
+// shape, revisit with q5_linear_add_schedule_bench.
+constexpr std::array<RouteSpec, 6> kK8192Routes{{
+    {{1, 2}, Q5LinearAddScheduleId::Split2ExactResidual},
+    {{3, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    {{33, 103}, Q5LinearAddScheduleId::MmaResidualR64C32S3},
+    {{104, 127}, Q5LinearAddScheduleId::MmaResidualR64C64},
+    {{128, 512}, Q5LinearAddScheduleId::MmaResidualR64C128},
+    {{513, kAnyCols}, Q5LinearAddScheduleId::MmaResidualR64C128Tail},
+}};
+
+static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes) &&
+                  catalog_is_closed(kK8192Routes),
               "Q5 LinearAdd routes must be exact, contiguous, and closed");
 
 bool supported_shape(const Q5LinearAddProblem& problem) noexcept {
@@ -272,7 +286,9 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem) {
         }
         throw std::logic_error("q5 linear_add: admitted problem has no covering route");
     };
-    return problem.k == 6144 ? resolve_from(kK6144Routes) : resolve_from(kK17408Routes);
+    if (problem.k == 6144) return resolve_from(kK6144Routes);
+    if (problem.k == 8192) return resolve_from(kK8192Routes);
+    return resolve_from(kK17408Routes);
 }
 
 std::size_t q5_linear_add_capacity_workspace_bytes(std::int32_t rows, std::int32_t k,

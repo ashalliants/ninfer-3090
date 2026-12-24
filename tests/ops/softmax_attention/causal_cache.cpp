@@ -8,6 +8,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
+#include "ops/softmax_attention/dense/causal_cache/launch.h"
 #include "ops/softmax_attention/oracle.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <span>
@@ -3980,6 +3982,55 @@ int run_int8_verify_route_boundary_cases(KvCacheStorage storage) {
 // A plan at an envelope's maximum must bound the scratch of every launch inside it: the capacity
 // at fewer visible keys never exceeds the capacity at more. The split partials also stay inside
 // the internal budget.
+// Pure wave-cap arithmetic for the sm_70 small-T route (#719): one CTA per SM per KV head on the
+// tensor-core route, two CTAs per SM on the one-sequence CUDA-core cap. 68 SMs is a CMP 100-210,
+// 80 a Tesla V100.
+int verify_sm70_wave_cap_helpers() {
+    int failures = 0;
+    const auto check = [&](const char* what, std::int32_t got, std::int32_t want) {
+        if (got != want) {
+            std::cerr << "sm70 wave cap " << what << ": got " << got << ", want " << want << '\n';
+            ++failures;
+        }
+    };
+#if defined(NINFER_SM70)
+    // Supply a device size explicitly so these policy checks also run without a GPU.
+    if (ops::detail::causal_sm70_verify_hmma_enabled()) {
+        const char* cap = std::getenv("NINFER_SM70_ATTN_WAVE_CAP");
+        const bool disabled = cap && cap[0] == '0';
+        const char* override_value = std::getenv("NINFER_SM70_HMMA_SPLITS");
+        const int forced = override_value ? std::atoi(override_value) : 0;
+        // At 8192 keys the wide INT8 tier permits 42 splits, the four-token tier 41.
+        const auto expected_hmma = [&](int normal, int tier) {
+            if (forced >= 1 && forced <= 64) { return std::min(tier, forced); }
+            return disabled ? 20 : normal;
+        };
+        const auto capacity = [](int sms, int width, int batch, std::uint32_t keys) {
+            return ops::detail::causal_attention_split_capacity(
+                24, width, KvCacheStorage::Int8Group64, {1, keys}, batch, sms);
+        };
+        check("verify on 68 SMs", capacity(68, 8, 1, 8192), expected_hmma(17, 42));
+        check("verify on 80 SMs", capacity(80, 8, 1, 8192), expected_hmma(20, 42));
+        check("two verify rows on 68 SMs", capacity(68, 8, 2, 8192), expected_hmma(8, 42));
+        check("two verify rows on 80 SMs", capacity(80, 8, 2, 8192), expected_hmma(10, 42));
+        check("three verify rows on 80 SMs", capacity(80, 4, 3, 8192), expected_hmma(6, 41));
+        check("four verify rows on 80 SMs", capacity(80, 4, 4, 8192), expected_hmma(5, 41));
+        check("at least one split per row", capacity(4, 4, 4, 8192), expected_hmma(1, 41));
+        check("decode on 68 SMs", capacity(68, 1, 1, 8192), disabled ? 41 : 34);
+        check("decode on 80 SMs", capacity(80, 1, 1, 8192), disabled ? 41 : 40);
+        check("four rows before wave search", capacity(80, 1, 4, 8198), 20);
+        check("four rows on 80 SMs", capacity(80, 1, 4, 16384), disabled ? 20 : 10);
+        check("four rows on 68 SMs", capacity(68, 1, 4, 16384), disabled ? 20 : 17);
+    }
+#endif
+    check("hmma splits 68 SMs", ops::detail::sm70_hmma_splits_for_sm_count(68), 17);
+    check("hmma splits 80 SMs", ops::detail::sm70_hmma_splits_for_sm_count(80), 20);
+    check("hmma splits unknown SMs", ops::detail::sm70_hmma_splits_for_sm_count(0), 20);
+    check("one-sequence wave 68 SMs", ops::detail::sm70_one_sequence_wave_splits(68), 34);
+    check("one-sequence wave 80 SMs", ops::detail::sm70_one_sequence_wave_splits(80), 40);
+    return failures;
+}
+
 int verify_int8_prompt_split_capacity() {
     int failures = 0;
     for (const KvCacheStorage storage : kInt8FamilyStorages) {
@@ -4278,8 +4329,11 @@ int run_batch_profile_validation_cases() {
     return failures;
 }
 
+int run_sm70_wave_cap_tests() { return verify_sm70_wave_cap_helpers(); }
+
 int run_softmax_attention_int8_prompt_tests() {
-    int failures = verify_int8_prompt_split_capacity();
+    int failures = verify_sm70_wave_cap_helpers() + verify_int8_prompt_split_capacity();
+    if (failures != 0) { return failures; }
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;

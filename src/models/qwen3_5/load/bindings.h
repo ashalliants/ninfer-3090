@@ -65,7 +65,8 @@ private:
                                       std::uint64_t intermediate, const std::string& prefix,
                                       bool draft = false);
 [[nodiscard]] BlockWeights bind_block(Bindings& bindings, const TextConfig& config,
-                                      const std::string& prefix, MixerKind mixer);
+                                      const std::string& prefix, MixerKind mixer,
+                                      std::uint32_t layer);
 // `stages` decides which device holds each whole layer; its identity form (one stage) binds exactly
 // what a single-GPU load always bound.
 [[nodiscard]] TextWeights bind_text(Bindings& bindings, const TextConfig& config,

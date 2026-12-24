@@ -189,7 +189,7 @@ std::size_t moe_shared_lora_workspace_bytes(const ops::SparseMoeWeights& p, cons
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::BF16, {gu.n, last});
     (void)layout.alloc(DType::BF16, {gu.n / 2, last});
-    (void)layout.alloc(DType::BF16, {p.shared_down.n, last});
+    if (p.shared_gated) { (void)layout.alloc(DType::BF16, {p.shared_down.n, last}); }
     {
         auto call = layout.scope();
         (void)layout.alloc_bytes(
@@ -209,24 +209,28 @@ void moe_shared_lora(const Tensor& hidden, const ops::SparseMoeWeights& p, const
     const std::int32_t width = gu.n / 2;
     Tensor plane             = workspace.alloc(DType::BF16, {gu.n, T});
     Tensor activation        = workspace.alloc(DType::BF16, {width, T});
-    Tensor delta             = workspace.alloc(DType::BF16, {p.shared_down.n, T});
+    Tensor delta = p.shared_gated ? workspace.alloc(DType::BF16, {p.shared_down.n, T}) : residual;
     {
         auto call = workspace.scope();
         ops::linear(hidden, gu, plane, ops::LinearPolicy::A16Only, workspace, stream);
     }
     ops::silu_mul(plane.slice(0, 0, width), plane.slice(0, width, width), activation, stream);
-    CUDA_CHECK(cudaMemsetAsync(delta.data, 0, delta.bytes(), stream));
+    // Ungated shared experts have no extra router row. Accumulate directly into the residual.
+    if (p.shared_gated) { CUDA_CHECK(cudaMemsetAsync(delta.data, 0, delta.bytes(), stream)); }
     std::array<Tensor, 1> update{delta};
     apply_lora_site(site, activation, update, columns, workspace, stream);
-    ops::sigmoid_gated_add(hidden, shared_expert_gate_row(p), delta, residual, stream);
+    if (p.shared_gated) { ops::sigmoid_gated_add(hidden, shared_expert_gate_row(p), delta, residual, stream); }
 }
 
 std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t first,
                                 std::int32_t last, bool mtp, bool verify, bool prefill) {
     if (first <= 0 || last < first) { throw std::invalid_argument("FFN: invalid column interval"); }
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {
-        return ops::sparse_moe_workspace_capacity_bytes(moe->routed_gate_up.qtype,
-                                                        moe->routed_down.qtype, first, last);
+        const auto normal = ops::sparse_moe_workspace_capacity_bytes(
+            moe->routed_gate_up.qtype, moe->routed_down.qtype, moe->top_k, moe->experts, first, last);
+        if (!verify || moe->top_k != 16 || first > 8 || last == 1) { return normal; }
+        return std::max(normal,
+                        ops::sparse_moe_decode_columns_workspace_bytes(*moe, std::min(last, 8)));
     }
     const auto& p = std::get<DenseParameters>(parameters);
     if (rotated_dense(p)) { return rotated_dense_workspace_bytes(p, first, last, prefill); }

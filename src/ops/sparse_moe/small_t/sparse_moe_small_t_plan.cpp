@@ -11,17 +11,17 @@ bool sparse_moe_uses_small_t(std::int32_t tokens) noexcept {
     return tokens >= kSparseMoeSmallTMin && tokens <= kSparseMoeSmallTMax;
 }
 
-std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens) {
+std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens, std::int32_t top_k) {
     if (!sparse_moe_uses_small_t(tokens)) {
         throw std::invalid_argument("sparse_moe small-T: tokens must be in [2,46]");
     }
     WorkspaceLayoutBuilder layout;
-    (void)allocate_sparse_moe_small_t_workspace(layout, tokens);
+    (void)allocate_sparse_moe_small_t_workspace(layout, tokens, top_k);
     return layout.peak_bytes(1);
 }
 
 SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType routed_gate_up,
-                                                    QType routed_down) {
+                                                    QType routed_down, std::int32_t top_k) {
     if (!sparse_moe_uses_small_t(tokens)) {
         throw std::invalid_argument("sparse_moe small-T: unsupported token count");
     }
@@ -34,7 +34,19 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType r
         throw std::invalid_argument("sparse_moe small-T: unsupported routed codec profile");
     }
 
-    SparseMoeSmallTPlan plan{tokens, sparse_moe_small_t_workspace_bytes(tokens)};
+    SparseMoeSmallTPlan plan{tokens, sparse_moe_small_t_workspace_bytes(tokens, top_k)};
+    if (top_k != 8) {
+        // 17 paths admit only Paths1/Paths17 tilings; the plan keeps the conservative Paths1
+        // (the schedules above were measured for nine paths on sm_86 and do not carry over).
+        plan.d3_schedule = SparseMoeSmallTD3Schedule::Paths1;
+        plan.d4_schedule = SparseMoeSmallTD4Schedule::Rows1;
+#if defined(NINFER_SM70)
+        if (top_k == 16 && routed_down == QType::Q6_G64_FP16 && tokens <= 5) {
+            plan.d4_schedule = SparseMoeSmallTD4Schedule::Rows4;
+        }
+#endif
+        return plan;
+    }
     if (mtp_profile) {
         plan.d3_schedule =
             tokens <= 5 ? SparseMoeSmallTD3Schedule::Paths1 : SparseMoeSmallTD3Schedule::Paths9;

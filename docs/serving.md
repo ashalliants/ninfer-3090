@@ -321,7 +321,8 @@ different from the Qwen3.5 models:
   volume on the fastest drive, even when the model cannot go there: `--ngram-volume FILE` (in the
   launcher, `NINFER_NGRAM_VOLUME`) reads a copy anywhere, and the server refuses a volume that does
   not belong to the model. A volume of the model's table in another row format, such as Qwen4-35B-A3B's
-  BF16 volume ([weight conversion](weight-conversion.md)), is served in its own format. The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
+  BF16 volume ([weight conversion](weight-conversion.md)), is served in its own format. To use another quant's
+  volume, such as the Q8_0 table with Q4 weights, [give a copy your model's volume id](weight-conversion.md#another-quants-n-gram-volume). The plain and `-mtp` artifacts converted with `--ngram-reuse` share one
   volume, so one copy serves both. Measured 2026-10-12 on this RTX 3090 with the plain artifact
   (no speculation) on a SATA SSD, moving only the volume to an NVMe drive (warm requests,
   n = 12 / 12 / 6 per drive; prefill medians and the mean of the per-prompt ratios; prefill with
@@ -1785,6 +1786,11 @@ closing tags must match. Repeated parameter names keep the last value at the fir
 as on the constrained route; `duplicate_parameters_repaired` in the
 [structured request log](#structured-request-log) counts them.
 
+In the short `<param>` form, a single `<![CDATA[...]]>` section can delimit the entire value.
+For a declared string parameter, the parser preserves every byte inside the section, including
+leading and trailing newlines and literal closing tags. Only whitespace may surround the section
+inside the parameter. An unterminated section makes the call malformed.
+
 String parameters preserve function/tool-call markers and balanced nested
 `<parameter=...>...</parameter>` text as value bytes. The Qwen wire format has no delimiter escape,
 so a standalone `</parameter>` ends a value only when whitespace and then another parameter, the
@@ -1877,7 +1883,10 @@ value, retaining the first key position; the published JSON object contains each
 
 Top-level `tool_constraints:"auto"` opts into request-driven constraints: ordinary non-strict
 `tool_choice:"auto"` then uses free generation. Strict tools, selection/count restrictions, and
-`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default.
+`tool_choice:"none"` still enforce their requirements. `tool_constraints:"basic"` is the default except on MiniCPM5 Chat Completions.
+MiniCPM5 defaults to `auto` so ordinary calls can use the checkpoint's named
+`<function>` and `<param>` markers and CDATA values. An explicit constraint
+still takes precedence. Strict and required tools retain enforced framing.
 
 With JSON object/schema output, `auto` permits either a JSON answer or a complete tool-call sequence.
 Required/named choices permit calls for that turn; after supplying the tool result, use `auto` for
@@ -3388,7 +3397,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--spec none\|mtp\|dflash\|dflash2\|dspark` | speculative backend, or `none` | off; NemoChonk with `--max-concurrency 1`: `mtp` with 2 drafts, when memory allows |
 | `--draft-tokens N` | `1..15` for MTP, DFlash and DFlash2 | unset |
 | `--lm-head-draft` | optimized proposal head; implied by `--spec`, accepted for compatibility | on with `--spec` |
-| `--ngram-draft-tokens 0\|2..7\|15` | 2..7 enables standalone MiniCPM5 lookup (one lane, K8I4, context up to 8192). 15 enables copy drafting beside `--spec dflash2` (or `--spec mtp` on Qwen4-35B-A3B): when the text being written already appeared in the request (the prompt, a tool result -- including `cat -n` numbered ones -- or the output so far), a round verifies up to 15 copied tokens instead of the draft model's proposal; verification licenses every token, so a wrong copy costs speed, never output. Copies run when a round holds one or two requests (at two only for copies of 12 or more tokens, and only while the other request, whose row pays the copy width too, has the balance for it: about 3% of its round time if it never copies); see [the CLI guide](cli.md#n-gram-copy-drafting) | `0` (off) |
+| `--ngram-draft-tokens 0\|2..7\|15` | `15` copies up to 15 tokens from earlier request text, beside `--spec dflash2` or `--spec mtp`; `2..7` enables standalone MiniCPM5 lookup on a Tesla V100 (one lane, K8I4, context up to 8192). Qwen3.5-family MTP copies only in single-request rounds. DFlash2 can copy with one or two requests. Qwen4 has separate limits for each backend. See [n-gram copy drafting](cli.md#n-gram-copy-drafting). | `0` (off) |
 | `--adaptive-draft-tokens 0\|N` | adaptive draft window beside `--spec dflash2` with `--draft-tokens` above N: a second, narrower neural round (N drafts; 3 for the Qwen3.5 models, 7 beside `--draft-tokens 15` for Muse Glimmer) is captured next to the configured one and a round runs it when the requests' recent acceptance is low, since a captured graph costs the same however few drafts are live and only its captured width matters; it costs one more set of CUDA Graphs (startup refuses when they do not fit; it is not available at the concurrency where DFlash2 itself does not fit) and the target still verifies every token. Experimental: measured on an RTX 3090 at +2.9% on a low-acceptance prompt and no worse than -0.5% elsewhere, short of the +5% aimed for, and it can change greedy output; see [the CLI guide](cli.md#adaptive-draft-window) | `0` (off) |
 | `--draft-tree auto\|on\|off` | Muse Glimmer with `--spec dflash2`: a greedy request's round verifies the best tree of the drafter's candidates (as many as the chain had drafts, at the same verify width) instead of one chain, and accepts the longest branch the target agrees with. Every token is still the target's own choice; the text can differ from a chain run at a near-tie, as it can between draft lengths. Sampled, penalised and constrained requests keep the chain. `auto` uses it where it is supported (BF16 KV cache, one device); `on` refuses to start elsewhere; `off` keeps the chain. Measured on an RTX 3090: 12-16% faster greedy decode; see [DFlash maintainer notes](maintainer/dflash.md#tree-verification) | `auto` |
 | `--mtp-batch-drafts auto\|off\|N,N,...` | MTP drafts per round by how many requests decode together, beside `--spec mtp`: entry i is for i + 1 requests (the last repeats), each `0..--draft-tokens`; `0` decodes a plain step that still advances the MTP head, so drafting resumes from full history when the batch narrows. A batch verifies every request's drafts, and on a mixture-of-experts model their routed experts then cover most of the bank, so wide batches gain from fewer drafts. Output is unchanged. `auto` uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100: `3,3,1,1,0`, [measurements](tesla-v100.md#qwen36-35b-a3b)), else `--draft-tokens` at every width; `off` always does. Each batch width captures only its own window's CUDA Graphs, so the graph count stays about the same | `auto` |

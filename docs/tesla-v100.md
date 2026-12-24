@@ -161,16 +161,22 @@ These are the model defaults it sets:
 | `NINFER_PARTIAL_RAM_RESIDENCY=on` | Flash-Next UD-IQ3_XXS | Pins only the experts the VRAM cache does not hold (`--partial-ram-residency`), so the 42 GiB bank fits; no images, context 32,768. `off` pins every expert (about 50 GiB) and restores images and the 262,144-token context |
 | `NINFER_HOT_EMBEDDING_ROWS=8192` | Flash-Next | Only the common embedding rows stay in VRAM, freeing room for 216 more cached experts |
 | `NINFER_SPEC=mtp`, `NINFER_KV_DTYPE=int8` | 27B | MTP3 with INT8 KV: on this card it beats DFlash2 (`--draft-tokens 7`) on story, Chinese and French (71.9 / 73.5 / 78.9 tok/s against 61.5 / 41.4 / 69.0); DFlash2 with `--ngram-draft-tokens 15` wins on code (147.0 against 110.2 tok/s), thinking (116.5 against 97.0) and long structured output (190.0 against 126.1). Master `d309f3d8`, 2026-11-25, 200 W; see [Methodology and sources](#methodology-and-sources) |
+| `NINFER_MTP_COPY_OFF=1` | 27B, `--spec mtp --ngram-draft-tokens 15` | Never takes an n-gram copy round, so the flag behaves as if absent (same-binary A/B) |
+| `NINFER_MTP_COPY_MIN=n` | 27B, `--spec mtp --ngram-draft-tokens 15` | Fewest proposed tokens that make a copy round (default 4) |
 | `NINFER_VISION_RESIDENCY=resident` | 35B-A3B | Keeps the Vision tower in VRAM. Overlay residency does not work for this model on the V100: the server refuses to start ("needs 2256 MiB of evict-ranked weights ... provide 1552 MiB"). `NINFER_VISION=off` serves text only |
 | `NINFER_CONCURRENCY=2` | 35B-A3B | Two lanes sharing one 262,144-token `rk4v4` KV pool (`run.sh` gives the 3090 three) |
 | `NINFER_GGML_STAGED=0` | Flash-Next | Returns the GGML dense linears' verify GEMVs (2-8 columns) to the kernel that casts the input in every CTA, instead of the default staged route that casts it once per call: the same output, about 2% slower decode on code |
 | `NINFER_DRAFT_A8=0` | 27B, DFlash2 | Runs the DFlash2 drafter's linears on its A16 kernels instead of the default int8-activation `dp4a` route: about 9 ms slower per K = 7 round, the same acceptance on most measured prompts |
 | `NINFER_SM70_VERIFY_ATTN_HMMA=0` | 27B | Runs the INT8-KV small-T attention on the CUDA-core kernels (two-token launches for a verify) instead of the default FP16 tensor-core kernel: an MTP3 round at 172K tokens takes 110 ms instead of 52, at 43K 50 instead of 36 |
+| `NINFER_SM70_ATTN_WAVE_CAP=0` | 27B | Keeps the small-T attention split caps sized for 80-82 SMs (20 splits on the tensor-core kernel, 41 on the CUDA-core one) instead of sizing to the device and sharing the tensor-core budget across rows. At batch one on a 68-SM CMP 100-210 the two-token to eight-token attention call takes 1.2-1.6x as long at 8K-98K keys (op bench) |
+| `NINFER_SM70_HMMA_SPLITS=N` | 27B | Forces the tensor-core small-T attention to N splits per row and KV head (1-64), for measurement |
 | `NINFER_SM70_Q6_STREAM_WIDE=0` | 27B, DFlash2 | Runs the Q6 output head of a verify wider than eight columns (DFlash2 at two requests, or `--draft-tokens` 8-15) on the emulated `mma.sync` kernel instead of the default int8-activation `dp4a` passes of eight: 9.9 instead of 2.6 ms per 16-column round |
 | `NINFER_SM70_Q8_PREFILL_CUBLAS=0` | 35B-A3B | Prefills the Q8 mixer projections (GDN and attention input projections, both 2,048 x 4,096 output projections) on their emulated `mma.sync` kernels instead of the default cuBLAS FP16 route: 1,160 instead of 2,411 tok/s at 4.2K tokens |
 | `NINFER_SM70_T2_PREFILL_CUBLAS=0` | Ternary Bonsai | Prefills the ternary projections on the emulated int8 `mma` kernels instead of the default FP16 cuBLAS route: 325 instead of 1,095 tok/s at 1,024 tokens |
 | `NINFER_SM70_T2_DP4A=0` | Ternary Bonsai | Runs ternary decode, verify and draft widths on the emulated int8 `mma` kernel instead of native `dp4a`: about 34 instead of 68 tok/s plain decode |
 | `NINFER_SM70_T2_DP4A_ROWS=1\|2\|4\|8` | Ternary Bonsai | Rows per warp of the `dp4a` kernel (default 4); any other value is an error |
+| `NINFER_SM70_T2_HMMA=0` | Ternary Bonsai | Runs ternary calls of 2-16 columns (an MTP verify) on the `dp4a` kernel instead of the default `mma.m8n8k4` tensor-core kernel |
+| `NINFER_SM70_T2_HMMA_MIN=n` | Ternary Bonsai | Narrowest call that takes the tensor-core kernel (benchmark A/B; default 2 for K of 6,144 or more, 6 for the vocabulary head, 3 otherwise) |
 | `NINFER_SM70_FLASH_PACKED_KV=0` | 27B, 35B-A3B | Runs prompt attention (17 or more columns, one sequence) over an `rk8v4` or `rk4v4` cache on the emulated FA2 prompt kernel instead of the default FP16 flash route that `int8` KV takes: 35B-A3B 1,098 instead of 3,117 tok/s at 40.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_SHARED_HMMA=0` | 35B-A3B | Prefills the shared expert (Q8 gate/up and down) on its emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 2,402 instead of 2,836 tok/s at 4.2K tokens |
 | `NINFER_SM70_MOE_PREFILL_HMMA=0` | 35B-A3B | Prefills the routed experts (Q4 gate/up, Q5/Q6 down) on the emulated `mma.sync` kernels instead of the default FP16 WMMA kernels: 765 instead of 1,160 tok/s at 4.2K tokens |
@@ -442,6 +448,70 @@ loss. On this card `int8` stays the right choice (it fits 262K at two lanes with
 prefills fastest); the mixes are for when KV bytes are short. See
 [the README](../README.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in).
 
+### INT8 attention split caps on an 80-SM V100
+
+The largest latency reduction was 45% at batch four, four query tokens and 2,048 cached keys.
+For batches two to four at widths four and eight, 26 of 30 medians fell. Four rose, at worst by
+4.2% for three rows, eight tokens and 98,304 keys. Across **all 80** cases, 52 medians fell,
+five tied and 23 rose. At one row there was no consistent benefit (eight lower, two tied,
+ten higher). The largest increase, 14% at one row, eight tokens and 8,192 keys, came on a
+route where both settings cap at 20. The sweep includes run-to-run variation.
+
+Tesla V100-PCIE-12GB (driver label, 16,384 MiB reported, 80 SMs), 150 W, CUDA 12.8, 2026-12-22,
+`96b8ffd40`. One sweep per setting with `NINFER_SM70_ATTN_WAVE_CAP=0` then 1. Four-second
+samples recorded no thermal slowdown and a peak of 78 °C. A split change can alter the reduction
+order and output bits. The tensor-core budget is 20 splits shared across rows on this card
+(20, 10, 6 and 5 per row at batch 1–4). The one-row CUDA-core limit moves from 41 to 40.
+Multi-row INT8 CUDA-core calls use the device wave search above 8,198 visible keys.
+
+`ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4 --kv-dtype int8
+--batch 1,2,3,4 --tokens 1,2,4,8 --context 2048,8192,16384,40960,98304 --mapping fragmented
+--execution graph --cache cold --warmup 10 --repeat 61`. Columns are cached keys per row.
+
+Operator medians in microseconds, **off → on**. Lower is faster. Each cell uses 10 warmups and 61 timed graph samples.
+
+| Batch / width | 2048 | 8192 | 16384 | 40960 | 98304 |
+|---|---:|---:|---:|---:|---:|
+| 1 / 1 | 47.1 → 47.1 | 96.3 → 103.4 | 151.6 → 154.6 | 344.1 → 336.9 | 771.1 → 771.1 |
+| 1 / 2 | 63.5 → 62.5 | 115.7 → 124.9 | 162.8 → 165.9 | 334.8 → 337.9 | 726.0 → 743.4 |
+| 1 / 4 | 77.8 → 76.8 | 131.1 → 141.3 | 192.5 → 186.4 | 425.0 → 423.9 | 974.9 → 964.6 |
+| 1 / 8 | 82.9 → 89.1 | 146.4 → 166.9 | 248.8 → 248.8 | 570.4 → 555.0 | 1343.5 → 1356.8 |
+| 2 / 1 | 74.8 → 70.7 | 164.9 → 165.9 | 292.9 → 279.6 | 655.4 → 651.3 | 1457.2 → 1486.8 |
+| 2 / 2 | 101.4 → 101.4 | 215.0 → 164.9 | 337.9 → 300.0 | 671.7 → 651.3 | 1486.8 → 1439.7 |
+| 2 / 4 | 130.0 → 90.1 | 250.9 → 192.5 | 397.3 → 341.0 | 865.3 → 824.3 | 1986.6 → 1941.5 |
+| 2 / 8 | 143.4 → 101.4 | 285.7 → 250.9 | 495.6 → 460.8 | 1169.4 → 1125.4 | 2757.6 → 2634.8 |
+| 3 / 1 | 96.3 → 96.3 | 220.2 → 219.1 | 517.1 → 413.7 | 1025.0 → 987.1 | 2172.9 → 2297.9 |
+| 3 / 2 | 137.2 → 137.2 | 327.7 → 248.8 | 481.3 → 460.8 | 971.8 → 987.1 | 2217.0 → 2293.8 |
+| 3 / 4 | 189.4 → 117.8 | 361.5 → 286.7 | 567.3 → 525.3 | 1318.9 → 1314.8 | 3017.7 → 3121.2 |
+| 3 / 8 | 220.2 → 137.2 | 426.0 → 375.8 | 756.7 → 703.5 | 1731.6 → 1779.7 | 4047.9 → 4219.9 |
+| 4 / 1 | 109.6 → 114.7 | 279.6 → 292.9 | 536.6 → 549.9 | 1362.9 → 1188.9 | 2887.7 → 2823.2 |
+| 4 / 2 | 150.5 → 160.8 | 418.8 → 273.4 | 621.6 → 522.2 | 1369.1 → 1205.2 | 2974.7 → 2879.5 |
+| 4 / 4 | 238.6 → 132.1 | 482.3 → 342.0 | 753.7 → 656.4 | 1785.9 → 1645.6 | 3978.2 → 3885.1 |
+| 4 / 8 | 280.6 → 158.7 | 562.2 → 472.1 | 1022.0 → 861.2 | 2305.0 → 2323.5 | 5455.9 → 5376.0 |
+
+**Bonsai 2.5 27B serving on the same build and card.** Fresh processes with the switch
+on, off, off, on. Each used MTP3, INT8 KV, 65,536 context, two lanes configured, one active,
+a 2,048-token prefill chunk and no host cache or extra device state slots. After a warmup,
+the model wrote sorting tutorials for seeded records. Prompts contained 2,049, 17,409 and
+46,083 tokens, all uncached. Each generated 256 greedy tokens with thinking disabled. Rates
+count 255 tokens from first visible text to stream completion. The 2K row takes the median of
+three requests per process. The longer rows each use one request per process.
+
+Served decode in tokens/s by process, in run order. The change compares the means of the two legs per setting.
+
+| Prompt × streams | On | Off | Off | On | Change |
+|---|---:|---:|---:|---:|---:|
+| 2K × 1 | 83.0 | 82.3 | 82.3 | 82.5 | +0.5% |
+| 17K × 1 | 70.8 | 71.3 | 71.4 | 71.4 | -0.3% |
+| 45K × 1 | 59.2 | 59.1 | 59.2 | 59.2 | +0.2% |
+
+The five visible replies matched across all processes. Individual 2K rates ranged from
+80.7–84.2 tok/s. Small differences from two runs per setting do not establish a speedup.
+The previous run on `d51c54c80` recorded thermal slowdown in its last two legs and was
+excluded. This repeat started each server at or below 55 °C and the longest prompt at or
+below 65 °C. Four-second sampling recorded 78 power-limited samples, a peak of 78 °C
+and no thermal slowdown.
+
 ### Ternary Bonsai 2.5 27B
 
 Tesla V100-PCIE-32GB, 200 W limit, CUDA 12.9, 2026-11-30, the published artifact
@@ -480,6 +550,89 @@ The contributor's own figures, on an NVIDIA CMP 100-210 (V100 silicon, 68 SMs, 1
 answers, one run each, throttle reasons not sampled): prefill 216 -> 626 tok/s at 2K and
 213 -> 576 at 8K (500 at 36.5K); decode one stream 23.2 -> 59.1 tok/s at 2K and 22.2 -> 54.7 at 8K
 (41.2 at 36.5K); two streams 39.6 -> 68.3 tok/s aggregate.
+
+**Ternary verify widths on the tensor cores (`NINFER_SM70_T2_HMMA`).** `dp4a` spends one instruction
+per four weights and column, so a 4-16 column MTP verify costs several times a decode step. A
+second kernel, `t2_small_t_hmma.cuh`, expands the codes once per row and issues Volta's native
+`mma.m8n8k4` FP16 on them, 8 columns a tile; T = 1 stays on `dp4a`. Contributor's figures on an
+NVIDIA CMP 100-210 (V100 silicon, 68 SMs, 120 W cap, power-bound, so read ratios rather than
+absolute numbers). Operator, one packed weight, cold cache, graph-timed, best of 61, `dp4a` -> tensor
+cores in GB/s of weight stream at T = 4 / 8 / 16: 34,816 x 5,120 319 -> 373 / 190 -> 340 / 91 -> 150;
+12,288 x 5,120 272 -> 297 / 168 -> 286 / 84 -> 147; 5,120 x 17,408 194 -> 279 / 118 -> 275 / 61 -> 137;
+vocabulary head 328 -> 321 / 189 -> 286 / 93 -> 138 (T of 1-4 stays on `dp4a`). Serve, Ternary Bonsai
+2.5 27B, `--spec mtp --draft-tokens 3 --kv-dtype int8 --max-concurrency 2`, greedy, same binary with
+`NINFER_SM70_T2_HMMA=0`, ABBA, one lab card: one stream at 2K 80.5 / 80.6 against 66.7 / 63.2 tok/s,
+at 16K 60.5 / 61.2 against 51.0 / 53.9; two streams at 2K 137 / 127 against 76 / 84 tok/s
+aggregate. Greedy answers matched between the two settings on one of five prompts: the tensor-core sums
+round in a different order than the `dp4a` ones, a near-tie flips a token, and the answer then
+diverges (the same setting is identical run to run). Decode-path KLD against the `dp4a` baseline
+(8 chunks of 512, INT8 KV, decode window 1 / 4 / 8): window 1 is identical (T = 1 does not change),
+PPL 7.905952 both; window 4 7.906713 -> 7.905546 (KLD mean 5.55e-4 -> 5.28e-4, same top-1 98.53% ->
+98.97%); window 8 7.901698 -> 7.903967 (6.39e-4 -> 5.60e-4, 98.87% -> 98.92%); the base is 7.901146. The
+kernels agree with an FP64 oracle in `ninfer_linear_t2_a8_test` (widths 2-16) and the routing is
+pinned in `ninfer_volta_routes_test`.
+
+#### Ternary verification on an 80-SM V100
+
+On a Tesla V100-PCIE-12GB (driver label, 16,384 MiB reported, 80 SMs, 150 W, CUDA 12.8),
+Ternary Bonsai 2.5 27B served two simultaneous 2K requests at **82.4–87.0 tok/s aggregate**
+with the default policy and 64.7–65.6 with `NINFER_SM70_T2_HMMA=0`. The two settings used the
+same binary at `3c8d85a2a` on 2026-12-22. These measurements are separate from the 200 W
+32 GB V100 and 120 W CMP results above.
+
+Served decode in tokens/s by process, in run order. The change compares the means of the two legs per setting.
+
+| Prompt × streams | On | Off | Off | On | Change |
+|---|---:|---:|---:|---:|---:|
+| 2K × 1 | 88.3 | 82.2 | 81.6 | 84.4 | +5.5% |
+| 16K × 1 | 75.4 | 70.1 | 69.6 | 73.2 | +6.3% |
+| 2K × 2 | 87.0 | 65.6 | 64.7 | 82.4 | +30.0% |
+
+Each fresh server used INT8 KV, 32,768 context, two lanes, MTP3, a 2,048-token prefill chunk,
+`--fit-context 1024` and no host context or extra device state slots. After a warmup, each
+request sorted seeded color and number records with a tutorial prompt. All generated 256 greedy
+tokens with thinking disabled and zero cached prompt tokens. The first row takes the median
+of three 2,049-token prompts per process (individual range 81.8–89.5 on and 80.0–82.8 off).
+The other rows use a 16,389-token prompt and two simultaneous 2,049-token prompts. Rates count
+255 tokens per stream from first visible text to stream completion. The aggregate spans the
+earliest first text to the last completion, including the second stream's 2.6–2.7 s startup lag.
+
+Visible text repeated for all six requests within each setting. Only two of six matched across
+settings. These rates include the resulting changes in generated sequences and MTP acceptance.
+The T2 numerical test passed with defaults, `NINFER_SM70_T2_HMMA_MIN=2` and HMMA off, including
+the 131,072-row sampled head. The Volta routing test passed. Four-second samples during tests,
+serving and the sweep recorded software power limiting in 36 of 104 busy samples, peak 75 °C,
+and no hardware or software thermal slowdown.
+
+`ninfer_linear_bench --qtype T2 --policy a8int --n N --k K --sweep 1:16:1 --execution graph
+--warmup 10 --repeat 61`, cold cache, one sweep per setting and shape (N × K), off first.
+Of 80 medians, 69 fell, three tied and eight rose. This includes widths that use the same
+kernel either way. The largest reduction was 57% for the head at T = 8. At T = 2 the
+5,120 × 17,408 call took 35% longer. A separate on/off/off/on repeat at T = 2–5 found that
+shape took 32%, 15% and 2% longer at T = 2, 3 and 4, then 9% less time at T = 5. For
+5,120 × 6,144 the corresponding changes were +12%, +2%, −9% and −19%. The CMP-derived
+thresholds favor wider calls here and are suboptimal for some narrow ones.
+
+Operator medians in microseconds, **off → on**. Lower is faster. Each cell uses 10 warmups and 61 timed graph samples.
+
+| T | 5120 × 6144 | 5120 × 17408 | 12288 × 5120 | 34816 × 5120 | 248320 × 5120 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 20.5 → 21.5 | 43.0 → 43.0 | 33.8 → 32.8 | 72.7 → 70.7 | 426.0 → 426.0 |
+| 2 | 25.6 → 28.7 | 55.3 → 74.8 | 45.1 → 43.0 | 91.1 → 87.0 | 536.6 → 570.4 |
+| 3 | 29.7 → 29.7 | 65.5 → 76.8 | 55.3 → 43.0 | 112.6 → 101.4 | 701.4 → 750.6 |
+| 4 | 31.7 → 29.7 | 73.7 → 77.8 | 58.4 → 43.0 | 128.0 → 101.4 | 820.2 → 840.7 |
+| 5 | 35.8 → 29.7 | 85.0 → 77.8 | 73.7 → 43.0 | 163.8 → 100.4 | 1124.3 → 1103.9 |
+| 6 | 38.9 → 30.7 | 93.2 → 77.8 | 79.9 → 42.0 | 180.2 → 104.4 | 1169.4 → 715.8 |
+| 7 | 41.0 → 29.7 | 102.4 → 77.8 | 87.0 → 43.0 | 199.6 → 106.5 | 1397.8 → 887.8 |
+| 8 | 44.0 → 29.7 | 109.6 → 79.9 | 94.2 → 44.0 | 208.9 → 105.5 | 1566.7 → 678.9 |
+| 9 | 57.3 → 45.1 | 145.4 → 117.8 | 117.8 → 71.7 | 273.4 → 172.0 | 2020.3 → 1162.2 |
+| 10 | 63.5 → 52.2 | 161.8 → 156.7 | 129.0 → 84.0 | 295.9 → 192.5 | 2156.5 → 1652.7 |
+| 11 | 68.6 → 53.2 | 173.1 → 157.7 | 139.3 → 82.9 | 324.6 → 210.9 | 2439.2 → 1745.9 |
+| 12 | 71.7 → 53.2 | 183.3 → 158.7 | 146.4 → 82.9 | 340.0 → 215.0 | 2445.3 → 1818.6 |
+| 13 | 77.8 → 54.3 | 195.6 → 159.7 | 161.8 → 85.0 | 384.0 → 213.0 | 2734.1 → 2030.6 |
+| 14 | 80.9 → 54.3 | 203.8 → 161.8 | 171.0 → 85.0 | 404.5 → 216.1 | 2820.1 → 1850.4 |
+| 15 | 84.0 → 55.3 | 210.9 → 161.8 | 180.2 → 86.0 | 420.9 → 216.1 | 3003.4 → 2153.5 |
+| 16 | 88.1 → 54.3 | 219.1 → 161.8 | 189.4 → 85.0 | 457.7 → 215.0 | 3178.5 → 2291.7 |
 
 ### Qwen3.8-27B, NVIDIA's NVFP4 QAD checkpoint
 

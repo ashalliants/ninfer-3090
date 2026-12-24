@@ -28,6 +28,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_nemochonk_frontend_test
   ninfer_glimmer_output_test
   ninfer_glimmer_tokenizer_test
+  ninfer_qwen3_5_minicpm5_tokenizer_test
   ninfer_nemochonk_tokenizer_test
   ninfer_card_profile_test
   ninfer_chunked_reservation_test

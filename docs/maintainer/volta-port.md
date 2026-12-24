@@ -189,6 +189,30 @@ measured for `qsa/attention_wide_hmma.cu`:
   columns, where a fourth spilled) take 16-key tiles in turn, double-buffered in shared memory, and
   merge in shared memory at the end. Holding the next tile in registers instead took the kernel to
   255 registers with spills and ran ~1.8x slower.
+- Split caps follow the device (`NINFER_SM70_ATTN_WAVE_CAP`, on by default). 20 splits x 4 KV
+  heads is 80 CTAs, one wave on an 80-SM V100 but 1.18 waves on a 68-SM CMP 100-210: twelve CTAs run
+  a second wave that costs a whole CTA duration. `sm70_hmma_splits()` takes SMs / 4 (20 on 80 SMs,
+  17 on 68) and divides that budget across the batch, with at least one split per row.
+  For two, three and four rows on 80 SMs that gives 10, 6 and 5 splits per row. The CUDA-core INT8 partial kernels (128 registers x 256 threads) also run two CTAs per
+  SM, so the 3090-sized 41-split cap (164 CTAs) is 1.03 waves on 80 SMs and 1.21 on 68: at one
+  sequence the cap becomes one two-CTA-per-SM wave of the device (never below the page-table
+  bound), and for several sequences the wave-filling split search `causal_small_t_wave_filled_splits`
+  of the 3090 path now also runs on `sm_70` for the INT8 cache. `NINFER_SM70_HMMA_SPLITS=N` forces
+  the per-row tensor-core count, and `NINFER_SM70_ATTN_WAVE_CAP=0` restores the previous caps. The split
+  count changes the summation order of the reducer, so output is not bit-identical across the
+  switch.
+  Contributor's figures, NVIDIA CMP 100-210 (68 SMs, 120 W cap, power-bound, so ratios matter more
+  than absolutes), `ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4
+  --kv-dtype int8 --batch 1 --mapping fragmented --execution graph --cache cold --warmup 10
+  --repeat 61`, median us per layer call, best of two interleaved runs, switch off -> on, four
+  tokens: 2K keys 68.6 -> 66.6; 8K 217 -> 138; 16K 344 -> 228; 40K 744 -> 464; 98K 1,626 -> 1,120;
+  one token: 8K 137 -> 100, 16K 243 -> 180, 40K 505 -> 382, 98K 1,067 -> 896. Serve, MTP3 with INT8
+  KV, one stream, tok/s ABBA (on / off / off / on): 2K 62.7 / 64.1 / 63.3 / 59.3, 17K
+  53.9 / 53.6 / 53.3 / 52.7, 45K 56.5 / 54.2 / 50.7 / 54.5. Both 2K on legs were slower than
+  both off legs. On an 80-SM V100, the one-row tensor-core cap stays at 20 and the CUDA-core
+  cap moves from 41 to 40. Multiple rows can change the tensor-core count on either device.
+  See the [80-SM results](../tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100) for all
+  four batch sizes, including the slower cases.
 - QK takes the Hadamard-rotated query in FP16 (per row, scaled by a power of two so its absmax
   lands in [2^7, 2^8)) against the key codes widened exactly to FP16, summed per 64-group in FP32
   and scaled by the group scale in FP32. PV folds the value scale into the probability,
@@ -354,8 +378,9 @@ against the {0, +1, -2, -1} byte table, and reuses them for every column of the 
 wider T in 8-column launches); each column's 32 activation bytes are reused for the warp's 4 rows
 (`NINFER_SM70_T2_DP4A_ROWS=1|2|4|8`). The int32 chunk sum is converted by riding on the bit pattern
 of 1.5 x 2^23 (one FADD instead of a quarter-rate I2F) and scaled by row x column group scale in
-FP32. A column's result depends only on K, so a verify round reproduces decode bit for bit
-(decode-path KLD at T = 1 and T = 3 identical). Operator, CMP 100-210, random weights against an
+FP32. A column's result depends only on K, so a dp4a verify round reproduces dp4a decode bit for
+bit (decode-path KLD at T = 1 and T = 3 identical). The tensor-core route below sums in a
+different order and does not reproduce these bits. Operator, CMP 100-210, random weights against an
 FP64 oracle (max relative error 1.1e-5), T = 1: 34,816 x 5,120 693 GB/s, 5,120 x 17,408 619,
 12,288 x 5,120 616, vocabulary head 248,320 x 5,120 794 GB/s; T = 2 470-670, T = 4 300-460, T = 8
 130-240 on the large shapes (latency-bound at ~120 registers, 16 warps per SM). Serve (Ternary Bonsai 2.5 27B,
@@ -372,6 +397,26 @@ sides, so only the decode kernel differs, the KLD against the emulated kernel is
 own, not the prefill route's. Decode (T = 1) and verify (T = 3) score identically. A shape outside the kernel's
 contract (rows not whole `kT2Dp4aWarps` x rows blocks, or K not whole 1,024-value warp chunks) stays
 on the emulated kernel (`dp4a_admits`) instead of throwing at launch.
+
+**Ternary verify on the tensor cores (`NINFER_SM70_T2_HMMA`, on by default in an `sm_70` build).**
+`dp4a` is linear in the column count, so an MTP3 round cost about 2.3 plain decode steps.
+`t2_small_t_hmma.cuh` keeps the quantiser's activation codes, parents and epilogues and replaces
+the integer dot with `mma.sync.m8n8k4` FP16 (exact: the codes are small integers). Two bits of a code
+shifted into the sign and exponent field of a half and masked give twice the ternary value, two
+instructions per FP16 pair; the activation codes are written by the quantiser in a plane laid out
+for the MMA's k slots and staged per warp through shared memory (read straight from global memory
+they held the kernel near 260 GB/s, staged it reaches 330-400 on the wide shapes, flat in T). A tile
+is 8 columns, a call of 2-16 columns takes one or two (`kT2HmmaMaxTokens`). Each 64-k group is summed
+exactly in FP32 by the MMA and rescaled in k order, so a column's result depends only on K and the
+shape's k-split, never on T or on the other columns in the launch: every verify width reproduces the
+same per-column bits, but not the `dp4a` kernel's bits (a different summation order of the scaled
+group sums). `hmma_min_cols` picks the narrowest call per shape from the CMP crossover (K of
+6,144 or more from two columns, the 7,168..34,816-row text layers from three, the 248,320-row head
+from six); `NINFER_SM70_T2_HMMA_MIN` overrides it and `NINFER_SM70_T2_HMMA=0` keeps everything on
+`dp4a`. The [80-SM sweep](../tesla-v100.md#ternary-verification-on-an-80-sm-v100) shows a later
+crossover on the long-K shapes at 150 W. The KLD measurements above that sweep are from the CMP.
+`t2_a8_small_t_hmma(T)` is the
+predicate the routing test pins (false at 1 and 17, true at 2, 4, 16).
 
 ### Decode: Qwen3.8-Flash-Next
 

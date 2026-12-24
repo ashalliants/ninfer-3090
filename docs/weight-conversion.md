@@ -124,6 +124,29 @@ source, supplied as `--source dflash=PATH` or `--source dflash2=PATH`. An artifa
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.
 
+### MiniCPM5-15B-A2.5B
+
+Use the official BF16 safetensors directory with its tokenizer and chat template.
+This text-only recipe uses one dense block followed by 27 sparse blocks. Each sparse
+block routes to 16 of 160 experts and adds one ungated shared expert.
+
+```bash
+python -m tools.convert --model /path/to/MiniCPM5-15B-A2.5B \
+  --recipe minicpm5_15b_a2_5b --components text --out minicpm5.ninfer
+```
+
+The recipe stores attention, token embeddings and shared experts in Q8. The output
+head and routed down projections use Q6, dense down uses Q5, and the other FFN
+projections use Q4. The router correction bias stays in FP32. Use plain generation
+on a single device. This recipe does not include a draft model or vision tower.
+
+The sparse decode kernels default to floating-point activations. For experimental
+integer dot products on Volta, set `NINFER_MOE_DP4A_D3=1` for gate/up or
+`NINFER_MOE_DP4A_D4=1` for down before startup. `NINFER_MOE_DP4A=1` enables
+both unless overridden by a stage setting. These process-wide switches change
+activation rounding and can change generated tokens. Leave them unset when
+comparing against the default route.
+
 ### Ternary Bonsai 2 27B
 
 `bonsai2_27b_ternary` ([`ternary.py`](../tools/convert/ternary.py)) builds a Qwen3.8-27B artifact
@@ -458,6 +481,34 @@ The same command takes Unsloth's other quants in that repository, by swapping th
 `UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
 `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
 served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
+
+### Another quant's n-gram volume
+
+A model can read the n-gram volume of another quant of the same model, for example `UD-Q4_K_XL` weights
+with the Q8_0 table. The server takes the row format from the volume's header, but each conversion writes a
+random volume id into the artifact and its volume, so the other quant's volume is refused with
+`n-gram volume does not hold this artifact's table (row count or volume id differ)`. Give a copy of it the id
+of the volume that belongs to your model:
+
+```bash
+# A copy, so the Q8_0 model keeps working with its own volume (21.8 GB)
+cp --reflink=auto out/qwen4_35b_a3b_q8_0.ngram out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram
+# Copy the 16-byte volume id from the Q4 model's own volume. conv=notrunc is required:
+# without it dd cuts the file to 60 bytes
+dd if=out/qwen4_35b_a3b_q4_k_xl.ninfer.ngram of=out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram \
+  bs=1 skip=44 seek=44 count=16 conv=notrunc
+ninfer-serve out/qwen4_35b_a3b_q4_k_xl.ninfer --ngram-volume out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram ...
+```
+
+At startup the server reports `n-gram table: the volume holds the artifact's rows as ggml_q8_0 (the
+artifact's are ggml_iq4_nl)`.
+
+**Only do this between quants of the same model.** The id is what stops a server from reading the wrong table,
+and after this change nothing else checks it beyond the row count and row size. For Unsloth's `UD-Q4_K_XL` and `Q8_0` GGUFs of
+Qwen4-35B-A3B, 20,480 rows sampled across the table on 2026-12-23 were the same rows in the same order,
+quantized differently. The id change was tested on small volumes; the full pairing has not been run on a GPU,
+and its effect on quality and speed has not been measured. The Q8_0 volume takes 21.8 GB of disk against
+11.7 GB for the IQ4_NL one, and `--ngram-ram-mib` holds about half as many rows per MiB.
 
 ### A BF16 n-gram volume for the Q8_0 artifact
 

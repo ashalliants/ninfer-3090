@@ -14,7 +14,7 @@ from .official_recipes import RECIPES
 from .pipeline import convert, discard
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from .qwen3_5 import build_model
-from . import (dsv4, dsv4_engram, dsv4_model, glimmer, inkling2, inkling2_model, nanbeige, nemochonk,
+from . import (dsv4, dsv4_engram, dsv4_model, glimmer, inkling2, inkling2_model, minicpm5, nanbeige, nemochonk,
                qwen4_exp)
 from .recipe import Recipe
 from .sources.gguf import GgufModel
@@ -273,7 +273,7 @@ def main(argv=None):
             }
             if "mtp" in components and "mtp" in paths:
                 companions["mtp"] = sources["mtp"]
-            # Muse Glimmer (Meta's INT4 checkpoint), NemoChonk and Nanbeige have their own adapters; every other
+            # Muse Glimmer (Meta's INT4 checkpoint), NemoChonk, MiniCPM5 and Nanbeige have their own adapters; every other
             # safetensors model is Qwen3.5's.
             if mistral:
                 builder = nemochonk.build_model
@@ -281,6 +281,8 @@ def main(argv=None):
                 builder = glimmer.build_model
             elif (base.config.get("architectures") or [None])[0] == "NanbeigeForCausalLM":
                 builder = nanbeige.build_model
+            elif minicpm5.is_minicpm5(base.config):
+                builder = minicpm5.build_model
             else:
                 builder = build_model
             model = builder(

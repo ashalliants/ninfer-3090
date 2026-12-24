@@ -87,14 +87,14 @@ sparse_moe_sort_eight_descending(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
 // warp-wide top-8 in five merge steps instead of eight dependent reduction rounds. Ranking is a
 // total order over distinct expert ids, so the selected set and its order are the same as the
 // ones any other correct selection produces.
-__device__ __forceinline__ void
-sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
+template <int TopK>
+__device__ __forceinline__ void sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[TopK]) {
 #pragma unroll
     for (int partner = 1; partner < 32; partner <<= 1) {
-        SparseMoeRankedValue merged[kSparseMoeTopK];
+        SparseMoeRankedValue merged[TopK];
 #pragma unroll
-        for (int rank = 0; rank < kSparseMoeTopK; ++rank) {
-            const SparseMoeRankedValue mirror = run[kSparseMoeTopK - 1 - rank];
+        for (int rank = 0; rank < TopK; ++rank) {
+            const SparseMoeRankedValue mirror = run[TopK - 1 - rank];
             SparseMoeRankedValue other;
             other.value  = __shfl_xor_sync(kFullWarpMask, mirror.value, partner);
             other.id     = __shfl_xor_sync(kFullWarpMask, mirror.id, partner);
@@ -109,9 +109,9 @@ sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
         // in #88; the merge that consumes its output never was. `(rank & stride) != 0` is still a
         // plain `continue` because rank and stride are both compile-time after the unroll.
 #pragma unroll
-        for (int stride = kSparseMoeTopK / 2; stride > 0; stride >>= 1) {
+        for (int stride = TopK / 2; stride > 0; stride >>= 1) {
 #pragma unroll
-            for (int rank = 0; rank < kSparseMoeTopK; ++rank) {
+            for (int rank = 0; rank < TopK; ++rank) {
                 if ((rank & stride) != 0) { continue; }
                 const int partner_rank        = rank | stride;
                 const SparseMoeRankedValue a  = merged[rank];
@@ -122,38 +122,130 @@ sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
             }
         }
 #pragma unroll
-        for (int rank = 0; rank < kSparseMoeTopK; ++rank) { run[rank] = merged[rank]; }
+        for (int rank = 0; rank < TopK; ++rank) { run[rank] = merged[rank]; }
     }
 }
 
-__device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores, int* ids,
-                                                            float* alpha, float* shared_scale,
+// One warp's routing parameters (uniform across the warp). `bias` is read only under
+// sigmoid_routing; scores[] holds experts+1 router logits (the last row is the shared-expert
+// score, read only when shared_gated).
+struct SparseMoeRouteParams {
+    int experts;
+    const float* bias;
+    float scale;
+    bool sigmoid_routing;
+    bool shared_gated;
+};
+
+#if defined(NINFER_SM70)
+// One CTA of five warps. Each expert counts the candidates ahead of it, so ties
+// across warps use the same lower-ID rule as the sorted-run selector. The warp
+// reduction stays in rank order, and bias never enters the mixing weights.
+__device__ __forceinline__ void select_sigmoid_top16_160(const float* scores, const float* bias,
+                                                         float scale, int* ids, float* alpha) {
+    __shared__ float ranked[160];
+    __shared__ int selected[16];
+    const int id = threadIdx.x;
+    const float value = sigmoid(scores[id]) + bias[id];
+    ranked[id] = value;
+    __syncthreads();
+    int rank = 0;
+#pragma unroll 16
+    for (int j = 0; j < 160; ++j) {
+        rank += sparse_moe_ranked_better({ranked[j], j}, {value, id});
+    }
+    if (rank < 16) selected[rank] = id;
+    __syncthreads();
+    if (id < 32) {
+        const int expert = id < 16 ? selected[id] : 0;
+        const float s = id < 16 ? sigmoid(scores[expert]) : 0.0f;
+        const float sum = __shfl_sync(kFullWarpMask, warp_reduce_sum(s), 0);
+        if (id < 16) {
+            ids[id] = expert;
+            alpha[id] = scale * s / (sum + 1e-20f);
+        }
+    }
+}
+#endif
+
+// Branch-free descending sort for TopK > 8: the bubble network (compare-exchange every adjacent
+// pair, TopK-1 passes). Slower than the Batcher network kept for eight, but D2 is one warp and the
+// network is data-independent, which is what the measured regression was about (see the eight-sort
+// comment above).
+template <int TopK>
+__device__ __forceinline__ void sparse_moe_sort_descending(SparseMoeRankedValue (&run)[TopK]) {
+    if constexpr (TopK == 8) {
+        sparse_moe_sort_eight_descending(run);
+    } else {
+#pragma unroll
+        for (int pass = 0; pass < TopK - 1; ++pass) {
+#pragma unroll
+            for (int i = 0; i + 1 < TopK - pass; ++i) {
+                const bool ordered = sparse_moe_ranked_better(run[i], run[i + 1]);
+                const SparseMoeRankedValue a = run[i];
+                const SparseMoeRankedValue b = run[i + 1];
+                run[i]                       = ordered ? a : b;
+                run[i + 1]                   = ordered ? b : a;
+            }
+        }
+    }
+}
+
+template <int TopK>
+__device__ __forceinline__ void sparse_moe_select_topk_warp(const float* scores,
+                                                            const SparseMoeRouteParams& route,
+                                                            int* ids, float* alpha,
+                                                            float* shared_scale,
                                                             float* selected_logits) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    SparseMoeRankedValue local[kSparseMoeTopK];
+    SparseMoeRankedValue local[TopK];
 #pragma unroll
-    for (int item = 0; item < kSparseMoeTopK; ++item) {
-        const int id = lane + item * 32;
-        local[item]  = {scores[id], id};
+    for (int item = 0; item < TopK; ++item) {
+        const int id    = lane + item * 32;
+        const bool valid = id < route.experts;
+        float value = valid ? scores[id] : __int_as_float(0xff800000);
+        if (valid && route.sigmoid_routing) { value = sigmoid(value); }
+        if (valid && route.bias != nullptr) { value += route.bias[id]; }
+        local[item] = {value, id};
     }
-    sparse_moe_sort_eight_descending(local);
+    sparse_moe_sort_descending<TopK>(local);
     sparse_moe_merge_ranked_runs(local);
 
     if (lane == 0) {
 #pragma unroll
-        for (int rank = 0; rank < kSparseMoeTopK; ++rank) {
+        for (int rank = 0; rank < TopK; ++rank) {
             ids[rank]             = local[rank].id;
             selected_logits[rank] = local[rank].value;
         }
     }
     __syncwarp();
 
-    float exponential = 0.0f;
-    if (lane < kSparseMoeTopK) { exponential = expf(selected_logits[lane] - selected_logits[0]); }
-    float denominator = warp_reduce_sum(exponential);
-    denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
-    if (lane < kSparseMoeTopK) { alpha[lane] = exponential / denominator; }
-    if (lane == 0) { *shared_scale = sigmoid(scores[kSparseMoeExperts]); }
+    if (route.sigmoid_routing) {
+        // Selection ranked sigmoid(logit)+bias; the weights are the unbiased sigmoids, normalized
+        // and scaled (MiniCPM5/DeepSeek noaux_tc): alpha_i = scale * s_i / (sum s + 1e-20).
+        float s = 0.0f;
+        if (lane < TopK) { s = sigmoid(scores[ids[lane]]); }
+        float denominator = warp_reduce_sum(s);
+        denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+        if (lane < TopK) { alpha[lane] = route.scale * s / (denominator + 1e-20f); }
+    } else {
+        float exponential = 0.0f;
+        if (lane < TopK) { exponential = expf(selected_logits[lane] - selected_logits[0]); }
+        float denominator = warp_reduce_sum(exponential);
+        denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
+        if (lane < TopK) { alpha[lane] = exponential / denominator; }
+    }
+    if (lane == 0) {
+        *shared_scale = route.shared_gated ? sigmoid(scores[route.experts]) : 1.0f;
+    }
+}
+
+__device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores, int* ids,
+                                                            float* alpha, float* shared_scale,
+                                                            float* selected_logits) {
+    sparse_moe_select_topk_warp<8>(
+        scores, SparseMoeRouteParams{kSparseMoeExperts, nullptr, 1.0f, false, true}, ids, alpha,
+        shared_scale, selected_logits);
 }
 
 } // namespace ninfer::ops::detail

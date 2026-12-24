@@ -31,12 +31,8 @@ namespace {
 // SparseMoe is the exact qwen3_6_35b_a3b post-mixer Op. qwen3_6_27b has a dense SwiGLU
 // post-mixer and therefore contributes no second SparseMoe geometry.
 constexpr std::int32_t kHidden         = 2048;
-constexpr std::int32_t kExperts        = 256;
-constexpr std::int32_t kTopK           = 8;
 constexpr std::int32_t kIntermediate   = 512;
 constexpr std::int32_t kExpertGateRows = 2 * kIntermediate;
-constexpr std::int32_t kRoutedGateRows = kExperts * kExpertGateRows;
-constexpr std::int32_t kRoutedDownRows = kExperts * kHidden;
 constexpr std::int32_t kSharedGateRows = 2 * kIntermediate;
 
 // This criterion belongs to the complete A16 SparseMoe compute profile, not to a codec, T, private
@@ -253,14 +249,21 @@ Weight dense_bf16_weight(void* data, std::int32_t rows, std::int32_t columns) {
 }
 
 struct RoutePattern {
-    std::array<int, kTopK> selected;
+    std::array<int, 16> selected;
     int tied_excluded = -1;
 };
 
-constexpr std::array<RoutePattern, 3> kRoutePatterns{{
+constexpr std::size_t kPatternCount = 3;
+using RoutePatterns = std::array<RoutePattern, kPatternCount>;
+constexpr RoutePatterns kQwenRoutes{{
     {{{255, 0, 17, 31, 63, 127, 191, 223}}, -1},
     {{{0, 17, 31, 63, 127, 191, 223, 254}}, 255},
     {{{223, 191, 127, 63, 31, 17, 0, 255}}, -1},
+}};
+constexpr RoutePatterns kMiniRoutes{{
+    {{{159, 0, 17, 31, 63, 127, 100, 50, 2, 5, 11, 34, 52, 77, 99, 121}}, -1},
+    {{{0, 17, 31, 63, 127, 100, 50, 158, 121, 99, 77, 52, 34, 11, 5, 2}}, 159},
+    {{{120, 100, 80, 63, 31, 17, 0, 159, 5, 2, 34, 52, 11, 121, 77, 99}}, -1},
 }};
 
 std::vector<float> make_input(int pattern) {
@@ -269,10 +272,10 @@ std::vector<float> make_input(int pattern) {
     for (int column = 1; column < kHidden; ++column) {
         input[column] = 0.025f + static_cast<float>((column * 7 + pattern * 11) % 19) * 0.002f;
     }
-    for (std::size_t marker = 0; marker < kRoutePatterns.size(); ++marker) {
-        input[kHidden - static_cast<int>(kRoutePatterns.size()) + static_cast<int>(marker)] = 0.0f;
+    for (std::size_t marker = 0; marker < kPatternCount; ++marker) {
+        input[kHidden - static_cast<int>(kPatternCount) + static_cast<int>(marker)] = 0.0f;
     }
-    input[kHidden - static_cast<int>(kRoutePatterns.size()) + pattern] = 1.0f;
+    input[kHidden - static_cast<int>(kPatternCount) + pattern] = 1.0f;
     round_to_bf16(input);
     return input;
 }
@@ -286,33 +289,34 @@ std::vector<float> make_residual(int pattern) {
     return residual;
 }
 
-std::vector<float> make_router() {
-    std::vector<float> router(static_cast<std::size_t>(kExperts + 1) * kHidden);
-    for (int row = 0; row < kExperts + 1; ++row) {
+std::vector<float> make_router(int top_k, int expert_count, const RoutePatterns& routes) {
+    std::vector<float> router(static_cast<std::size_t>(expert_count + 1) * kHidden);
+    for (int row = 0; row < expert_count + 1; ++row) {
         for (int column = 0; column < kHidden; ++column) {
             const int pattern = (column * 13 + 5) % 17 - 8;
             router[static_cast<std::size_t>(row) * kHidden + column] =
                 static_cast<float>(pattern) * 0.001f;
         }
     }
-    for (int expert = 0; expert < kExperts; ++expert) {
+    for (int expert = 0; expert < expert_count; ++expert) {
         router[static_cast<std::size_t>(expert) * kHidden] -= 8.0f;
     }
-    for (std::size_t pattern = 0; pattern < kRoutePatterns.size(); ++pattern) {
+    for (std::size_t pattern = 0; pattern < kPatternCount; ++pattern) {
         const int marker =
-            kHidden - static_cast<int>(kRoutePatterns.size()) + static_cast<int>(pattern);
-        const RoutePattern& route = kRoutePatterns[pattern];
-        for (int rank = 0; rank < kTopK; ++rank) {
+            kHidden - static_cast<int>(kPatternCount) + static_cast<int>(pattern);
+        const RoutePattern& route = routes[pattern];
+        const float boundary = top_k == 8 ? 2.0f : 0.25f;
+        for (int rank = 0; rank < top_k; ++rank) {
             const float score =
-                rank == kTopK - 1 && route.tied_excluded >= 0 ? 2.0f : 4.0f - 0.25f * rank;
+                rank == top_k - 1 && route.tied_excluded >= 0 ? boundary : 4.0f - 0.25f * rank;
             router[static_cast<std::size_t>(route.selected[rank]) * kHidden + marker] +=
                 score + 8.0f;
         }
         if (route.tied_excluded >= 0) {
-            router[static_cast<std::size_t>(route.tied_excluded) * kHidden + marker] += 10.0f;
+            router[static_cast<std::size_t>(route.tied_excluded) * kHidden + marker] += boundary + 8.0f;
         }
     }
-    router[static_cast<std::size_t>(kExperts) * kHidden] += 0.375f;
+    router[static_cast<std::size_t>(expert_count) * kHidden] += 0.375f;
     round_to_bf16(router);
     return router;
 }
@@ -399,34 +403,37 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
                                       const std::vector<HostExpert>& experts,
                                       const quantized_weight::PackedWeight& shared_gate_up,
                                       const quantized_weight::PackedWeight& shared_down,
-                                      const RoutePattern& intended_route) {
+                                      const RoutePattern& intended_route, int top_k, int expert_count,
+                                      bool sigmoid_routing, bool shared_gated) {
     const std::vector<double> x(input.begin(), input.end());
-    std::vector<double> scores(kExperts + 1);
-    parallel_rows(kExperts + 1,
+    std::vector<double> scores(expert_count + 1);
+    parallel_rows(expert_count + 1,
                   [&](std::int32_t row) { scores[row] = dot_fp64(router, row, kHidden, x); });
 
-    std::vector<int> ranked(kExperts);
+    std::vector<int> ranked(expert_count);
     std::iota(ranked.begin(), ranked.end(), 0);
     std::sort(ranked.begin(), ranked.end(), [&](int left, int right) {
         return scores[left] > scores[right] || (scores[left] == scores[right] && left < right);
     });
 
-    std::array<int, kTopK> selected{};
-    std::array<double, kTopK> route_weight{};
+    std::vector<int> selected(top_k);
+    std::vector<double> route_weight(top_k);
     double route_denominator = 0.0;
-    for (int route = 0; route < kTopK; ++route) {
+    for (int route = 0; route < top_k; ++route) {
         selected[route]     = ranked[route];
-        route_weight[route] = std::exp(scores[selected[route]] - scores[selected[0]]);
+        route_weight[route] = sigmoid_routing
+                                  ? 1.0 / (1.0 + std::exp(-scores[selected[route]]))
+                                  : std::exp(scores[selected[route]] - scores[selected[0]]);
         route_denominator += route_weight[route];
     }
-    for (double& weight : route_weight) { weight /= route_denominator; }
-    if (selected != intended_route.selected) {
-        throw std::logic_error("sparse_moe test router did not create its intended ordered top-8");
+    for (double& weight : route_weight) { weight *= (sigmoid_routing ? 1.5 : 1.0) / route_denominator; }
+    if (!std::equal(selected.begin(), selected.end(), intended_route.selected.begin())) {
+        throw std::logic_error("sparse_moe test router did not create its intended expert order");
     }
-    const double shared_scale = 1.0 / (1.0 + std::exp(-scores[kExperts]));
+    const double shared_scale = shared_gated ? 1.0 / (1.0 + std::exp(-scores[expert_count])) : 1.0;
 
-    std::array<std::vector<double>, kTopK> routed_activation;
-    for (int route = 0; route < kTopK; ++route) {
+    std::vector<std::vector<double>> routed_activation(top_k);
+    for (int route = 0; route < top_k; ++route) {
         routed_activation[route].resize(kIntermediate);
         const HostExpert& expert = find_expert(experts, selected[route]);
         parallel_rows(kIntermediate, [&](std::int32_t row) {
@@ -446,7 +453,7 @@ std::vector<double> sparse_moe_oracle(const std::vector<float>& input,
     std::vector<double> output(kHidden);
     parallel_rows(kHidden, [&](std::int32_t row) {
         double value = static_cast<double>(residual[row]);
-        for (int route = 0; route < kTopK; ++route) {
+        for (int route = 0; route < top_k; ++route) {
             const HostExpert& expert = find_expert(experts, selected[route]);
             value += route_weight[route] *
                      dot_fp64(expert.down.dequant, row, kIntermediate, routed_activation[route]);
@@ -464,25 +471,32 @@ struct CodecProfile {
     QType routed_down;
     std::span<const std::int32_t> token_cases;
     bool verify_graph_replay;
+    int top_k = 8;
+    bool sigmoid_routing = false;
+    bool shared_gated    = true;
+
+    int expert_count() const { return top_k == 8 ? 256 : 160; }
+    const RoutePatterns& routes() const { return top_k == 8 ? kQwenRoutes : kMiniRoutes; }
 };
 
 class SparseMoeFixture {
 public:
     explicit SparseMoeFixture(const CodecProfile& profile)
-        : profile_(profile), router_(make_router()), router_bits_(bf16_bits(router_)),
+        : profile_(profile), router_(make_router(profile.top_k, profile.expert_count(), profile.routes())),
+          router_bits_(bf16_bits(router_)),
           device_router_(to_device(router_bits_)),
-          routed_gate_(profile.routed_gate_up, kRoutedGateRows, kHidden),
-          routed_down_(profile.routed_down, kRoutedDownRows, kIntermediate),
+          routed_gate_(profile.routed_gate_up, profile.expert_count() * kExpertGateRows, kHidden),
+          routed_down_(profile.routed_down, profile.expert_count() * kHidden, kIntermediate),
           shared_gate_(QType::Q8_G32_FP16, kSharedGateRows, kHidden),
           shared_down_device_(QType::Q8_G32_FP16, kHidden, kIntermediate) {
-        for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
+        for (int pattern = 0; pattern < static_cast<int>(kPatternCount); ++pattern) {
             inputs_.push_back(make_input(pattern));
             residuals_.push_back(make_residual(pattern));
         }
 
         std::vector<int> expert_ids;
-        for (const RoutePattern& route : kRoutePatterns) {
-            for (int expert : route.selected) {
+        for (const RoutePattern& route : profile.routes()) {
+            for (int expert : std::span(route.selected).first(profile.top_k)) {
                 if (std::find(expert_ids.begin(), expert_ids.end(), expert) == expert_ids.end()) {
                     expert_ids.push_back(expert);
                 }
@@ -511,21 +525,23 @@ public:
         shared_gate_.copy_rows(shared_gate_host_, 0);
         shared_down_device_.copy_rows(shared_down_host_, 0);
 
-        for (int pattern = 0; pattern < static_cast<int>(kRoutePatterns.size()); ++pattern) {
+        for (int pattern = 0; pattern < static_cast<int>(kPatternCount); ++pattern) {
             references_.push_back(sparse_moe_oracle(inputs_[pattern], residuals_[pattern], router_,
                                                     experts_, shared_gate_host_, shared_down_host_,
-                                                    kRoutePatterns[pattern]));
+                                                    profile.routes()[pattern], profile.top_k,
+                                                    profile.expert_count(),
+                                                    profile.sigmoid_routing, profile.shared_gated));
         }
     }
 
     int run(DeviceExecutionView execution, std::int32_t tokens, int first_pattern,
-            bool graph_replay) {
+            bool graph_replay, bool decode_columns = false) {
         const std::string label = std::string(profile_.name) + " T=" + std::to_string(tokens);
         std::vector<float> input(static_cast<std::size_t>(kHidden) * tokens);
         std::vector<float> residual(static_cast<std::size_t>(kHidden) * tokens);
         std::vector<double> reference(static_cast<std::size_t>(kHidden) * tokens);
         for (std::int32_t token = 0; token < tokens; ++token) {
-            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            const int pattern = (first_pattern + token) % static_cast<int>(kPatternCount);
             std::copy(inputs_[pattern].begin(), inputs_[pattern].end(),
                       input.begin() + static_cast<std::size_t>(token) * kHidden);
             std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
@@ -543,17 +559,31 @@ public:
                               cudaMemcpyDeviceToDevice),
                    "seed SparseMoe destination");
 
-        const ops::SparseMoeWeights weights{
-            dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+        ops::SparseMoeWeights weights{
+            dense_bf16_weight(device_router_.p, profile_.expert_count() + int(profile_.shared_gated), kHidden),
             routed_gate_.weight(),
             routed_down_.weight(),
             shared_gate_.weight(),
             shared_down_device_.weight(),
         };
+        weights.shared_gated = profile_.shared_gated;
+        weights.experts = profile_.expert_count();
+        weights.top_k   = profile_.top_k;
+        // Constant selection bias preserves the intended ties and must not enter the weights.
+        auto bias = to_device(std::vector<float>(profile_.expert_count(), 0.25f));
+        if (profile_.sigmoid_routing) {
+            weights.sigmoid_routing = true;
+            weights.routed_scale = 1.5f;
+            weights.router_bias = Tensor(bias.p, DType::FP32, {profile_.expert_count()});
+        }
         Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
         Tensor destination(destination_storage.data(), DType::BF16, {kHidden, tokens});
-        const std::size_t workspace_bytes = ops::sparse_moe_workspace_capacity_bytes(
-            weights.routed_gate_up.qtype, weights.routed_down.qtype, tokens, tokens);
+        const std::size_t workspace_bytes =
+            decode_columns
+                ? ops::sparse_moe_decode_columns_workspace_bytes(weights, tokens)
+                : ops::sparse_moe_workspace_capacity_bytes(weights.routed_gate_up.qtype,
+                                                           weights.routed_down.qtype, weights.top_k,
+                                                           weights.experts, tokens, tokens);
         WorkspaceArena workspace(workspace_bytes);
 
         if (tokens == 1 && profile_.verify_graph_replay) {
@@ -581,8 +611,13 @@ public:
             cuda_check(cudaMemcpyAsync(destination.data, residual_seed.p, destination.bytes(),
                                        cudaMemcpyDeviceToDevice, stream),
                        "capture SparseMoe residual seed");
-            ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination, workspace,
-                            execution.on_stream(stream));
+            if (decode_columns) {
+                ops::sparse_moe_decode_columns(x, weights, destination, {}, workspace,
+                                               execution.on_stream(stream));
+            } else {
+                ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination,
+                                workspace, execution.on_stream(stream));
+            }
             cuda_check(cudaStreamEndCapture(stream, &graph), "end SparseMoe graph capture");
             cuda_check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0),
                        "instantiate SparseMoe graph");
@@ -593,12 +628,31 @@ public:
             cuda_check(cudaGraphDestroy(graph), "destroy SparseMoe graph");
             cuda_check(cudaStreamDestroy(stream), "destroy SparseMoe graph stream");
         } else {
-            ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination, workspace,
-                            execution);
+            if (decode_columns) {
+                ops::sparse_moe_decode_columns(x, weights, destination, {}, workspace, execution);
+            } else {
+                ops::sparse_moe(x, weights, ops::SparseMoeEpilogue::AddResidual, destination,
+                                workspace, execution);
+            }
             cuda_synchronize();
         }
 
         int failures = compare_output(label, destination_storage.values(), reference);
+        if (decode_columns) {
+            // In addition to the FP64 oracle, require identical BF16 rounding to T=1.
+            auto single = to_device(residual_bits);
+            Tensor out(single.p, DType::BF16, {kHidden, tokens});
+            for (int j = 0; j < tokens; ++j) {
+                Tensor column = out.slice(1, j, 1);
+                ops::sparse_moe(x.slice(1, j, 1), weights, ops::SparseMoeEpilogue::AddResidual,
+                                column, workspace, execution);
+            }
+            cuda_synchronize();
+            failures += verify_exact(
+                (label + " independent columns").c_str(),
+                from_device<std::uint16_t>(destination_storage.data(), residual_bits.size()),
+                from_device<std::uint16_t>(single, residual_bits.size()));
+        }
         failures += destination_storage.verify_guards(label);
         failures +=
             verify_exact((label + " input preservation").c_str(),
@@ -655,14 +709,33 @@ int run_profile(DeviceExecutionView execution, const CodecProfile& profile) {
         const std::int32_t tokens = profile.token_cases[index];
         witness =
             std::max(witness, ops::sparse_moe_workspace_capacity_bytes(
-                                  profile.routed_gate_up, profile.routed_down, tokens, tokens));
-        // Decode starts with the exact top-8 boundary tie; multi-token cases cycle the tie,
+                                  profile.routed_gate_up, profile.routed_down, profile.top_k, profile.expert_count(), tokens,
+                                  tokens));
+        // Decode starts with the top-k boundary; multi-token cases cycle the tie,
         // high/low expert ids, and a different ordering of the same experts.
         failures += fixture.run(execution, tokens, index == 0 ? 1 : 0,
-                                profile.verify_graph_replay && index == 1);
+                                profile.verify_graph_replay && (index == 1 || tokens == 5));
     }
+#if defined(NINFER_SM70) && !defined(_WIN32)
+    // Reuse the represented inputs and FP64 oracle with packed gate/up
+    // activations. Exercise a second route ordering under graph replay.
+    if (profile.sigmoid_routing) {
+        constexpr auto key = "NINFER_MOE_DP4A_D3";
+        const char* previous = std::getenv(key);
+        const bool had_value = previous != nullptr;
+        const std::string saved = previous ? previous : "";
+        if (setenv(key, "1", 1) != 0) throw std::runtime_error("could not enable MoE D3 DP4A");
+        failures += fixture.run(execution, 1, 1, false);
+        failures += fixture.run(execution, 1, 0, true);
+        for (int width : {2, 4, 5, 8}) {
+            failures += fixture.run(execution, width, 1, width != 2, true);
+        }
+        if ((had_value ? setenv(key, saved.c_str(), 1) : unsetenv(key)) != 0)
+            throw std::runtime_error("could not restore MoE D3 DP4A setting");
+    }
+#endif
     const std::size_t interval = ops::sparse_moe_workspace_capacity_bytes(
-        profile.routed_gate_up, profile.routed_down, 1, profile.token_cases.back());
+        profile.routed_gate_up, profile.routed_down, profile.top_k, profile.expert_count(), 1, profile.token_cases.back());
     if (interval != witness) {
         std::cerr << profile.name << ": interval workspace capacity missed a route witness\n";
         ++failures;
@@ -682,9 +755,9 @@ int main() {
     // These are public-behavior cases, not route assertions. They exercise decode (T=1), the
     // Small-T supported-domain edges, each profile's first prefill T, the wide-prefill boundary,
     // and one call crossing the 4096-token internal slice without observing any private plan.
-    constexpr std::array<std::int32_t, 6> kQ4Q5Tokens{{1, 2, 46, 47, 768, 4097}};
-    constexpr std::array<std::int32_t, 5> kQ4Q6Tokens{{1, 2, 46, 47, 768}};
-    constexpr std::array<std::int32_t, 5> kQ8Q8Tokens{{1, 2, 19, 20, 768}};
+    constexpr std::array<std::int32_t, 7> kQ4Q5Tokens{{1, 2, 46, 47, 768, 871, 4097}};
+    constexpr std::array<std::int32_t, 6> kQ4Q6Tokens{{1, 2, 46, 47, 768, 871}};
+    constexpr std::array<std::int32_t, 6> kQ8Q8Tokens{{1, 2, 19, 20, 768, 871}};
     const std::array<CodecProfile, 3> profiles{{
         {"sparse_moe q4+q5 a16", QType::Q4_G64_FP16, QType::Q5_G64_FP16, kQ4Q5Tokens, true},
         {"sparse_moe q4+q6 a16", QType::Q4_G64_FP16, QType::Q6_G64_FP16, kQ4Q6Tokens, false},
@@ -696,6 +769,18 @@ int main() {
     const DeviceExecutionView execution = context.execution_view().on_stream(nullptr);
     int failures                        = 0;
     for (const CodecProfile& profile : profiles) { failures += run_profile(execution, profile); }
+#if defined(NINFER_SM70)
+    // Exercise single-token decode and both sides of the top-16 short-window cutoff.
+    constexpr std::array<std::int32_t, 7> decode{1, 1, 2, 3, 4, 5, 6};
+    failures += run_profile(execution, {"sparse_moe top16 decode", QType::Q4_G64_FP16,
+                                        QType::Q6_G64_FP16, decode, true, 16});
+    failures += run_profile(execution, {"sparse_moe top16 sigmoid", QType::Q4_G64_FP16,
+                                        QType::Q6_G64_FP16, decode, true, 16, true});
+#endif
+    constexpr std::array<std::int32_t, 12> ungated{1, 1, 2, 3, 4, 5, 6, 46, 47, 52, 53, 256};
+    failures +=
+        run_profile(execution, {"sparse_moe MiniCPM5 ungated shared expert", QType::Q4_G64_FP16,
+                                QType::Q6_G64_FP16, ungated, true, 16, true, false});
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe correctness\n";
     return failures == 0 ? 0 : 1;
 }

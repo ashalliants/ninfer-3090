@@ -343,6 +343,14 @@ When the VRAM expert cache holds under 95% of the routed experts (Flash-Next) a 
 reads rows from the drive meanwhile (one run read 1,795 blocks, 1.25 s, on a 1,024-token answer); runs above waited
 for it. RTX 3090 NOT RUN.
 
+## Ternary Bonsai 2.5 verification on Volta (2026-12-22)
+
+On an 80-SM Tesla V100 PCIe at 150 W, Ternary Bonsai 2.5 27B with MTP3 and INT8 KV
+served a sorting tutorial at 84.4–88.3 tok/s at 2K (per-run medians) and 73.2–75.4 at 16K.
+Two simultaneous 2K requests reached 82.4–87.0 tok/s aggregate, up from 64.7–65.6 with
+`NINFER_SM70_T2_HMMA=0`. Some narrow operators slowed down, and four of six greedy outputs
+changed between settings. See the [full sweep and serving conditions](tesla-v100.md#ternary-verification-on-an-80-sm-v100).
+
 ## Tesla V100 (`sm_70`): prompt processing ported from volta-revival-35B (2026-12-16)
 
 The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)
@@ -367,6 +375,14 @@ Quality on Qwen4-35B-A3B (the router's Q5_K/Q6_K requant): KL to an FP32-math re
 logprobs) 0.0100 against master's 0.0153; a 190-item task set (GSM8K, AIME25, tool calls) 176/190 against 175/190.
 Returning an edited file is faster too: a copy round now verifies up to 15 copied tokens instead of 7 (every op on the `sm_70` verify path is column-exact to 16; `ninfer_qwen4_exp_ngram_copy_test` passes at 15 with ids identical to plain decoding). Q5_K/Q6_K, router flags (DFlash2 + MTP + n-gram copies), greedy, 1,024 tokens, A B B A: an edited Python file **437-439 tok/s** against 280-297 and an edited shell script **532-537** against 330-344, byte-identical output.
 Details in [tesla-v100.md](tesla-v100.md#qwen4-35b-a3b). RTX 3090 NOT RUN (an RTX 3090 build takes master's code).
+
+## INT8 attention split caps on Volta (2026-12-22)
+
+On an 80-SM V100 PCIe at 150 W, Bonsai 2.5 27B with MTP3 and INT8 KV served one sorting
+tutorial request at a time. The default attention split caps gave 82.5–83.0 tok/s at 2K
+(per-process medians), 70.8–71.4 at 17K and 59.2 at 45K. The largest operator
+gains were at multiple rows. This experiment measured single-stream serving only.
+See the [split sweep and serving comparison](tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100).
 
 ## Qwen3.5-family frontend: follow-up questions resume at the end of the history (2026-12-16, Tesla V100)
 
@@ -2141,8 +2157,14 @@ What this says:
   and K changing inside one request.
 
 Not built for these reasons. The n-gram copy rounds below are the content-triggered version of the
-same idea and already cover one and two lanes; they are DFlash2-only (`--ngram-draft-tokens`
-refuses MTP). A former MTP-only context lookup added nothing, see the draft count section above.
+same idea. The DFlash2 results below cover one and two lanes. On the Qwen3.5 program,
+[copy rounds with MTP](cli.md#n-gram-copy-drafting) require one lane. On a 68-SM CMP 100-210
+with Ternary Bonsai 2.5 27B and MTP3, a 3,000-token file edit rose from 96.9 to 120.9 decode
+tok/s while chat fell from 75.8 to 73.6. Those figures only describe that card and workload.
+On an RTX 3090 (2026-12-24, Windows, 315 W, `--profile tuned --spec mtp`, one request, greedy, thinking off), Qwen3.8-27B
+returning a Python file unchanged (2.4K-token prompt, 1,200 tokens) rose from 150-152 to **406 tok/s** with
+`--ngram-draft-tokens 15`. Code, chat, maths, story and a 10K-token summary, which copy little, were 0.3-0.5% slower, and
+prefill 0.7%. All six texts were the same with and without copies (A B B A, no thermal throttling in the quoted runs).
 
 ### N-gram copy drafting (RTX 3090, Qwen3.8-27B)
 

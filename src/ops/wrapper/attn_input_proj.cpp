@@ -13,6 +13,7 @@
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_plan.h"
 #include "ops/attn_input_proj/q8/q8_attn_input_plan.h"
+#include "ops/attn_input_proj/q8/q8_attn_input_kernels.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/fp8/fp8_format.h"
@@ -160,6 +161,22 @@ std::size_t fp_attention_with_cublas_bytes(std::size_t own, std::int32_t parent_
                              std::max(min_tokens, cublas_prefill_min_tokens(policy)), max_tokens));
 }
 
+// One Linear of the whole parent into a workspace plane [rows, T], whose column segments are the
+// q, k, gate and v rows in that order, then one split kernel. Callers validate
+// their registered form first; the Linear validates the weight and admits the policy (A8).
+void segmented_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
+                             Tensor& k, Tensor& v, LinearPolicy policy,
+                             WorkspaceArena* workspace, cudaStream_t stream) {
+    const std::int32_t cols = x.ne[1];
+    auto scope   = workspace->scope();
+    Tensor plane = workspace->alloc(DType::BF16, {weight.n, cols});
+    linear(x, weight, plane, policy, *workspace, stream);
+    detail::ggml_attn_input_split(
+        static_cast<const __nv_bfloat16*>(plane.data), q.ne[0], k.ne[0], cols,
+        static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+        static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data), stream);
+}
+
 // A GGML block parent (detail::kGgmlAttentionInputShapes): one Linear of the whole parent into a
 // workspace plane [rows, T], whose column segments are the q, k, gate and v rows in that order,
 // then one kernel that splits the plane into the four destinations (detail::ggml_attn_input_split,
@@ -167,9 +184,9 @@ std::size_t fp_attention_with_cublas_bytes(std::size_t own, std::int32_t parent_
 void ggml_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
                         Tensor& v, LinearPolicy policy, WorkspaceArena* workspace,
                         cudaStream_t stream) {
-    const std::int32_t hidden = x.ne[0];
-    const std::int32_t cols   = x.ne[1];
-    const std::int32_t q_rows = q.ne[0];
+    const std::int32_t hidden  = x.ne[0];
+    const std::int32_t cols    = x.ne[1];
+    const std::int32_t q_rows  = q.ne[0];
     const std::int32_t kv_rows = k.ne[0];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
     if (!detail::ggml_attention_input_registered(weight.qtype, q_rows, kv_rows, hidden) ||
@@ -184,13 +201,7 @@ void ggml_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor
     if (workspace == nullptr) {
         throw std::invalid_argument("attn_input_proj: a GGML parent needs caller workspace");
     }
-    auto scope   = workspace->scope();
-    Tensor plane = workspace->alloc(DType::BF16, {weight.n, cols});
-    linear(x, weight, plane, policy, *workspace, stream);
-    detail::ggml_attn_input_split(
-        static_cast<const __nv_bfloat16*>(plane.data), q_rows, kv_rows, cols,
-        static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
-        static_cast<__nv_bfloat16*>(gate.data), static_cast<__nv_bfloat16*>(v.data), stream);
+    segmented_single_parent(x, weight, q, gate, k, v, policy, workspace, stream);
 }
 
 void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
@@ -261,6 +272,32 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
         }
         if (fp_cublas_attention(x, weight, q, gate, k, v, requested, workspace, stream)) return;
         detail::fp8_attn_input_dispatch(x, weight, q, gate, k, v, policy, workspace, stream);
+        return;
+    }
+
+    // MiniCPM5's Q8 parent [8704, 2048] with row counts [4096, 256, 4096, 256].
+    if (weight.qtype == QType::Q8_G32_FP16 && weight.n == 8704 && weight.k == 2048) {
+        constexpr std::int32_t kMiniHidden = 2048;
+        constexpr std::int32_t kMiniQRows  = 4096;
+        constexpr std::int32_t kMiniKvRows = 256;
+        const std::int32_t cols            = x.ne[1];
+        if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+        require_matrix(x, kMiniHidden, cols, "x");
+        require_matrix(q, kMiniQRows, cols, "q");
+        require_matrix(gate, kMiniQRows, cols, "gate");
+        require_matrix(k, kMiniKvRows, cols, "k");
+        require_matrix(v, kMiniKvRows, cols, "v");
+        require_q8_rowsplit(weight, 8704, kMiniHidden, "query/key/gate/value weight");
+#if defined(NINFER_SM70)
+        if (cols <= 8) {
+            detail::q8_attn_input_decode_launch(x, weight, q, gate, k, v, stream);
+            return;
+        }
+#endif
+        if (workspace == nullptr) {
+            throw std::invalid_argument("attn_input_proj: the [8704,2048] Q8 parent needs caller workspace");
+        }
+        segmented_single_parent(x, weight, q, gate, k, v, policy, workspace, stream);
         return;
     }
 
@@ -342,6 +379,18 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
             detail::fp8_attn_input_workspace_capacity_bytes(policy, min_tokens, max_tokens),
             parent_rows, input_rows, policy, min_tokens, max_tokens);
     case QType::Q8_G32_FP16:
+        if (parent_rows == 8704 && input_rows == 2048) {
+#if defined(NINFER_SM70)
+            if (max_tokens == 1) return 0;
+#endif
+            // The segmented route's plane, then the Linear's own scratch above it.
+            WorkspaceLayoutBuilder layout;
+            (void)layout.alloc(DType::BF16, {parent_rows, max_tokens});
+            (void)layout.alloc_bytes(linear_workspace_capacity_bytes(parent_qtype, parent_rows,
+                                                                     input_rows, policy,
+                                                                     min_tokens, max_tokens));
+            return layout.peak_bytes(1);
+        }
         if (parent_rows != 9216 || input_rows != 2048) {
             throw std::invalid_argument("attn_input_proj workspace: unsupported Q8 profile");
         }

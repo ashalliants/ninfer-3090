@@ -570,3 +570,10 @@ add_test(NAME ninfer_qwen3_5_tool_schema_oracle_test
     "PYTHONUTF8=1" "NINFER_TOOL_PROBE=$<TARGET_FILE:ninfer_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
 
+
+ninfer_add_test(ninfer_qwen3_5_minicpm5_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_minicpm5_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)
