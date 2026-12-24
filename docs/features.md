@@ -18,8 +18,8 @@ What NInfer can do, what its server speaks, and what it does not do yet.
   Host budget (`--host-context-mib`) that `--auto-host-cache` can size from the machine's free RAM.
 - `none`, `low`, `medium`, and `xhigh` reasoning effort on Qwen3.8.
 - Concurrent cohorts of one to eight requests.
-- Layer-pipeline execution across several GPUs on Linux, verified on real 2x RTX 3090 and 2x RTX
-  A4000 hardware.
+- Layer-pipeline execution across several GPUs on Linux (preview). It was measured on real 2x RTX 3090 and 2x RTX A4000
+  boxes with an earlier engine, not yet with the current one: [what works](multi-gpu.md#what-works-with-a-split).
 - Per-request prompt grafts: named phantom-KV prefixes injected by token replay or direct KV
   injection, including under MTP and DFlash2 speculation.
 - Per-request LoRA adapters on the dense models, Muse Glimmer 1.5, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next and Qwen4-35B-A3B: PEFT adapters
@@ -111,7 +111,8 @@ a 24 GB card and the server can reuse fast CUDA Graphs instead of rebuilding wor
   on the CPU (`--cpu-verify-misses`, `--prefill-cpu-share`); and `--vision-residency overlay` keeps
   the Vision tower in pinned host memory (see [serving](serving.md)). Other models' weights are
   not offloaded. The pipeline on the current context engine has been verified only with stages
-  sharing one GPU (`--devices 0,0`); distinct GPUs are unverified on this build.
+  sharing one GPU (`--devices 0,0`); distinct GPUs are unverified on this build. Several models and
+  options refuse a split: see [Several GPUs](multi-gpu.md#what-the-server-refuses).
 - Concurrency is fixed at startup and limited to 1-8, or 1-16 for Inkling-2 and for Qwen3.6-35B-A3B
   (mixture-of-experts) when rounds above eight requests decode plain (`--mtp-batch-drafts` ending in 0,
   or no `--spec`); the compact 35B-A3B fits C1-C6 at 4K and

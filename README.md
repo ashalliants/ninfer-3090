@@ -139,7 +139,7 @@ too, with a longer command: [all models](docs/models.md) · [all launcher settin
 - **Long sessions:** cached conversations move to system RAM or disk when the card is full, and can survive a restart.
 - **Vision:** images on Qwen3.8-27B, Qwen3.6-35B-A3B and others, at little or no cost in context.
 - **LoRA adapters**, chosen per request, beside the base model.
-- **Several GPUs** on Linux, for models or contexts too big for one card.
+- **Several GPUs** on Linux (preview), so a 27B's full context fits. [What works](docs/multi-gpu.md).
 
 [Features and limits](docs/features.md) · [HTTP serving](docs/serving.md) · [Command line](docs/cli.md)
 
