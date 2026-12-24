@@ -40,6 +40,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
+# powershell -File (build.bat) hands `a,b` over as one string, not a list.
+if ($Target) { $Target = @($Target -split ',') }
 if (-not $BuildDir) { $BuildDir = Join-Path $RepoRoot 'build-ninja' }
 
 # The packager ships bench\ninfer_bench.exe alongside the CLI and the server, but
