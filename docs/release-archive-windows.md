@@ -45,6 +45,9 @@ For the longest context instead, `set NINFER_SPEC=mtp && .\run.bat qwen38-27b` r
 the full 262,144 tokens shared by two lanes, with a smaller prefill chunk: slower
 decode, more context.
 
+For several users at once, `set NINFER_CONCURRENCY=4 && .\run.bat qwen38-27b`: from three lanes the server drafts with MTP by
+itself, which is faster there, and shares one pool of about 330,000 tokens, up to 131,072 each.
+
 `run.bat qwen38-27b int8` and `run.bat qwen38-27b c8` are the older INT8 profiles — one user at
 65,536 tokens, and eight concurrent users at 8,192 each.
 

@@ -959,6 +959,30 @@ reasons power cap only:
 That is +4.6% aggregate and 2.7 s off each four-session batch. Against the one-context pool of the
 earlier launcher (98.7 tok/s, 68.9 s) the four sessions now finish 21% faster in aggregate.
 
+### Qwen3.8-27B: MTP by default from three lanes (2026-12-24)
+
+With `--max-concurrency` 3 or more (`NINFER_CONCURRENCY`) and no `--spec`, the tuned settings on the RTX 3090 now draft
+with MTP3 instead of DFlash2. One and two lanes keep DFlash2. Total tok/s for all requests together, prompt reading
+included, `ninfer-serve --profile tuned --max-concurrency N` against the same with `--spec dflash2` (the old default):
+
+| lanes | requests | MTP3 (new default) | DFlash2 (old default) | change |
+|---:|---|---:|---:|---:|
+| 4 | short prompts | **248.9** (240-255) | 200.6 (196-209) | +24% |
+| 4 | 6.9K-token prompts, cached | **283.2** (275-291) | 206.6 (203-209) | +37% |
+| 3 | short prompts | **208.8** (194-241) | 179.2 (157-223) | +17% |
+| 3 | 6.9K-token prompts, cached | **233.0** (225-240) | 178.5 (175-185) | +31% |
+
+The shared KV pool is larger too: 328,128 tokens against 72,704 at four lanes, and 337,600 against 133,120 at three.
+
+Windows 11, 315 W limit, one build, runs in the order new, old, old, new; eight bursts per short figure and four per long
+one, 400 tokens an answer, greedy, thinking off; the prompts are code, explanation, maths and a story, or questions about a
+part of `docs/serving.md`. No thermal throttling (peak 75 C). The process held the same 10.7 GiB of system RAM in every
+three-lane run, with 0.9 GiB or 2 GiB of the card free: its pinned host cache, not spilled VRAM.
+
+DFlash2 can still win when every lane rewrites text from its own prompt: four lanes of code edits decoded at 502 tok/s with
+it and 410 with MTP3 in [an earlier test](#per-round-draft-count-at-concurrency-4-measured-not-built-rtx-3090-qwen38-27b).
+`NINFER_SPEC=dflash2` selects it.
+
 ### Qwen3.8-27B: hot embedding rows and a shared KV pool for long agent sessions (2026-11-26)
 
 Two launcher changes, measured on the desktop RTX 3090 (Windows 11, the desktop holding 1.4-1.9 GiB)
@@ -2041,6 +2065,9 @@ and `--embedding-q4` transcode in the materializer and are captured from the fin
 compose with it correctly.
 
 ### Choosing a speculative backend by concurrency (RTX 3090, Qwen3.8-27B)
+
+**Superseded from three lanes:** on mixed work with the tuned settings MTP3 is faster at three and four lanes and
+has been the default there since [2026-12-24](#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24).
 
 **DFlash2 at K=7 is faster than MTP3 wherever it fits, and it stops fitting at C8.** Aggregate
 decode tok/s through the serving route, thinking off, greedy, decode time taken from the server's

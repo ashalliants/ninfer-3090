@@ -141,11 +141,20 @@ void qwen27b() {
            mtp_pool);
     expect_part("27B, two MTP lanes keep one pool", model, kLinux, "--spec mtp --max-concurrency 2",
                 "!--kv-capacity auto");
-    expect_part("27B, four DFlash2 lanes keep one pool", model, kLinux, "--max-concurrency 4",
-                "!--device-state-slots 0");
+    // DFlash2 drafts for one or two lanes, MTP from three.
+    expect("27B, three lanes", model, kLinux, "--max-concurrency 3", mtp_pool + "--spec mtp");
+    expect("27B on Windows, four lanes", model, kWindows, "--max-concurrency 4",
+           mtp_pool + "--spec mtp");
+    expect_part("27B, two lanes", model, kLinux, "--max-concurrency 2", "--spec dflash2");
+    expect_part("27B, copies keep DFlash2", model, kLinux,
+                "--max-concurrency 4 --ngram-draft-tokens 15", "--spec dflash2");
+    expect_part("27B, an adaptive window keeps DFlash2", model, kLinux,
+                "--max-concurrency 4 --adaptive-draft-tokens 3", "--spec dflash2");
+    expect_part("27B, four DFlash2 lanes keep one pool", model, kLinux,
+                "--spec dflash2 --max-concurrency 4", "!--device-state-slots 0");
     expect_part("27B, two DFlash2 lanes copy", model, kLinux, "--max-concurrency 2",
                 "--ngram-draft-tokens 15");
-    expect_part("27B, three do not", model, kLinux, "--max-concurrency 3",
+    expect_part("27B, three do not", model, kLinux, "--spec dflash2 --max-concurrency 3",
                 "!--ngram-draft-tokens 15");
     expect_part("27B, a context of the user's own is not fitted", model, kLinux,
                 "--max-context 65536", "!--fit-context 32768");
@@ -163,7 +172,11 @@ void qwen27b() {
     ArtifactFacts plain = model;
     plain.dflash2       = false;
     expect_part("27B without a DFlash2 drafter", plain, kLinux, "", "--spec mtp");
-    plain.mtp = false;
+    plain         = model;
+    plain.mtp     = false;
+    expect_part("27B without MTP weights, four lanes", plain, kLinux, "--max-concurrency 4",
+                "--spec dflash2");
+    plain.dflash2 = false;
     expect_part("27B without any drafter", plain, kLinux, "", "!--draft-tokens 3");
 
     expect("27B on the V100", model, kV100, "",
