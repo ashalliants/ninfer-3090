@@ -58,18 +58,17 @@ bool lookup_cache(Storage storage) {
 }
 
 // DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
-// attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
+// attention route is Muse Glimmer's BF16 cache. Its KV compaction runs per rank on a split.
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
     using Mode       = SpeculativeOptions::DraftTree;
     const Mode mode  = options.speculative.draft_tree;
     if (mode == Mode::Off) { return false; }
     const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
-                           parameters.model.config().text.glimmer &&
-                           options.devices.size() <= 1 && options.kv_layers.empty() &&
+                           parameters.model.config().text.glimmer && options.kv_layers.empty() &&
                            options.kv_cache == KvCacheStorage::BFloat16;
     if (mode == Mode::On && !supported) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
-                                    "KV cache and one device");
+                                    "KV cache");
     }
     return supported;
 }
@@ -1078,7 +1077,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const std::uint64_t columns = stage_boundary_columns(plan);
         const std::size_t residual =
             static_cast<std::size_t>(columns) * static_cast<std::size_t>(config.hidden_size) * 2U;
-        const std::size_t control = (6U * static_cast<std::size_t>(columns) + 16U) * 4U;
+        // Six int32 control tensors and the I64 verify tree masks (two int32 units an element)
+        // at the widest pass; rank 0 packs the same block.
+        const std::size_t control = (8U * static_cast<std::size_t>(columns) + 16U) * 4U;
         std::size_t widest_features = 0;
         for (std::size_t stage = 1; stage < parameters.text.rank_count; ++stage) {
             widest_features = std::max(widest_features, stage_feature_layer_count(plan, stage));

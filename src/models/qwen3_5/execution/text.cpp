@@ -1635,7 +1635,7 @@ void TextContext::run_stage_layers(std::size_t stage, Tensor& x, Phase ph, Tap& 
 namespace {
 
 // The device tensors layer kernels read that live in rank 0's memory.
-constexpr std::size_t kControlTensors = 6;
+constexpr std::size_t kControlTensors = 7;
 
 // Points a TextContext's active control tensors at stage-local copies for one stage, and puts the
 // originals back after it.
@@ -1743,9 +1743,10 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
     const std::array<const Tensor**, kControlTensors> slots = {
         &active_cache_positions_,        &active_rope_positions_,
         &active_kv_table_rows_,          &active_valid_columns_,
-        &active_linear_state_source_slots_, &active_linear_state_destination_slots_};
+        &active_linear_state_source_slots_, &active_linear_state_destination_slots_,
+        &active_tree_masks_};
     const std::array<const Tensor*, kControlTensors> fallback = {
-        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr};
+        &io_.pos, &io_.rope_pos, &io_.text_kv_table_row, nullptr, nullptr, nullptr, nullptr};
     std::array<const Tensor*, kControlTensors> current{};
     std::array<std::int64_t, kControlTensors> offset{};
     std::int64_t total = 0;
@@ -1756,11 +1757,16 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
             offset[i] = -1;
             continue;
         }
-        if (source->dtype != DType::I32 || !source->is_contiguous()) {
-            throw std::logic_error("a pipeline stage control tensor is not contiguous int32");
+        if ((source->dtype != DType::I32 && source->dtype != DType::I64) ||
+            !source->is_contiguous() || source->bytes() % sizeof(std::int32_t) != 0) {
+            throw std::logic_error(
+                "a pipeline stage control tensor is not a contiguous int32 or int64 tensor");
         }
+        // An int64 tensor (the verify tree masks) starts on an even int32 index, keeping its
+        // accesses 8-byte aligned inside the int32 control block.
+        if (source->dtype == DType::I64) { total = (total + 1) & ~std::int64_t{1}; }
         offset[i] = total;
-        total += source->numel();
+        total += static_cast<std::int64_t>(source->bytes() / sizeof(std::int32_t));
     }
     total                          = std::max<std::int64_t>((total + 3) & ~std::int64_t{3}, 4);
     const std::size_t control_bytes = static_cast<std::size_t>(total) * sizeof(std::int32_t);

@@ -670,6 +670,79 @@ void propose_beside_copies(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
     work.reset();
 }
 
+// The tree round's KV compaction moves each accepted path column's rows into the chain's places,
+// layer by layer. A split keeps the layers on several ranks: rank 0 compacts its own layers from
+// the round's tensors, and the three small int32 control tensors (the path [W,B], the base
+// positions [B] and the table rows [B]) travel to each later rank in the next control-link slot,
+// where that rank compacts the layers whose KV lives on it.
+void compact_tree_kv_staged(DFlashBatchContext& state, const Tensor& path,
+                            const Tensor& base_positions, const Tensor& kv_table_rows,
+                            std::int32_t batch_size) {
+    StageRuntime& runtime    = *state.execution.stages;
+    DeviceContext& device    = state.execution.device;
+    WorkspaceArena& work     = state.execution.work;
+    const std::size_t stages = device.size();
+    const std::int32_t width = path.ne[0];
+    if (runtime.control.size() + 1 != stages || width < 1 || path.ne[1] != batch_size ||
+        base_positions.ne[0] != batch_size || kv_table_rows.ne[0] != batch_size) {
+        throw std::logic_error("a split tree round's compaction inputs do not match the model");
+    }
+    const std::int64_t columns = static_cast<std::int64_t>(width) * batch_size;
+    const std::int64_t units   = columns + 2 * static_cast<std::int64_t>(batch_size);
+    const auto compact_rank    = [&](std::size_t rank, const Tensor& path_view,
+                                     const Tensor& positions, const Tensor& rows,
+                                     cudaStream_t stream) {
+        std::vector<PagedKVBatchLayerView> layers;
+        for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
+            if (state.text_cache.layer_rank(layer) == rank) {
+                layers.push_back(state.text_cache.batch_layer_view(layer));
+            }
+        }
+        if (layers.empty()) { return; }
+        ops::kv_cache_compact_tree(layers, path_view, positions, rows, stream);
+    };
+    compact_rank(0, path, base_positions, kv_table_rows, device.stream);
+
+    const std::uint32_t slot  = runtime.next_slot;
+    const std::uint32_t slots = static_cast<std::uint32_t>(runtime.control.front().slots());
+    runtime.next_slot         = (slot + 1U) % slots;
+    const std::size_t payload_bytes = static_cast<std::size_t>(units) * sizeof(std::int32_t);
+    {
+        auto scope = work.scope();
+        Tensor pack = work.alloc(DType::I32, {static_cast<std::int32_t>(units)});
+        CUDA_CHECK(cudaMemcpyAsync(pack.data, path.data, path.bytes(), cudaMemcpyDeviceToDevice,
+                                   device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(pack.data) + columns,
+                                   base_positions.data, base_positions.bytes(),
+                                   cudaMemcpyDeviceToDevice, device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int32_t*>(pack.data) + columns + batch_size,
+                                   kv_table_rows.data, kv_table_rows.bytes(),
+                                   cudaMemcpyDeviceToDevice, device.stream));
+        for (std::size_t stage = 1; stage < stages; ++stage) {
+            runtime.control[stage - 1].send(pack.data, payload_bytes, slot, device.stream);
+        }
+    }
+    for (std::size_t rank = 1; rank < stages; ++rank) {
+        {
+            ScopedDeviceRank rank_guard(device, rank);
+            ScopedArenaRank arena_guard(work, rank);
+            auto scope = work.scope();
+            Tensor local = work.alloc(DType::I32, {static_cast<std::int32_t>(units)});
+            runtime.control[rank - 1].recv(local.data, payload_bytes, slot, device.stream);
+            Tensor path_view =
+                local.slice(0, 0, static_cast<std::int32_t>(columns)).view({width, batch_size});
+            Tensor positions = local.slice(0, static_cast<std::int32_t>(columns), batch_size);
+            Tensor rows =
+                local.slice(0, static_cast<std::int32_t>(columns) + batch_size, batch_size);
+            compact_rank(rank, path_view, positions, rows, device.stream);
+            // A pass captured into one graph has to join the later rank's stream back into the
+            // capturing stream; eagerly this also orders the pass after the compaction.
+            CUDA_CHECK(cudaEventRecord(device.fence_for_rank(rank), device.stream));
+        }
+        CUDA_CHECK(cudaStreamWaitEvent(device.stream, device.fence_for_rank(rank), 0));
+    }
+}
+
 auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                               DFlashEnvelopes envelopes,
                               ops::CausalAttentionExecutionEnvelope target_envelope,
@@ -852,13 +925,17 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                                 state.execution.device.stream);
                 ops::draft_tree_compact_columns(path, active_lanes, pending_features,
                                                 state.execution.device.stream);
-                std::vector<PagedKVBatchLayerView> layers;
-                layers.reserve(state.text_cache.layers());
-                for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
-                    layers.push_back(state.text_cache.batch_layer_view(layer));
+                if (state.execution.stages == nullptr) {
+                    std::vector<PagedKVBatchLayerView> layers;
+                    layers.reserve(state.text_cache.layers());
+                    for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
+                        layers.push_back(state.text_cache.batch_layer_view(layer));
+                    }
+                    ops::kv_cache_compact_tree(layers, path, frontiers, text_rows,
+                                               state.execution.device.stream);
+                } else {
+                    compact_tree_kv_staged(state, path, frontiers, text_rows, batch_size);
                 }
-                ops::kv_cache_compact_tree(layers, path, frontiers, text_rows,
-                                           state.execution.device.stream);
             }
             target_accept(state.execution, state.continuation_hidden_store, verify);
         }

@@ -310,8 +310,9 @@ Only rows whose acceptance compares drafts with the raw argmax take a tree: gree
 frequency penalty, no token mask. Their verdict at a node depends on the node's prefix alone. A
 sampled row's rejection rule is defined for one proposal per position, so sampled, penalised and
 constrained rows keep the walked chain in the same round. Copy rounds keep the chain too. The tree
-needs Glimmer's BF16 cache geometry for its attention route, and one device for its cache
-compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+needs Glimmer's BF16 cache geometry for its attention route; its cache compaction runs layer by
+layer, per rank on a pipeline split; `--draft-tree on` refuses to start anywhere else, and `off`
+keeps the chain.
 
 Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
 tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The

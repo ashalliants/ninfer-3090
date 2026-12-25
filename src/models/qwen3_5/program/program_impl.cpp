@@ -173,10 +173,11 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
     const StageLinkOptions residual{.slot_bytes   = columns * hidden * sizeof(std::uint16_t),
                                     .slots        = 2,
                                     .force_staged = force_staged};
-    // Six int32 control tensors, plus alignment. Of the six, only the position pair is ever full
-    // width in prefill (cache `columns`, multimodal rope `3 * columns`), so the sum stays inside
-    // `6 * columns`; `run_staged` checks the packed size against this slot regardless.
-    const StageLinkOptions control{.slot_bytes   = (6 * columns + 16) * sizeof(std::int32_t),
+    // Six int32 control tensors plus the I64 verify tree masks, and alignment. Of the int32
+    // tensors only the position pair is ever full width in prefill (cache `columns`, multimodal
+    // rope `3 * columns`), so the sum stays inside `8 * columns`; `run_staged` checks the packed
+    // size against this slot regardless.
+    const StageLinkOptions control{.slot_bytes   = (8 * columns + 16) * sizeof(std::int32_t),
                                    .slots        = 2,
                                    .force_staged = force_staged};
     for (std::size_t stage = 0; stage + 1 < stages; ++stage) {
