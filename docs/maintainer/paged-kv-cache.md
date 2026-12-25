@@ -179,6 +179,10 @@ MTP 的额外 pages 只覆盖每条 active row 在一个 speculative round 中�
 ### 3.5 Host capacity
 
 StateImage、Main KV 和 selected backend KV 共用 startup-fixed pinned `HostContextArena`。
+其 backing 是 `RegisteredHostBuffer`：Linux 上为经 `cudaHostRegister` 注册的私有匿名内存（内核 compaction 会
+跳过被 pin 的匿名页，却会反复尝试迁移 `cudaHostAlloc` 的共享页），注册被拒绝时及 Windows 上退回
+`cudaHostAlloc`。注册内存的 Device 地址与 Host 地址不同：`cudaMemcpy*` 使用 Host 地址，kernel 读取必须经
+`cudaHostGetDevicePointer` 取得地址（`DeviceKVPagePool::describe_from_host` 即如此）。
 `HostKVArena` 在同一 backing 上提供 typed KV allocations；每个 allocation 携带自己的 page layout。
 Host capacity 按实际 packed bytes 和 extent geometry 计费，不扩大 Device capacity 或单 sequence context
 ceiling。输入、请求 ledger 与其他 CPU 数据有各自的生命周期，不计入这个物理 context backing。

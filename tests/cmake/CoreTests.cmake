@@ -132,6 +132,21 @@ ninfer_add_test(ninfer_expert_lfru_test
 ninfer_add_test(ninfer_arena_test        SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_arena.cpp"
   LIBRARIES ninfer_core)
 
+# Standalone: the symbol wrapping that injects refused registrations must not reach any other test. MSVC has no
+# link-time wrapping (and registers nothing), so those cases are compiled out there.
+ninfer_add_test(ninfer_registered_host_buffer_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_registered_host_buffer.cpp"
+  LIBRARIES ninfer_core)
+if(NOT MSVC)
+  target_compile_definitions(ninfer_registered_host_buffer_test PRIVATE NINFER_TEST_LINK_WRAP=1)
+  target_link_options(ninfer_registered_host_buffer_test PRIVATE
+    "LINKER:--wrap=cudaHostAlloc"
+    "LINKER:--wrap=cudaFreeHost"
+    "LINKER:--wrap=cudaHostRegister"
+    "LINKER:--wrap=cudaHostUnregister"
+    "LINKER:--wrap=munmap")
+endif()
+
 ninfer_add_test(ninfer_kv_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache.cpp"
   LIBRARIES ninfer_core)
@@ -160,6 +175,7 @@ set_tests_properties(
   ninfer_device_test
   ninfer_decode_graph_test
   ninfer_arena_test
+  ninfer_registered_host_buffer_test
   ninfer_kv_cache_test
   ninfer_host_context_arena_test
   ninfer_host_arena_model_test

@@ -1036,8 +1036,12 @@ TransferWork DeviceKVPagePool::describe_from_host(HostKVAllocationConstView sour
         throw std::invalid_argument("Paged KV H2D geometry or extent is inconsistent");
     }
     validate_distinct_pages(destination, "Paged KV H2D destination contains duplicate pages");
-    return copy_host_pages<false>(destination, source.data(), RankStreams{}, plane_begin,
-                                  plane_end, &out);
+    // A gather kernel reads the pages, so describe them by device address. Registered memory (RegisteredHostBuffer) has
+    // one of its own; for cudaHostAlloc memory it is the Host address.
+    void* device_source = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&device_source, const_cast<std::byte*>(source.data()), 0));
+    return copy_host_pages<false>(destination, static_cast<const std::byte*>(device_source), RankStreams{},
+                                  plane_begin, plane_end, &out);
 }
 
 std::vector<DeviceKVPageReservation>

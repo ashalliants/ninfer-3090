@@ -21,6 +21,23 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Host context cache in registered private memory (RTX 3090, 2026-12-25)
+
+On Linux the Host context cache moved from `cudaHostAlloc` (shared `/dev/zero` pages) to private anonymous memory
+registered with `cudaHostRegister`. WSL2 (kernel 6.18), 32 GB RAM, driver 621.47, 315 W, no thermal throttling.
+
+- **Start-up.** Pinning 12 GiB inside `ninfer-serve` took 11.0 and 9.6 s against 13.0 and 14.0 s. A probe that only pins
+  took 4.4-5.5 s against 9.5-14.3 s for 12 GiB, and 3.4 s against 6.3-6.9 s for 8 GiB.
+- **Speed: no difference.** Qwen3.8-27B (tuned profile, 65,536 context), two servers a side in new/old/old/new order:
+  prefill of 38,021 tokens 2,485-2,505 tok/s against 2,483-2,498; decode over three prompts 109.0-110.5, 205.4-209.9 and
+  138.4-141.2 tok/s against 109.1-109.4, 204.6-206.8 and 137.9-138.6, same text. Median time to first token over three
+  conversations taking turns: 3.89 and 3.92 s against 3.91 and 3.93 s.
+- **Compaction.** With 4 GiB pinned and the rest of RAM fragmented so that the kernel compacts, pinned shared pages were
+  seen part-way through a migration in five of six runs (9 to 4,838 sightings), pinned private pages in none of six.
+  Failed migrations: 0-28,393/s against 0-4,230/s. Neither slowed a CPU copy out of the pinned memory here.
+- **Not used: `MADV_HUGEPAGE`.** Pinning 12 GiB took 9.7 s, then 2.6 s, with about 1,050 direct-compaction stalls in the
+  first run and no gain in bandwidth.
+
 ## RTX 3090 (`sm_86`): NemoChonk-Nano-95B-A7B (2026-12-22)
 
 Mistral 5 Nano (95.2B, 6.7B active) from Mistral's own MXFP4 weights, unchanged. About 6.1 GB of dense weights

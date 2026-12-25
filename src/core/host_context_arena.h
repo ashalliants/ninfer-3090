@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/arena.h"
+#include "core/registered_host_buffer.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -202,7 +202,7 @@ private:
     [[nodiscard]] Miss classify_miss(std::size_t rounded_bytes) const noexcept;
     void count_failure(Miss miss) noexcept;
 
-    std::optional<PinnedHostBuffer> backing_;
+    std::optional<RegisteredHostBuffer> backing_;
     std::size_t capacity_bytes_      = 0;
     std::size_t minimum_bytes_       = 0;
     std::size_t occupied_bytes_      = 0;

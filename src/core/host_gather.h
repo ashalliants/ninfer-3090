@@ -9,8 +9,9 @@
 
 namespace ninfer {
 
-// One 2D copy for gather_copies: `height` rows of `width` bytes. `source` is page-locked Host memory
-// (cudaHostAlloc, mapped under unified addressing) or Device memory.
+// One 2D copy for gather_copies: `height` rows of `width` bytes. `source` is Device memory or page-locked Host
+// memory, by the address the device reads it at: the Host address for cudaHostAlloc memory (mapped, under unified
+// addressing), cudaHostGetDevicePointer's for registered memory (RegisteredHostBuffer).
 struct GatherCopy {
     void* destination               = nullptr;
     const void* source              = nullptr;
@@ -35,7 +36,7 @@ void gather_copies(std::span<const GatherCopy> descriptors, cudaStream_t stream)
 // forward's own small device-to-host copies behind it; one paced block at about 2 GB/s costs the forward a few ms per
 // 240 MB.
 // Throws std::logic_error unless the page-locked Host memory at `host` (cudaHostAlloc, mapped) has its own address on
-// the device: a GatherCopy carries Host addresses as the kernel reads them.
+// the device: its callers put Host addresses in a GatherCopy unchanged.
 void require_identity_mapped(const void* host);
 
 struct GatherPace {

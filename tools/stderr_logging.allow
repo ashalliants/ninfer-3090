@@ -7,6 +7,7 @@
 2 src/core/device.cu
 4 src/core/evictable_kv_pool.cu
 2 src/core/evictable_weight_pool.cu
+1 src/core/registered_host_buffer.cpp
 1 src/models/dflash2/program.cpp
 2 src/models/qwen4_exp/program/program.cpp
 1 src/ops/linear_attention/gated_delta_net/common.cuh

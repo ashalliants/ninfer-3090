@@ -326,7 +326,8 @@ public:
     // gather_copies, issuing nothing: a restore copies one layer's planes at a time so a pass can
     // start on the first layers while later ones arrive, and runs them as gather kernels because
     // with one copy engine a bulk H2D there holds the pass's own input uploads behind the whole
-    // restore. One-rank pools only.
+    // restore. `source` must be pinned (the Host KV arena is); the descriptors hold its device address.
+    // One-rank pools only.
     TransferWork describe_from_host(HostKVAllocationConstView source,
                                     std::span<const DeviceKVPageHandle> destination,
                                     std::size_t plane_begin, std::size_t plane_end,

@@ -9,6 +9,7 @@ add_library(ninfer_core STATIC
   cyclic_kv_cache.cpp
   host_context_arena.cpp
   host_kv_arena.cpp
+  registered_host_buffer.cpp
   paged_kv_cache.cpp
   linear_attention_state.cpp
   layout.cpp
