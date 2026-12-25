@@ -41,7 +41,7 @@ ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
 |---|---|
 | **Models** | Qwen3.8-27B and Muse Glimmer 1.5 on the current engine; Qwen3.6-27B on the earlier one |
 | **Drafting** | MTP and DFlash2, or none; DFlash2 tree verification with BF16 KV. The draft stays on the first GPU |
-| **KV formats** | `int8` and `rk4v4`. The others are accepted but have not been checked on a split |
+| **KV formats** | `int8` and `rk4v4`; Muse Glimmer's `k8i4`. The others are accepted but have not been checked on a split |
 | **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
 | **Cache** | Prefix reuse, and pausing and replaying a request when KV runs short |
 
@@ -67,6 +67,16 @@ split with drafting on this pair is memory-bound: the default stage split leaves
 device. DFlash2 tree verification also runs on the split with BF16 KV (`--draft-tree on`): a
 165-token prompt decoded at 113.7 tok/s (54 of 120 drafts accepted, 45%) at 3,072 tokens of
 context.
+
+**Muse Glimmer 1.5 with quantized KV on 2 x RTX 3060 12 GB, 2026-12-25 (Linux, `k8i4`, `--devices 0,1`).**
+Glimmer's `k8i4` cache (int8 keys, int4 values; the only quantized cache its D128 attention profile
+takes) runs on the split and cuts KV to 408 bytes a token a layer, 21 KB a token against 52 KB for
+BF16. With `--profile tuned --kv-dtype k8i4 --stage-layers 19,33 --fit-context 16384` 38,912 tokens
+of context fit beside DFlash2 and the overlay vision tower; the default split (20,32) fits 32,768
+tokens. A 165-token prompt at 19,33 decoded at 126.8 tok/s (41 of 66 drafts accepted) and
+prefilled at 400 tok/s. `tools/vision_smoke.py` passes on the split (--stage-layers 20,32, 32,768
+tokens, tuned profile): single-image, two concurrent six-image requests twice, and one follow-up
+image.
 
 ## Measured on two cards (2026-09-21)
 
