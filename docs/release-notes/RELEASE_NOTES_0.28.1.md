@@ -60,7 +60,13 @@ The server keeps recent conversations in system RAM (the Host context cache) so 
 
 ## Verification
 
-To be filled in after the archives are checked.
+Every archive passes its inner and outer checksums, and the notes inside match these.
+
+- **Windows zip** (about 1.3 GB): `ninfer.exe`, `ninfer-serve.exe` and `ninfer_bench.exe` start from an unpacked copy with only Windows on `PATH`. Served on an RTX 3090 with `run.bat`: Qwen3.8-27B answered a chat request, and Glimmer answered one and read the text, shape and colour in a 1280 x 720 test image correctly.
+- **Linux RTX 3090 tarball** (about 480 MB): built and run under WSL2. The same three requests passed on the RTX 3090 with `run.sh`, and the server's conversation cache was in the new private memory. `ldd` shows the same libraries as v0.28.0, and `scripts/check-linux-scripts.sh` passes.
+- **Linux Tesla V100 tarball** (about 380 MB): built and dependency-checked only, **not served on a real V100**. `--version` and `--help` run, `ldd` matches v0.28.0's list, and the server holds sm_70 code only (339 images; the 3090 archive holds sm_86 only, 337).
+- The notes were completed after these checks, so the archives were packaged again and their checksums, versions and start-up checked again. The requests above were not repeated.
+- The full test suite was not run for the release. The pull requests list the tests that ran for each change.
 
 ## What was not measured
 
