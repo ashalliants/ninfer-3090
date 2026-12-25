@@ -71,12 +71,24 @@ context.
 **Muse Glimmer 1.5 with quantized KV on 2 x RTX 3060 12 GB, 2026-12-25 (Linux, `k8i4`, `--devices 0,1`).**
 Glimmer's `k8i4` cache (int8 keys, int4 values; the only quantized cache its D128 attention profile
 takes) runs on the split and cuts KV to 408 bytes a token a layer, 21 KB a token against 52 KB for
-BF16. With `--profile tuned --kv-dtype k8i4 --stage-layers 19,33 --fit-context 16384` 38,912 tokens
-of context fit beside DFlash2 and the overlay vision tower; the default split (20,32) fits 32,768
-tokens. A 165-token prompt at 19,33 decoded at 126.8 tok/s (41 of 66 drafts accepted) and
-prefilled at 400 tok/s. `tools/vision_smoke.py` passes on the split (--stage-layers 20,32, 32,768
-tokens, tuned profile): single-image, two concurrent six-image requests twice, and one follow-up
-image.
+BF16. `--profile tuned --kv-dtype k8i4 --stage-layers 19,33 --fit-context 16384` fits 38,912 tokens
+of context beside DFlash2 and the overlay vision tower; a 165-token prompt at 19,33 decoded at
+126.8 tok/s (41 of 66 drafts accepted) and prefilled at 400 tok/s. `tools/vision_smoke.py` passes on
+the split (--stage-layers 20,32, 32,768 tokens, tuned profile): single-image, two concurrent
+six-image requests twice, and one follow-up image. The layer split decides how much fits:
+
+| `--stage-layers` | Fitted context | GPU 0 / GPU 1 used |
+|---|---|---|
+| (automatic) | fails at the 16,384 fit floor: needs 3.14 GiB beside the weights, 2.42 GiB free on device 0 | |
+| 17,35 | fails: needs 2.45 GiB, 2.69 GiB free on device 1 | |
+| 18,34 | 32,768 | 9,553 / 10,919 MiB |
+| 19,33 | 38,912 | 9,879 / 10,739 MiB |
+| 20,32 | 32,768 | 10,089 / 10,355 MiB |
+| 21,31 | 32,768 | 10,359 / 10,073 MiB |
+
+20,32 holds the same memory on both cards within 266 MiB; 19,33 skews 860 MiB towards GPU 1 and
+fits the most context. The tower is in neither count: with `--vision-residency overlay` it is
+pinned in host memory and only borrows a window for each image.
 
 ## Measured on two cards (2026-09-21)
 
