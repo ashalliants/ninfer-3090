@@ -478,7 +478,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         out.text = text(directory.component("text").config, out.mtp);
         if (out.text.architecture == Architecture::Glimmer) {
             // What the Glimmer path implements (docs/maintainer/glimmer-model.md): text, optionally Vision and DFlash2,
-            // the artifact's own head and table, one device.
+            // the artifact's own head and table.
             if (options.speculative != SpeculativeBackend::None &&
                 options.speculative != SpeculativeBackend::DFlash2) {
                 throw ArtifactError("Muse Glimmer speculates with DFlash2 only");
@@ -488,7 +488,6 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
                 throw ArtifactError("Muse Glimmer keeps its stored head and token table (no --lm-head-q*, "
                                     "--embedding-q* or --hot-embedding-rows)");
             }
-            if (options.ranks > 1) { throw ArtifactError("Muse Glimmer runs on one device"); }
         }
         if (out.text.architecture == Architecture::MiniCPM5) {
             // What the MiniCPM5 path implements: text on one device, plain (non-speculative) rounds.

@@ -39,7 +39,7 @@ ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
 
 | | Checked |
 |---|---|
-| **Models** | Qwen3.8-27B on the current engine; Qwen3.6-27B on the earlier one |
+| **Models** | Qwen3.8-27B and Muse Glimmer 1.5 on the current engine; Qwen3.6-27B on the earlier one |
 | **Drafting** | MTP and DFlash2, or none. The draft stays on the first GPU |
 | **KV formats** | `int8` and `rk4v4`. The others are accepted but have not been checked on a split |
 | **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
@@ -51,11 +51,20 @@ Qwen3.6-35B-A3B is accepted too, with no split result recorded here.
 
 These stop at startup with a message when `--devices` lists more than one stage:
 
-- **Models:** Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling-2-Mini, NemoChonk, Muse Glimmer 1.5, MiniCPM5, Nanbeige and
+- **Models:** Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling-2-Mini, NemoChonk, MiniCPM5, Nanbeige and
   DeepSeek-V4.1-Flash run on one GPU. So does a model file with Hadamard-rotated weights in a later stage.
 - **Drafting:** `--mtp-batch-drafts` and DFlash2 tree verification (`--draft-tree on`).
 - **Other options:** LoRA adapters (`--lora`), lossy prefill, control vectors (GGUF `--graft` files), `--numeric-tripwire` and `--hot-embedding-rows`.
 - **Windows:** two different GPUs. Only a repeated id such as `--devices 0,0` is accepted there.
+
+**Muse Glimmer 1.5 on 2 x RTX 3060 12 GB, 2026-12-25 (Linux, BF16 KV, --devices 0,1).**
+The 21.8 GiB artifact loads: the text weights take 13.9 GiB across the two cards and the vision
+tower stays in pinned host RAM (--vision-residency overlay). Text serves at 8,192 tokens of context
+with --spec none (prefill 392 tok/s, decode 21.5 tok/s on a 157-token prompt), and an image request
+under overlay residency answers correctly at 4,096 tokens. With the tuned profile (DFlash2 on)
+device 0 has 2.44 GiB free beside the weights and --fit-context 2048 resolves 3,072 tokens, so the
+split with drafting on this pair is memory-bound: the default stage split leaves rank 0 the binding
+device. Tree verification stays one-device (see refusals).
 
 ## Measured on two cards (2026-09-21)
 
