@@ -70,8 +70,7 @@ void launch_gather(std::span<const GatherCopy> descriptors, unsigned max_blocks,
     if (descriptors.size() > UINT32_MAX) { throw std::overflow_error("too many gather copies"); }
     void* mapped = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(&mapped, const_cast<GatherCopy*>(descriptors.data()), 0));
-    // Descriptors carry Host addresses as the kernel reads them, which holds under unified
-    // addressing; the descriptor buffer is allocated the same way as every Host source.
+    // The descriptor buffer is cudaHostAlloc memory, which unified addressing maps at its Host address.
     if (mapped != static_cast<const void*>(descriptors.data())) {
         throw std::logic_error("pinned Host memory is not identity-mapped on this device");
     }
