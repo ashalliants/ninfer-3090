@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <string>
 #endif
 
 namespace ninfer {
@@ -28,27 +27,35 @@ RegisteredHostBuffer::~RegisteredHostBuffer() = default;
 namespace {
 
 void report(std::size_t bytes, const char* what, const char* error) noexcept {
-    std::fprintf(stderr, "ninfer: registering %zu bytes of host memory: %s: %s\n", bytes, what, error);
+    std::fprintf(stderr, "ninfer: registered host memory (%zu bytes): %s: %s\n", bytes, what, error);
 }
 
-// Maps and registers `bytes` (whole pages). Null, with nothing left mapped or pending, when a step is refused;
-// `refusal` then says which.
-void* map_registered(std::size_t bytes, std::string& refusal) {
+// An earlier call's pending error can be returned by the next runtime call, and so be taken for a refusal by it.
+// Clear and report it, as PinnedHostBuffer does.
+void clear_pending(std::size_t bytes) noexcept {
+    if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess) {
+        report(bytes, "cleared an unretrieved earlier CUDA error", cudaGetErrorName(pending));
+    }
+}
+
+// Maps and registers `bytes` (whole pages). Null, with nothing left mapped or pending, when a step is refused.
+// Nothing here throws, so no refusal can leave the mapping behind.
+void* map_registered(std::size_t bytes) noexcept {
     void* mapping = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) {
-        refusal = std::string("mmap: ") + std::strerror(errno);
+        report(bytes, "mmap refused, using cudaHostAlloc", std::strerror(errno));
         return nullptr;
     }
     // MADV_DONTFORK: after a fork, copy-on-write could move this process off the pages the device has pinned, and
     // the two would read different memory. No MADV_HUGEPAGE: building huge pages makes the kernel compact memory
     // while the buffer is being pinned.
     if (madvise(mapping, bytes, MADV_DONTFORK) != 0) {
-        refusal = std::string("madvise: ") + std::strerror(errno);
+        report(bytes, "madvise refused, using cudaHostAlloc", std::strerror(errno));
     } else {
         // Portable and mapped for the reasons in PinnedHostBuffer.
         const cudaError_t error = cudaHostRegister(mapping, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
         if (error == cudaSuccess) { return mapping; }
-        refusal = std::string("cudaHostRegister: ") + cudaGetErrorName(error);
+        report(bytes, "cudaHostRegister refused, using cudaHostAlloc", cudaGetErrorName(error));
         // Not left pending: if the device is really gone, the cudaHostAlloc that follows says so.
         (void)cudaGetLastError();
     }
@@ -59,24 +66,19 @@ void* map_registered(std::size_t bytes, std::string& refusal) {
 } // namespace
 
 RegisteredHostBuffer::RegisteredHostBuffer(std::size_t size_bytes) : size_(size_bytes) {
-    // An earlier call's pending error could be returned by cudaHostRegister. Clear and report it, as
-    // PinnedHostBuffer does.
-    if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess) {
-        report(size_bytes, "cleared an unretrieved earlier CUDA error", cudaGetErrorName(pending));
-    }
+    clear_pending(size_bytes);
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     if (size_bytes != 0 && size_bytes <= std::numeric_limits<std::size_t>::max() - (page - 1)) {
-        std::string refusal;
         mapping_bytes_ = (size_bytes + page - 1) / page * page;
-        mapping_       = map_registered(mapping_bytes_, refusal);
+        mapping_       = map_registered(mapping_bytes_);
         if (mapping_ != nullptr) { return; }
-        report(size_bytes, "refused, using cudaHostAlloc", refusal.c_str());
     }
     fallback_.emplace(size_bytes);
 }
 
 RegisteredHostBuffer::~RegisteredHostBuffer() {
     if (mapping_ == nullptr) { return; }
+    clear_pending(size_);
     const cudaError_t error = cudaHostUnregister(mapping_);
     if (error == cudaSuccess) {
         (void)munmap(mapping_, mapping_bytes_);

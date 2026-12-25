@@ -47,6 +47,8 @@ struct Calls {
 };
 Calls calls;
 bool refuse_register = false, refuse_host_alloc = false, refuse_unregister = false;
+// A runtime call may return an earlier asynchronous error; makes cudaHostUnregister do so whenever one is pending.
+bool return_pending_from_unregister = false;
 
 } // namespace
 
@@ -81,6 +83,7 @@ cudaError_t CUDARTAPI __wrap_cudaHostRegister(void* pointer, std::size_t bytes, 
 
 cudaError_t CUDARTAPI __wrap_cudaHostUnregister(void* pointer) {
     if (refuse_unregister) { return cudaErrorUnknown; }
+    if (return_pending_from_unregister && cudaPeekAtLastError() != cudaSuccess) { return cudaGetLastError(); }
     const auto status = __real_cudaHostUnregister(pointer);
     calls.unregisters += status == cudaSuccess;
     return status;
@@ -139,13 +142,27 @@ void round_trip(ninfer::DeviceContext& device, RegisteredHostBuffer& host, const
     expect(std::memcmp(bytes, want.data(), want.size()) == 0, label + ": the device wrote other bytes");
 }
 
-void test_round_trip(ninfer::DeviceContext& device) {
-    RegisteredHostBuffer buffer(kBytes);
+// Whether this system lets CUDA register anonymous memory at all, asked without RegisteredHostBuffer: where it does,
+// the buffer must register; where it does not, falling back is the right behavior and only that is checked.
+bool system_registers() {
 #ifdef _WIN32
-    expect(!buffer.registered(), "Windows must keep cudaHostAlloc");
+    return false; // RegisteredHostBuffer never registers there
 #else
-    expect(buffer.registered(), "the memory was not registered");
+    const std::size_t bytes = std::size_t{4} << 20;
+    void* probe = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (probe == MAP_FAILED) { return false; }
+    const bool registers = cudaHostRegister(probe, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
+    if (registers) { CUDA_CHECK(cudaHostUnregister(probe)); }
+    (void)cudaGetLastError();
+    (void)munmap(probe, bytes);
+    return registers;
 #endif
+}
+
+void test_round_trip(ninfer::DeviceContext& device, bool registers) {
+    RegisteredHostBuffer buffer(kBytes);
+    expect(buffer.registered() == registers,
+           registers ? "the memory was not registered" : "memory was registered where the system refuses it");
     expect(buffer.size() == kBytes, "wrong size");
     round_trip(device, buffer, "registered memory");
 }
@@ -214,6 +231,20 @@ void test_an_earlier_error_does_not_refuse_the_registration() {
            "an earlier call's error refused the registration or was left pending");
 }
 
+void test_an_earlier_error_does_not_refuse_the_release() {
+    calls         = {};
+    void* address = nullptr;
+    {
+        RegisteredHostBuffer buffer(kBytes);
+        address    = buffer.data();
+        void* none = nullptr;
+        (void)cudaHostGetDevicePointer(&none, &failures, 0); // not pinned: fails and stays pending
+        return_pending_from_unregister = true;
+    }
+    return_pending_from_unregister = false;
+    expect(calls.unregisters == 1 && calls.unmapped == address, "an earlier call's error leaked the registered memory");
+}
+
 void test_a_refused_registration_falls_back(ninfer::DeviceContext& device) {
     calls           = {};
     refuse_register = true;
@@ -272,17 +303,25 @@ int main() {
     }
     try {
         ninfer::DeviceContext device(0);
-        test_round_trip(device);
-#ifndef _WIN32
-        test_the_context_arena_is_private_memory();
-        test_a_child_process_does_not_inherit_the_pages();
-#endif
+        const bool registers = system_registers();
+        test_round_trip(device, registers);
 #ifdef NINFER_TEST_LINK_WRAP
-        test_release();
-        test_an_earlier_error_does_not_refuse_the_registration();
         test_a_refused_registration_falls_back(device);
         test_both_routes_refused();
-        test_a_refused_unregister_keeps_the_mapping();
+#endif
+#ifndef _WIN32
+        if (registers) {
+            test_the_context_arena_is_private_memory();
+            test_a_child_process_does_not_inherit_the_pages();
+#ifdef NINFER_TEST_LINK_WRAP
+            test_release();
+            test_an_earlier_error_does_not_refuse_the_registration();
+            test_an_earlier_error_does_not_refuse_the_release();
+            test_a_refused_unregister_keeps_the_mapping();
+#endif
+        } else {
+            std::cout << "NOTE: cudaHostRegister is refused here; checked the cudaHostAlloc fallback only\n";
+        }
 #endif
     } catch (const std::exception& error) {
         std::cerr << "registered host buffer test failed: " << error.what() << '\n';
