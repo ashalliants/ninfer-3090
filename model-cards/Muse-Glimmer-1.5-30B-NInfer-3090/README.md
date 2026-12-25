@@ -58,7 +58,7 @@ quantized. The text weights are not re-rounded (below).
 
 | File | Size | Use it for |
 |---|---:|---|
-| **`glimmer15-vision.ninfer`** | 21.83 GiB | Text and images. Needs a build newer than v0.28.0 for images; v0.28.0 serves it as text only |
+| **`glimmer15-vision.ninfer`** | 21.83 GiB | Text and images. Needs v0.28.1 or newer for images; v0.28.0 serves it as text only |
 | `glimmer15.ninfer` | 18.25 GiB | Text only: the same text model and drafter, byte for byte |
 
 ## Artifact
