@@ -1,4 +1,4 @@
-// sm_70 opt-in (NINFER_SM70_TENSOR_CORES=1): hyper_connection_mix's composed profile at prefill widths on the FP16
+// sm_70 (NINFER_SM70_TENSOR_CORES=0 turns it off): hyper_connection_mix's composed profile at prefill widths on the FP16
 // tensor cores. It replaces the norm, two Linear calls (each converting its BF16 weight and its activations to FP16
 // and finishing an FP32 result in separate kernels), the gates and the collapse with four launches, each operand
 // converted to FP16 once:

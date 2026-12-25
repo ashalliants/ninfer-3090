@@ -94,9 +94,9 @@ The downloader writes into `models/` beside these files, which is where the laun
 - **Overrides.** `NINFER_SERVER`, `NINFER_MODEL_DIR`, `NINFER_MODEL`, `NINFER_HOST`, `NINFER_PORT`, `NINFER_API_KEY`,
   `NINFER_CONTEXT`, `NINFER_SPEC` and the rest of `run.sh`'s variables win over what `run-v100.sh` picks. `NINFER_PRINT_SETTINGS=on`
   prints the settings a model gets; `docs/maintainer/launcher-profiles.md` in the repository ("The V100") has the measurements.
-- **Limits.** Flash-Next and Qwen4-35B-A3B serve one request at a time by default (`NINFER_CONCURRENCY=N`: up to eight; at most two were measured on these builds); Inkling-2-Mini batches up to eight. With
-  `NINFER_SM70_TENSOR_CORES=1` (the Flash-Next default) prefill output is close to, not bit for bit, the plain
-  server's; set it to `0` for identical output at slower prefill.
+- **Limits.** Flash-Next and Qwen4-35B-A3B serve one request at a time by default (`NINFER_CONCURRENCY=N`: up to eight; at most two were measured on these builds); Inkling-2-Mini batches up to eight. Prefill
+  runs on the FP16 tensor cores, close to but not bit for bit the emulated kernels' output;
+  `NINFER_SM70_TENSOR_CORES=0` returns to those, at slower prefill.
 
 ## Full documentation
 

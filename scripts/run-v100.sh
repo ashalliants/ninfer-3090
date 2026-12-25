@@ -30,12 +30,8 @@
 #     and still fails loudly if the pin itself fails). To lift the limit for good, as root:
 #       printf '%s - memlock unlimited\n' "$USER" > /etc/security/limits.d/90-ninfer-memlock.conf
 #     then log in again;
-#   - Flash-Next runs prefill's BF16 and GGML linears and prompt attention on the FP16 tensor cores
-#     (NINFER_SM70_TENSOR_CORES=1; =0 turns it off): a 3.9K-token prompt 6.9 -> 6.0 s, close to but
-#     not bit for bit the plain server's output (docs/maintainer/volta-port.md "Flash-Next: the
-#     tensor-core route");
-#   - Qwen4-35B-A3B gets the same three: the tensor cores, the on-disk context store, and the memory-lock limit for
-#     its ~32 GiB of pinned experts;
+#   - Qwen4-35B-A3B gets the same two: the on-disk context store, and the memory-lock limit for its ~32 GiB of
+#     pinned experts;
 #   - checks before starting: the card is a V100 (a warning otherwise), no other process is on it
 #     (a warning: the server sizes itself to the free memory), and the power limit (the card's
 #     default is 250 W; a lower cap slows decode, which is clock-bound on Volta).
@@ -89,9 +85,6 @@ esac
 # The qwen4exp models (Flash-Next and Qwen4-35B-A3B) pin their experts in host RAM and keep a context
 # cache there; the steps below are theirs.
 if [[ -n "${v100_pinned_title:-}" ]]; then
-  # Prefill's BF16 and GGML linears (cuBLAS) and prompt attention (native m8n8k4) on the FP16 tensor cores instead of
-  # emulated Ampere MMA: a 3.9K-token prompt 6.9 -> 6.0 s, more accurate per op, not bit for bit the same output.
-  export NINFER_SM70_TENSOR_CORES="${NINFER_SM70_TENSOR_CORES:-1}"
   # The context cache is kept on disk as well as in RAM, so a restart does not make every
   # conversation prefill again from scratch (a 112K-token prompt is ~5 minutes on this card).
   # Each build gets its own directory, created here; NINFER_CONTEXT_STORE=off keeps the cache in

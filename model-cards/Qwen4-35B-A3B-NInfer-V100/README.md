@@ -200,7 +200,7 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
 - **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
-  `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+  FP16 tensor cores on, the default); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
   Builds whose experts all fit in VRAM prefill faster with the prompt kernels ported from
   [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (2026-12-16, 200 W, A B B A): a Q5_K/Q6_K-expert
   requant of this build (`tools/convert/requant_experts.py`) **4,821 tok/s** at 37.6K and 4,738 at 72.8K, against

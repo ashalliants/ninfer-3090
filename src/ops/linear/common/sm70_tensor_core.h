@@ -2,8 +2,8 @@
 // sm_70 prefill route: a linear on the FP16 tensor cores (cuBLAS HMMA, FP32 accumulation).
 //
 // Volta's tensor cores take FP16 only; the default prefill kernels there run Ampere's BF16 and int8
-// MMA under emulation. With NINFER_SM70_TENSOR_CORES=1, BF16 and GGML linears that
-// sm70_tensor_core_admits are computed instead as
+// MMA under emulation. In an sm_70 build, BF16 and GGML linears that sm70_tensor_core_admits are
+// computed instead as
 //
 //   out[t][m] = BF16( (sum_k W16[m][k] X16[t][k]) * 2^-e_m * 2^-e_t  [+ out[t][m]] )
 //
@@ -12,7 +12,8 @@
 // 11), and the sum is cuBLAS's FP32 tensor-op GEMM. A BF16 weight converts exactly; a GGML block
 // value (code x scale) rounds once to FP16. Against the default routes this drops the integer
 // routes' Q8_1 activation cast (an error ~2x the BF16 output rounding) and changes FP32 summation
-// order, so the output is close but not bit-identical: the route is off unless the variable is set.
+// order, so the output is close but not bit-identical. NINFER_SM70_TENSOR_CORES=0 restores the
+// default routes (A/B runs).
 //
 // Every buffer, cuBLAS's own workspace included, comes from the call's WorkspaceArena (so two
 // streams' calls never share scratch): linear_workspace_capacity_bytes and its LinearAdd and GGML
@@ -42,7 +43,9 @@ inline constexpr int kSm70TensorCoreMaxSliceTokens = 8192;
 // which two streams would share).
 inline constexpr std::size_t kSm70CublasWorkspaceBytes = std::size_t{4} << 20;
 
-// NINFER_SM70_TENSOR_CORES=1 in an sm_70 build (read once).
+// Whether this build's card takes the FP16 tensor-core routes: every sm_70 build, unless
+// NINFER_SM70_TENSOR_CORES=0 (read once). The one switch for all of them: the linears here, attention
+// and index scores (qsa), the hyper-connection mix, FP32 projections and the chunked GDN recurrence.
 bool sm70_tensor_cores_enabled() noexcept;
 
 // Whether a call of `tokens` tokens on a [rows, k] weight takes the route (ignoring the arena).

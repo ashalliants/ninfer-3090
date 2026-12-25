@@ -37,7 +37,7 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
                   const Weight& up, std::int32_t streams, std::int32_t rank, float eps, Tensor& x,
                   Tensor* inject, void* partials, cudaStream_t stream);
 
-// sm_70 with NINFER_SM70_TENSOR_CORES=1 (hyper_connection_mix_sm70.cu): the composed profile past the fused route's
+// sm_70 with the tensor cores on, the default (hyper_connection_mix_sm70.cu): the composed profile past the fused route's
 // columns on the FP16 tensor cores (stats, a per-stream down GEMM, the gates and an up GEMM with the collapse fused).
 // Serves 4 streams, hidden a multiple of 32 up to 6144, rank a multiple of 16 up to 256, BF16 contiguous unpadded
 // 16-byte aligned weights, a 16-byte aligned norm weight and more than kHcMixFusedMaxColumns columns.

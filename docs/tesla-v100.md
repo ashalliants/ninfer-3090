@@ -156,7 +156,7 @@ These are the model defaults it sets:
 | Setting | Model | Effect on the V100 |
 |---|---|---|
 | `NINFER_CONTEXT=262144` | Flash-Next | Serves the full context. The KV cache starts at 496 MiB and takes VRAM from the expert cache only as a conversation grows, up to 3.6 GiB at 256K tokens |
-| `NINFER_SM70_TENSOR_CORES=1` | Flash-Next | Prefill linears and prompt attention run on the FP16 tensor cores: a 3.9K-token prompt goes from 6.9 to 6.0 s. Output is close to the plain server's but not bit for bit |
+| `NINFER_SM70_TENSOR_CORES=0` | every model | Returns prefill's linears, prompt attention and GDN recurrence to the emulated kernels instead of the default FP16 tensor-core routes: a 3.9K-token Flash-Next prompt takes 6.9 instead of 6.0 s, and an 8K-token Qwen3.8-27B prompt prefills at 1,063-1,077 instead of 1,129-1,145 tok/s (an NVFP4 QAD build). Close to the default output, not bit for bit |
 | `NINFER_PREFILL_CPU_ALL_COLUMNS=1024`, `NINFER_PREFILL_CPU_MAX_COLUMNS=64`, `NINFER_PREFILL_CPU_SHARE=0.5` | Flash-Next | The CPU computes prefill experts that are not cached on the GPU and used by only a few tokens, instead of copying them over the link. Same output |
 | `NINFER_NGRAM_RAM_MIB=auto` | Flash-Next | Keeps about half the n-gram table (13 GiB on a 59 GiB host) in RAM after the experts and context cache are sized, which halves a prompt's disk reads |
 | `NINFER_MTP_STAGED_DRAFTS=on` | Flash-Next | Drafts one token at a time and stops when no further draft could be accepted: up to +3.6% decode (story, Chinese, French; code unchanged), same output |
@@ -188,7 +188,8 @@ These are the model defaults it sets:
 | `NINFER_SM70_VERIFY_PROMPT_ATTN=1` | 35B-A3B | Lets a DFlash or MTP verify of 6-16 columns take the FA2 prompt attention kernel at short contexts (its RTX 3090 limits, up to 288-1,024 keys) instead of the default small-T routes; the prompt kernel is emulated `mma.sync` on Volta: DFlash K7 structured JSON 293 instead of 319 tok/s |
 | `NINFER_SM70_Q6_35_STREAM=0` | 35B-A3B | Runs the Q6 output head of a 2-32-column call (an MTP3 verify) on the emulated `mma.sync` sliced-K kernels and the one-token call on the A16 GEMV, instead of the default streaming GEMV (int8-activation `dp4a` passes of eight under `--verify-a8`): 4.1 instead of 0.5 ms per MTP3 verify |
 
-One default comes from the build rather than the launcher: in an `sm_70` build `--prefill-cublas` is
+Two defaults come from the build rather than the launcher. The FP16 tensor-core prefill routes are on
+for every model (`NINFER_SM70_TENSOR_CORES=0` turns them off). And in an `sm_70` build `--prefill-cublas` is
 on, so the 27B's wide prefill GEMMs run on the tensor cores through cuBLAS instead of emulated integer
 kernels. For Inkling-2-Mini it moves the tensor-core prefill's loop controllers and router to cuBLAS
 SGEMM (FP32) and each chunk's busiest experts (512 or more routed positions) to FP16 cuBLAS GEMMs on
@@ -1316,7 +1317,7 @@ and `auto` holds only 36% of the table beside its 32 GiB expert pin. Its launche
 With a BF16 n-gram volume ([weight conversion](weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact))
 the same RAM holds under half the share of the table; those prefill times are for the Q8_0 volume.
 
-Without `NINFER_SM70_TENSOR_CORES=1` (a bare `ninfer-serve`, which does not set it) the same prompts
+With the tensor cores off (`NINFER_SM70_TENSOR_CORES=0`) the same prompts
 prefill at 1.29-1.40k tok/s on the Q5_K/Q6_K build, against 2.19-2.40k with it.
 
 **DFlash2** (`--spec dflash2 --draft-model DIR --draft-tokens 7`, RadixArk's drafter, which
@@ -1478,9 +1479,9 @@ On the combined MiniCPM5 series, [`--ngram-draft-tokens 7`](performance/measurem
 
 - **Linux only, prebuilt or from source.** The release archive is `ninfer-v100-linux-x64-<version>.tar.gz`; `scripts/v100_build.sh` builds the same thing from a checkout.
 - **Linux only on the V100.** It was tested on Ubuntu 24.04 with CUDA 12.9 (a 16-thread host).
-- **Not bit-identical with tensor cores on.** With `NINFER_SM70_TENSOR_CORES=1` (the Flash-Next
-  default), prefill output is close to the plain server's but not bit for bit. Set it to 0 to get
-  identical output at slower prefill.
+- **Tensor cores change prefill's rounding.** Prefill runs on the V100's FP16 tensor cores, for every
+  model. Its output is close to the emulated kernels' but not bit for bit;
+  `NINFER_SM70_TENSOR_CORES=0` returns to those, at slower prefill.
 - **Ampere instructions are emulated.** `cp.async`, `ldmatrix` and BF16/INT8 `mma` are emulated on
   Volta. Paths that have not been moved to cuBLAS, to the V100's FP16 tensor cores, or to a
   CUDA-core kernel run correctly but slowly; these are mainly prompt tails under 129 tokens for the

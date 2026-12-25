@@ -560,7 +560,7 @@ bool sm70_tensor_cores_enabled() noexcept {
 #if defined(NINFER_SM70)
     static const bool on = [] {
         const char* v = std::getenv("NINFER_SM70_TENSOR_CORES");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || std::strcmp(v, "0") != 0;
     }();
     return on;
 #else

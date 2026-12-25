@@ -20,14 +20,15 @@ ninfer_add_op_test(ninfer_linear_q8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
-# sm_70: the same four group formats with NINFER_SM70_TENSOR_CORES=1, where their A16 calls of 64+
-# tokens take the FP16 tensor-core route (ops/linear/common/rowsplit_tensor_core_sm70.h).
+# sm_70: the four group formats' A16 calls of 64+ tokens take the FP16 tensor-core route
+# (ops/linear/common/rowsplit_tensor_core_sm70.h) in the tests above. NINFER_SM70_TENSOR_CORES=0 reruns
+# them on the emulated kernels, which still serve a call whose workspace is short of the staging.
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   foreach(format q4 q5 q6 q8)
-    ninfer_add_test_variant(ninfer_linear_${format}_a16_tensor_cores_test
+    ninfer_add_test_variant(ninfer_linear_${format}_a16_emulated_test
       ninfer_linear_${format}_a16_test)
-    set_tests_properties(ninfer_linear_${format}_a16_tensor_cores_test PROPERTIES
-      ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+    set_tests_properties(ninfer_linear_${format}_a16_emulated_test PROPERTIES
+      ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
   endforeach()
   # The int8-activation streaming GEMV (EngineOptions::verify_a8, ops/linear/common/stream_dp4a.cuh)
   # forced on: the A16 suites at its allowance (tests/ops/op_tester.h, with_stream_a8_allowance).
@@ -79,6 +80,11 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
 ninfer_add_op_test(ninfer_linear_ggml_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml.cpp"
   LIBRARIES ninfer_ops)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_test_variant(ninfer_linear_ggml_emulated_test ninfer_linear_ggml_test)
+  set_tests_properties(ninfer_linear_ggml_emulated_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=0" SKIP_RETURN_CODE 77)
+endif()
 
 # A4G64 activations and the W4A4 Q4 GEMM (ninfer/ops/q4_a4_linear.h). The host test checks the
 # reference quantiser, packer and exact product the GPU test uses as its oracle; it needs no GPU.
