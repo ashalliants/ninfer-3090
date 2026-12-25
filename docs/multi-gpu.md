@@ -90,6 +90,23 @@ six-image requests twice, and one follow-up image. The layer split decides how m
 fits the most context. The tower is in neither count: with `--vision-residency overlay` it is
 pinned in host memory and only borrows a window for each image.
 
+At the full 262,144-token context the KV cache is 52 layers x 408 B x 262,144 = 5.18 GiB (2.19 GiB
+on a 22-layer rank 0, 2.99 GiB on the 30-layer rank 1), so the working set matters: the same
+k8i4/tuned run with the default `--prefill-chunk 4096` and CUDA graphs stops at 38,912 tokens.
+`--prefill-chunk 512` frees the 1.78 GiB prefill workspace (0.24 GiB at 512) and
+`--no-cuda-graph` frees the 1.66 GiB graph allowance (another ~1 GiB on rank 1), and then 262,144
+tokens fit and serve:
+
+    ninfer-serve glimmer15-vision.ninfer --profile tuned --devices 0,1 --kv-dtype k8i4         --stage-layers 22,30 --prefill-chunk 512 --no-cuda-graph         --max-context 262144 --fit-context 16384
+
+KV 262,144 tokens (4,096 pages), runtime 2.43 GiB, GPU 10,969 / 11,113 MiB (the same within
+144 MiB, ~1 GiB free each); a 4,246-token prompt prefilled at 650 tok/s and decoded at 168 tok/s
+(DFlash2 accepted 28 of 31 drafts), a 165-token prompt at 394 / 150 tok/s. 21,31, 23,29 and 24,28
+also fit 262,144 (runtime 2.33 / 2.53 / 2.63 GiB on rank 0). With CUDA graphs on and
+`--prefill-chunk 512` the fit stops at 141,312 tokens; eager with `--prefill-chunk 4096` stops
+at 123,904. A sliding-window KV ring for the 39 sliding layers would cut the 262,144-token KV from
+5.18 GiB to ~1.36 GiB (13 global layers) and buy back the graph and workspace room.
+
 ## Measured on two cards (2026-09-21)
 
 These runs came before the current context engine and have not been repeated on it. Two rented Linux boxes (Qwen3.6-27B, int8 KV, no peer access on either): on 2x RTX 3090
