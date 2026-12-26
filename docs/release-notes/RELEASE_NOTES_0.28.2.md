@@ -47,7 +47,13 @@ With the launcher's one-request settings, which also keep the model's word table
 
 ## Verification
 
-VERIFICATION_PLACEHOLDER
+Every archive passes its inner and outer checksums, and the notes inside match these.
+
+- **Windows zip** (about 1.3 GB): `ninfer.exe`, `ninfer-serve.exe` and `ninfer_bench.exe` start from an unpacked copy with only Windows on `PATH`. Served on an RTX 3090 with `run.bat`: Qwen3.8-27B answered a sum correctly, and read the text, shape and colour in a 1280 x 720 test image correctly.
+- **Linux RTX 3090 tarball** (about 480 MB): built and run under WSL2. The same two requests passed on the RTX 3090 with `run.sh`. The running server held 78 MiB of the old shared memory, as in the table above, and nothing fell back to the old kind. `ldd` shows the same libraries as v0.28.1, and `scripts/check-linux-scripts.sh` passes.
+- **Linux Tesla V100 tarball** (about 380 MB): built and dependency-checked only, **not served on a real V100**. `--version` and `--help` run, `ldd` matches v0.28.1's list, and the server holds sm_70 code only (339 images; the 3090 archive holds sm_86 only, 337).
+- The notes were completed after these checks, so the archives were packaged again and their checksums, versions and start-up checked again. The requests above were not repeated.
+- The full test suite was not run for the release. #883 lists the tests that ran for the change.
 
 ## What was not measured
 
