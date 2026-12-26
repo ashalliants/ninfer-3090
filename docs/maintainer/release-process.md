@@ -424,3 +424,16 @@ v0.26.0 was again built entirely locally. Two small ones:
   its process group after the one request. Wrap the whole thing in `Invoke-WithGpuLock` from `pwsh`. The lock's
   spill watch then warns about `vmwp` (WSL's own process) holding GPU memory in system RAM; that is the test server
   itself, and a smoke test takes no timings, so ignore it.
+
+## Traps hit in v0.28.1
+
+Built entirely locally, with a warm ccache: Windows about 5 minutes, both WSL trees about 10 in all.
+
+- **Unpack the zip with `C:\Windows\System32\tar.exe`, by full path.** In a `pwsh` started from Git Bash, `tar` and
+  even `tar.exe` are Git's GNU tar, which cannot read a zip ("This does not look like a tar archive").
+- **`git commit -F <(...)` fails in Git Bash** (`could not read log file '/proc/.../fd/63'`), and a script that does not
+  stop there packages an uncommitted tree: `-dirty` Windows binaries, and Linux archives with the old notes. Write the
+  message to a real file, and check `git diff --quiet HEAD` before packaging.
+- **Give an image smoke test at least 4,000 output tokens, and read the answer.** Glimmer thinks first: at 600 tokens it
+  stopped with `finish_reason: length` and an empty `content`, which is not a pass. A generated picture with a known
+  word, shape and colour makes the answer checkable.
