@@ -40,4 +40,13 @@ inline constexpr std::int32_t kBf16GenericK = 8;
 
 [[nodiscard]] Bf16Launch select_bf16_n2560_k4608(std::int32_t tokens);
 
+// Muse Glimmer 1.5 BF16 vision tower shapes (shapes/glimmer_vision.cu).
+[[nodiscard]] Bf16Launch select_bf16_vision_n1536_k1536(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n4608_k1536(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n8960_k1536(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n1536_k8960(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n4096_k6144(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n4096_k4096(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_vision_n6656_k4096(std::int32_t tokens);
+
 } // namespace ninfer::ops::detail
