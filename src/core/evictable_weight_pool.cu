@@ -1,5 +1,7 @@
 #include "core/evictable_weight_pool.h"
 
+#include "core/registered_host_buffer.h"
+
 #include <cuda.h>
 
 #include <algorithm>
@@ -61,7 +63,7 @@ struct EvictableWeightPool::Impl {
     std::vector<std::size_t> offsets;
     std::vector<std::size_t> sizes;
     std::size_t evicted_pieces = 0; // pieces currently mapped at the overlay range
-    std::unique_ptr<PinnedHostBuffer> mirror;
+    std::unique_ptr<RegisteredHostBuffer> mirror; // only ever copied to and from
     bool mirror_captured = false;
     bool poisoned        = false;
     bool backed          = true; // false between release_backing and restore_backing
@@ -296,7 +298,7 @@ void EvictableWeightPool::capture_window_mirror(std::size_t window_capacity_byte
     impl.mirror_extent =
         impl.config.arena_bytes > impl.mirror_begin ? impl.config.arena_bytes - impl.mirror_begin : 0;
     if (impl.mirror_extent != 0) {
-        impl.mirror = std::make_unique<PinnedHostBuffer>(impl.mirror_extent);
+        impl.mirror = std::make_unique<RegisteredHostBuffer>(impl.mirror_extent);
         CUDA_CHECK(cudaMemcpyAsync(impl.mirror->data(),
                                    reinterpret_cast<void*>(impl.home + impl.mirror_begin),
                                    impl.mirror_extent, cudaMemcpyDeviceToHost, stream));

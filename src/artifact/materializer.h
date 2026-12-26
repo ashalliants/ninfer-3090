@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
+#include "core/registered_host_buffer.h"
 #include "core/vmm_region.h"
 #include "core/weight_view.h"
 #include "ninfer/types.h"
@@ -100,6 +101,10 @@ struct MaterializeOptions {
     // if a path is replaced meanwhile.
     bool suspendable = false;
     std::shared_ptr<const Reader> retained_reader;
+    // Backs the pinned block with RegisteredHostBuffer. Its device address then differs from its
+    // Host address, so only for a model that copies out of the block or reads it through
+    // cudaHostGetDevicePointer.
+    bool registered_pinned_block = false;
 };
 
 class MaterializedArtifact {
@@ -171,7 +176,9 @@ private:
     // a single-device load holds exactly one entry, which is the only one an offload-free model
     // ever touches.
     std::vector<std::unique_ptr<DeviceArena>> arenas_;
+    // The pinned block, in at most one of the two (MaterializeOptions::registered_pinned_block).
     std::unique_ptr<PinnedHostBuffer> pinned_;
+    std::unique_ptr<RegisteredHostBuffer> registered_pinned_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };

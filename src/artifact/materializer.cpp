@@ -328,6 +328,10 @@ const WeightParent& MaterializedArtifact::pinned_parent(ObjectHandle handle) con
 }
 
 std::span<const std::byte> MaterializedArtifact::pinned_block() const noexcept {
+    if (registered_pinned_) {
+        return {static_cast<const std::byte*>(registered_pinned_->data()),
+                registered_pinned_->size()};
+    }
     if (!pinned_) { return {}; }
     return {static_cast<const std::byte*>(pinned_->data()), pinned_->size()};
 }
@@ -405,13 +409,19 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         throw ArtifactError("pinned Host backing exceeds size_t");
     }
     if (!plan.pinned_objects.empty()) {
+        const auto block_bytes = static_cast<std::size_t>(plan.pinned_capacity_bytes);
+        std::byte* block       = nullptr;
         try {
-            out.pinned_ = std::make_unique<PinnedHostBuffer>(
-                static_cast<std::size_t>(plan.pinned_capacity_bytes));
+            if (options.registered_pinned_block) {
+                out.registered_pinned_ = std::make_unique<RegisteredHostBuffer>(block_bytes);
+                block                  = static_cast<std::byte*>(out.registered_pinned_->data());
+            } else {
+                out.pinned_ = std::make_unique<PinnedHostBuffer>(block_bytes);
+                block       = static_cast<std::byte*>(out.pinned_->data());
+            }
         } catch (const std::runtime_error& error) {
             throw PinnedWeightBlockError(error.what());
         }
-        auto* const block          = static_cast<std::byte*>(out.pinned_->data());
         std::uint64_t previous_end = 0;
         for (const auto& placement : plan.pinned_objects) {
             reader.validate_object(placement.object);

@@ -253,20 +253,20 @@ PinnedResultPool::PinnedResultPool(std::size_t initial, std::size_t maximum,
     buffers_.reserve(maximum);
     free_.reserve(maximum);
     for (std::size_t index = 0; index < initial; ++index) {
-        buffers_.push_back(std::make_unique<PinnedHostBuffer>(slot_bytes));
+        buffers_.push_back(std::make_unique<RegisteredHostBuffer>(slot_bytes));
         free_.push_back(index);
     }
 }
 
 PinnedResultPool::Handle PinnedResultPool::acquire() {
     if (free_.empty() && buffers_.size() < maximum_) {
-        buffers_.push_back(std::make_unique<PinnedHostBuffer>(slot_bytes_));
+        buffers_.push_back(std::make_unique<RegisteredHostBuffer>(slot_bytes_));
         free_.push_back(buffers_.size() - 1);
     }
     if (free_.empty()) { throw std::logic_error("pinned Vision result pool has no free slot"); }
     const std::size_t index = free_.back();
     free_.pop_back();
-    const PinnedHostBuffer& buffer = *buffers_[index];
+    const RegisteredHostBuffer& buffer = *buffers_[index];
     return Handle(*this, index,
                   std::span<std::byte>(static_cast<std::byte*>(buffer.data()), buffer.size()));
 }

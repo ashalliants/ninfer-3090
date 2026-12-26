@@ -228,6 +228,17 @@ ninfer_add_test(ninfer_qwen3_5_score_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_score_real.cpp"
   LIBRARIES ninfer_engine)
 
+# Standalone: the symbol wrapping must not reach any other test.
+ninfer_add_test(ninfer_qwen3_5_registered_host_memory_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_registered_host_memory.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_engine)
+if(NOT MSVC)
+  target_compile_definitions(ninfer_qwen3_5_registered_host_memory_test PRIVATE NINFER_TEST_LINK_WRAP=1)
+  target_link_options(ninfer_qwen3_5_registered_host_memory_test PRIVATE
+    "LINKER:--wrap=cudaHostAlloc"
+    "LINKER:--wrap=cudaHostRegister")
+endif()
+
 ninfer_add_test(ninfer_qwen3_5_vision_workspace_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"
   LIBRARIES ninfer_model_runtime ninfer_engine)
@@ -458,6 +469,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_grammar_real_test
   ninfer_qwen3_5_tools_real_test
   ninfer_qwen3_5_score_real_test
+  ninfer_qwen3_5_registered_host_memory_test
   ninfer_qwen3_5_vision_workspace_test
   ninfer_qwen3_5_glimmer_vision_real_test
   ninfer_qwen3_5_vision_overlay_real_test
