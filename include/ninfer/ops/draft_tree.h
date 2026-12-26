@@ -108,10 +108,11 @@ void draft_tree_compact_columns(const Tensor& path, const Tensor& rows, Tensor& 
  * Op: kv_cache_compact_tree
  *
  * The same move for the cache rows the round appended: for every layer, row b and i = 1..W-1 in
- * order with path[i,b] != i, the K and V rows at position base_positions[b] + path[i,b] move to
- * base_positions[b] + i, through block-table row kv_table_rows[b]. Every layer is a BF16 cache of
- * the same head geometry (D = 128, 2 KV heads) and table matrix, all on one device; at most 64
- * layers. path I32 [W,B], base_positions/kv_table_rows I32 [B]. No workspace.
+ * order with path[i,b] != i, the K/V row data at position base_positions[b] + path[i,b] moves to
+ * base_positions[b] + i, through block-table row kv_table_rows[b]. Every layer is a BF16 or D128
+ * k8i4/rk4v4 cache of the same head geometry (D = 128, 2 KV heads) and table matrix, all on one
+ * device; at most 64 layers. For quantized layers the K/V code and scale planes move together.
+ * path I32 [W,B], base_positions/kv_table_rows I32 [B]. No workspace.
  */
 void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const Tensor& path,
                            const Tensor& base_positions, const Tensor& kv_table_rows,

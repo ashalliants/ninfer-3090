@@ -1071,11 +1071,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 
     const Tensor& masks = tree.ancestor_masks;
     if (masks.data != nullptr) {
-        if (cache.storage != KvCacheStorage::BFloat16 || geometry.head_dim != 128 || width > 64 ||
+        const bool tree_storage =
+            cache.storage == KvCacheStorage::BFloat16 ||
+            (d128_profile(geometry) &&
+             (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
+              cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value));
+        if (!tree_storage || geometry.head_dim != 128 || width > 64 ||
             masks.dtype != DType::I64 || !masks.is_contiguous() || masks.ne[0] != width ||
             masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
             throw std::invalid_argument(
-                "causal_softmax_attention: tree masks need the BF16 [128,32,2] route, I64 [W,B], W <= 64");
+                "causal_softmax_attention: tree masks need the BF16 or D128 k8i4/rk4v4 [128,32,2] "
+                "route, I64 [W,B], W <= 64");
         }
     }
 #if defined(NINFER_SM8X_COMPAT)

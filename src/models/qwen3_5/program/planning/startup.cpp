@@ -58,17 +58,21 @@ bool lookup_cache(Storage storage) {
 }
 
 // DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
-// attention route is Muse Glimmer's BF16 cache. Its KV compaction runs per rank on a split.
+// attention route and KV compaction cover the BF16 and D128 k8i4/rk4v4 caches. Compaction runs
+// per rank on a split.
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
     using Mode       = SpeculativeOptions::DraftTree;
     const Mode mode  = options.speculative.draft_tree;
     if (mode == Mode::Off) { return false; }
+    const bool tree_storage = options.kv_cache == KvCacheStorage::BFloat16 ||
+                              options.kv_cache == KvCacheStorage::Int8KeyInt4Value ||
+                              options.kv_cache == KvCacheStorage::RotatedLloyd4KeyInt4Value;
     const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
                            parameters.model.config().text.glimmer && options.kv_layers.empty() &&
-                           options.kv_cache == KvCacheStorage::BFloat16;
+                           tree_storage;
     if (mode == Mode::On && !supported) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
-                                    "KV cache");
+                                    "or D128 k8i4/rk4v4 KV cache");
     }
     return supported;
 }

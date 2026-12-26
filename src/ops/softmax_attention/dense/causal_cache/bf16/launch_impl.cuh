@@ -225,16 +225,20 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
     if (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
         cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
         // Quantize-append first, then read back through the cached routes (their loaders
-        // dequantize on stage). The grouped in-kernel append write is BF16-only.
+        // dequantize on stage). The grouped in-kernel append write is BF16-only. Tree masks are
+        // supported on the grouped decode/verify route only (W <= 64 is always grouped).
         kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
         if (!plan.grouped()) {
+            if (tree_masks) {
+                throw std::invalid_argument("BF16 attention: tree masks need a grouped plan");
+            }
             bf16_kv_impl::tiled<G>(
                 make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys),
                 bf16_kv_cache_view<false>(cache, &valid_columns, &table_rows), plan, stream);
         } else {
             bf16_kv_impl::execute_grouped<G>(q, CausalCachedInput{}, positions, scale, cache,
-                                             &valid_columns, &table_rows, plan, workspace, out, nullptr,
-                                             stream);
+                                             &valid_columns, &table_rows, plan, workspace, out,
+                                             tree_masks, stream);
         }
         return;
     }
