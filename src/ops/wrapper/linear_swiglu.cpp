@@ -7,6 +7,7 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/ggml/ggml_dispatch.h"
 #include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/q4/q4_scout_a4.h"
@@ -209,6 +210,15 @@ void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, Lin
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
         throw std::invalid_argument("linear_swiglu: x/out must be contiguous");
+    }
+    // Same rotated-int8 cuBLAS prefill route as the GGML Linear call below, but with the SwiGLU
+    // epilogue (stores only the half-width result and drops the separate silu_mul pass). The
+    // registered GGML SwiGLU parent carries the same width/shape gate as its Linear.
+    if ((allows_a8(policy) || allows_ggml_decode_mma(policy)) &&
+        detail::ggml_q4k_cublas_route(gate_up_weight, t) &&
+        detail::w4_cublas_prefill_fits(ws, gate_up_weight.n, gate_up_weight.k, t)) {
+        detail::w4_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
+        return;
     }
     auto scope     = ws.scope();
     Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});

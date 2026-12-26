@@ -101,11 +101,6 @@ bool ggml_q4k_cublas_enabled() {
     return enabled;
 }
 
-bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
-    return ggml_q4k_cublas_enabled() && t >= kGgmlQ4kCublasMinTokens &&
-           ggml_q4k_cublas_shape(w.n, w.k) && w4_cublas_prefill_supported(w, t);
-}
-
 void ggml_q4k_cublas_launch(const Tensor& x, const Weight& w, Tensor& out, bool residual,
                             WorkspaceArena& workspace, cudaStream_t stream) {
     if (residual) {
@@ -194,6 +189,11 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 }
 
 } // namespace
+
+bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
+    return ggml_q4k_cublas_enabled() && t >= kGgmlQ4kCublasMinTokens &&
+           ggml_q4k_cublas_shape(w.n, w.k) && w4_cublas_prefill_supported(w, t);
+}
 
 void ggml_require_registered(QType format, std::int32_t n, std::int32_t k, bool linear_add,
                              bool a8_admitted) {

@@ -442,6 +442,18 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   `swiglu_epilogue` and `add_epilogue` take a (row-group, token) grid with four-row vector
   loads/stores instead of per-element div/mod; `kGgmlQ4kCublasMinTokens` drops 768 -> 256 so
   257..767-token trailing chunks stay on cuBLAS.
+- **Fused GGML Q4_K SwiGLU prefill (adapted from local `7c5b9ed35`).** The registered GGML gate/up
+  parent [39936, 6656] used the separate path (Linear writing the full 2-row gate_up plane, then
+  `silu_and_mul`), even though the rotated int8 cuBLAS route already has the FP32 `swiglu_epilogue`.
+  `ggml_swiglu` now takes that route under the same `ggml_q4k_cublas_route` gate (256 columns,
+  shape/workspace, `NINFER_GGML_Q4K_CUBLAS=0` honours the fallback), writing only the half-width
+  product and dropping `silu_and_mul` (1.92 s GPU summed across the 98K profile). On 2 x RTX 3060
+  (tuned k8i4, split 21,31, chunk 4,096, eager): 98,199 tokens 1,306.6 -> **1,336.0-1,339.7 tok/s**
+  (75.16 -> 73.30 s prompt, -1.9 s), 4,215 tokens 1,203.7 -> **1,246.7 tok/s** (3.50 -> 3.38 s),
+  greedy text differs slightly because SiLU now reads the FP32 GEMM accumulators instead of the
+  BF16 gate/up plane (local's oracle measured 0.019-0.029 relative L2 against the separate path,
+  inside its 0.04 allowance); the short-prompt greedy output and DFlash acceptance repeat exactly
+  across runs of the same binary.
 - **GQA-shared k8i4 prompt attention.** The tiled route for the `[128,32,2]` k8i4 cache now uses a
   128-query-row, 8-warp schedule with a `HeadGroup` template: two query heads share each CTA
   (64 tokens per head, 64 KiB smem, same 8 active warps/SM as two Tiled64 blocks), so each
@@ -470,7 +482,15 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   local `68d508832`'s flattened grouped small-T launch needs `0215d2eee`'s group API for separate
   gate/up and QKV projections, while upstream already fuses gate+up into one weight and QKV into
   one `ggml_attn_input_split`. The deeper INT8 FA2 prompt-attention kernel (local `4f2ae4c92`) is
-  not ported yet; global prompt attention still uses BF16 MMA.
+  not directly portable: that commit is the D128 rk4v4 cache (Lloyd-Max keys), while upstream D128
+  supports BF16 and k8i4 only and its `prompt_i8_fa2` kernel is D256-only. Global prompt attention
+  therefore still uses BF16 MMA on k8i4 and is the one remaining large opportunity: in the 98,199
+  token profile (2 x RTX 3060) `bf16_kv_tiled_mma_kernel` is 45.2 s of 120.8 s summed GPU kernel
+  time across the two cards (~37% of prefill GPU work, alongside 53.5 s Kernel2 and 6.4 s Q4_K
+  dequantisation), so a k8i4 D128 INT8 FA2 kernel would need to be written, not cherry-picked.
+  Local `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline:
+  append kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
+  1,336.0 tok/s while altering the drafter context, so it was reverted and is not worth porting.
 
 ## Not supported yet
 

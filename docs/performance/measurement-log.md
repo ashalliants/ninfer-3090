@@ -187,6 +187,13 @@ left); without drafting it takes 1,024 of 134,144. The tower's matrices run on t
 total 1.87 -> 1.29 s. Greedy outputs byte-identical to the generic route on 896x504 and odd-grid 713x513.
 See [Glimmer vision tower](../maintainer/glimmer-model.md#vision-tower).
 
+**2026-12-25, upstream v0.28.1 merged + fused GGML SwiGLU prefill** (2 x RTX 3060 12 GB, tuned k8i4,
+split 21,31, chunk 4,096, eager, 524,288 capacity 3.06 GiB runtime / 617.6 MiB free): 98,199-token
+prefill **1,306.6 -> 1,336.0-1,339.7 tok/s** (75.2 -> 73.3 s), 4,215-token **1,203.7 -> 1,246.7
+tok/s**; decode 256 tokens 74-77 tok/s long / 74.1 tok/s short depending on adaptive draft window;
+`silu_and_mul` 1.92 s GPU removed by the fused cuBLAS SwiGLU epilogue. See
+[Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
