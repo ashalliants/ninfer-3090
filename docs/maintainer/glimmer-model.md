@@ -121,7 +121,8 @@ To add the tower to an artifact, see [weight conversion](../weight-conversion.md
   takes 6656.
 
 The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
-Tree verification requires BF16. The published Glimmer figures below use BF16.
+The D128 k8i4/rk4v4 caches also support DFlash2 tree verification (2026-12-26). The published
+Glimmer figures below use BF16.
 
 `k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
 which spreads a row's outliers over its groups of 32. The attention output is rotated back once: in
@@ -544,6 +545,21 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline: append
   kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
   1,336.0 tok/s while altering the drafter context, so it was reverted and is not worth porting.
+- **DFlash2 tree verification on k8i4/rk4v4 KV (2026-12-26).** The D128 quantized caches now take
+  the same ancestor-mask tree route the BF16 cache had: `causal_softmax_attention` admits tree
+  masks for `Int8KeyInt4Value` and `RotatedLloyd4KeyInt4Value` `[128,32,2]`, the quantized
+  append+cached path passes the masks to the grouped kernel (tiled still refuses), startup enables
+  `auto`/`on` for those caches, and `kv_cache_compact_tree` moves k8i4/rk4v4 code and FP16 scale
+  planes together (16-byte code chunks, 32-bit scale chunks) as well as BF16 rows.
+  `ninfer_draft_tree_test` adds exact quantized compaction cases and exact quantized tree-vs-chain
+  attention equivalence; `glimmer_causal` keeps passing. On 2 x RTX 3060 (tuned, split 21,31,
+  4,096 chunk, eager, 524,288): 4,149-token/64 decode tree vs chain 170.5 vs 119.4 tok/s with
+  identical greedy SHA `9fee6fa876723d76` (rk4v4: 170.0 vs 118.8, same SHA); clean 100,014-token/1,024
+  decode tree (auto) **58.9 tok/s** (`769/2,253` drafts, 194 K7 rounds, 84.46 s) vs chain 49.2
+  (`702/2,430`, 295 rounds, 88.46 s), deterministic repeat 58.7; 249,999-token/1,024 tree 44.8
+  (`739/2,309`, 241 rounds) vs chain 44.9 (`719/2,397`, 268 rounds), neutral at 250K. 100K tree text
+  differs from chain at near ties as documented for the BF16 tree (`d53d06f24b3144b3` vs
+  `99fec8e9a6e5176e`); prompt prefill is unchanged (1,491.7 vs 1,478.8 tok/s).
 
 ## Not supported yet
 

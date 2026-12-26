@@ -219,6 +219,18 @@ head `projection_fp32` PASS (T 1..17 within FP64 bound). `glimmer_causal` includ
 and oracle cases; DFlash2 drafter already uses upstream Q8/Q4 tensor-core small-T kernels.
 See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
 
+**2026-12-26, DFlash2 tree verification on k8i4/rk4v4** (2 x RTX 3060 12 GB, tuned k8i4, split
+21,31, chunk 4,096, eager, 524,288): `--draft-tree auto`/`on` now works on D128 quantized caches
+(masks pass through the quantized append+cached grouped path; compaction moves code and FP16 scale
+planes). Clean 100,014-token/1,024 decode: chain 49.2 tok/s (`702/2,430`, 295 K7 rounds, 88.46 s)
+-> tree **58.9 tok/s** (`769/2,253`, 194 rounds, 84.46 s; repeated 58.7), prefill 1,478.8 ->
+1,491.7 tok/s; 249,999-token/1,024 tree 44.8 (`739/2,309`, 241 rounds) vs chain 44.9
+(`719/2,397`, 268), neutral. 4,149-token/64 greedy SHA `9fee6fa876723d76` matches chain vs tree
+(170.5 vs 119.4 tok/s; rk4v4 170.0 vs 118.8, same SHA); 100K tree text differs at near ties
+(`d53d06f24b3144b3` vs `99fec8e9a6e5176e`). `ninfer_draft_tree_test` PASS (quantized compaction
+exact; quantized tree-vs-chain attention relative L2 0), `ninfer_softmax_attention_glimmer_test`
+PASS. See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at

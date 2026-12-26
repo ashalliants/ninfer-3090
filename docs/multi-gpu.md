@@ -40,7 +40,7 @@ ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
 | | Checked |
 |---|---|
 | **Models** | Qwen3.8-27B and Muse Glimmer 1.5 on the current engine; Qwen3.6-27B on the earlier one |
-| **Drafting** | MTP and DFlash2, or none; DFlash2 tree verification with BF16 KV. The draft stays on the first GPU |
+| **Drafting** | MTP and DFlash2, or none; DFlash2 tree verification with BF16 or D128 k8i4/rk4v4 KV. The draft stays on the first GPU |
 | **KV formats** | `int8` and `rk4v4`; Muse Glimmer's `k8i4`. The others are accepted but have not been checked on a split |
 | **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
 | **Cache** | Prefix reuse, and pausing and replaying a request when KV runs short |
@@ -66,7 +66,7 @@ with --spec none (prefill 392 tok/s, decode 21.5 tok/s on a 157-token prompt), a
 under overlay residency answers correctly at 4,096 tokens. With the tuned profile (DFlash2 on)
 device 0 has 2.44 GiB free beside the weights and --fit-context 2048 resolves 3,072 tokens, so the
 split with drafting on this pair is memory-bound: the default stage split leaves rank 0 the binding
-device. DFlash2 tree verification also runs on the split with BF16 KV (`--draft-tree on`): a
+device. DFlash2 tree verification also runs on the split with BF16 and D128 k8i4/rk4v4 KV (`--draft-tree on`, and `auto` where supported): a
 165-token prompt decoded at 113.7 tok/s (54 of 120 drafts accepted, 45%) at 3,072 tokens of
 context.
 
