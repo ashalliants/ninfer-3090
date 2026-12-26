@@ -105,6 +105,30 @@ void grouped_instance(const CausalAttentionOperands& p, Bf16KvCacheView<Writable
     case Bf16KvInstance::Grouped64:
         return grouped<G, Bf16KvInstance::Grouped64>(p, cache, input, plan, partial, tree_masks,
                                                      stream);
+    case Bf16KvInstance::Grouped80:
+        if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
+            return grouped<G, Bf16KvInstance::Grouped80>(p, cache, input, plan, partial, tree_masks,
+                                                         stream);
+        }
+        throw std::logic_error("BF16 grouped attention: wide grouped tile is [128,32,2] only");
+    case Bf16KvInstance::Grouped96:
+        if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
+            return grouped<G, Bf16KvInstance::Grouped96>(p, cache, input, plan, partial, tree_masks,
+                                                         stream);
+        }
+        throw std::logic_error("BF16 grouped attention: wide grouped tile is [128,32,2] only");
+    case Bf16KvInstance::Grouped112:
+        if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
+            return grouped<G, Bf16KvInstance::Grouped112>(p, cache, input, plan, partial, tree_masks,
+                                                          stream);
+        }
+        throw std::logic_error("BF16 grouped attention: wide grouped tile is [128,32,2] only");
+    case Bf16KvInstance::Grouped128:
+        if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
+            return grouped<G, Bf16KvInstance::Grouped128>(p, cache, input, plan, partial, tree_masks,
+                                                          stream);
+        }
+        throw std::logic_error("BF16 grouped attention: wide grouped tile is [128,32,2] only");
     default:
         throw std::logic_error("BF16 grouped launch received a tiled plan");
     }
@@ -115,17 +139,30 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
            cudaStream_t stream) {
     const int window  = plan.partition.sliding_window;
     const auto invoke = [&]<bool Windowed, int Quantized>() {
-        // The plan selects Tiled128 for the [256,16,2] geometry only.
-        if constexpr (G::QHeads == 16) {
+        if constexpr (Quantized == kQuantizedK8I4Code) {
+            // Two query heads share one 128-row CTA so each dequantized k8i4 KV tile is staged
+            // once for both (Glimmer QHeads=32, KVHeads=2): eight warps and 64 KiB shared memory
+            // keep the same active warps per SM as two Tiled64 blocks while halving KV work.
+            launch_bf16_kv_tiled_mma<G, Bf16KvTiledMmaSchedule<128, 64, 1>, Windowed,
+                                     kQuantizedK8I4Code, 2>(p, cache, window, stream);
+        } else if constexpr (G::QHeads == 16) {
+            // The plan selects Tiled128 for the [256,16,2] geometry only.
             if (plan.instance == Bf16KvInstance::Tiled128)
                 return launch_bf16_kv_tiled_mma<
                     G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled128>::Schedule, Windowed,
                     Quantized>(p, cache, window, stream);
+            if (plan.instance != Bf16KvInstance::Tiled64)
+                throw std::logic_error("BF16 tiled launch received an unregistered instance");
+            launch_bf16_kv_tiled_mma<G,
+                                     typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule,
+                                     Windowed, Quantized>(p, cache, window, stream);
+        } else {
+            if (plan.instance != Bf16KvInstance::Tiled64)
+                throw std::logic_error("BF16 tiled launch received an unregistered instance");
+            launch_bf16_kv_tiled_mma<G,
+                                     typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule,
+                                     Windowed, Quantized>(p, cache, window, stream);
         }
-        if (plan.instance != Bf16KvInstance::Tiled64)
-            throw std::logic_error("BF16 tiled launch received an unregistered instance");
-        launch_bf16_kv_tiled_mma<G, typename Bf16KvInstanceTraits<Bf16KvInstance::Tiled64>::Schedule,
-                                 Windowed, Quantized>(p, cache, window, stream);
     };
     if (cache.quant_bits == kQuantizedK8I4Code) {
         const auto run_quantized = [&]<bool Windowed>() {

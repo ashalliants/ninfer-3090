@@ -651,23 +651,70 @@ void dispatch_quantise_tokens_rotated(const __nv_bfloat16* x, int k, std::int8_t
 __device__ __forceinline__ float silu(float v) { return v / (1.0F + __expf(-v)); }
 
 // C is [n, t] column-major with ld = n (int32 from the int8 route, FP32 from the FP16 one); gate row
-// i pairs with up row i + out_rows.
+// i pairs with up row i + out_rows. Grid is (row groups, tokens): each thread handles four
+// consecutive gate rows, loading accumulators and scales as vectors when aligned.
 template <class Accumulator>
 __global__ void swiglu_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                                 const float* __restrict__ token_scale, int n, int out_rows,
                                 int tokens, int token_base, __nv_bfloat16* __restrict__ out,
                                 int out_ld) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= out_rows * tokens) { return; }
-    const int row   = index % out_rows;
-    const int token = index / out_rows;
-    const float ts  = token_scale[token_base + token];
-    const float gate =
-        static_cast<float>(c[static_cast<std::size_t>(token) * n + row]) * row_scale[row] * ts;
-    const float up = static_cast<float>(c[static_cast<std::size_t>(token) * n + row + out_rows]) *
-                     row_scale[row + out_rows] * ts;
-    out[static_cast<std::size_t>(token_base + token) * out_ld + row] =
-        __float2bfloat16(silu(gate) * up);
+    const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+    if (row0 >= out_rows) { return; }
+    for (int token = static_cast<int>(blockIdx.y); token < tokens;
+         token += static_cast<int>(gridDim.y)) {
+        const int count    = min(4, out_rows - row0);
+        const float ts     = token_scale[token_base + token];
+        const Accumulator* gate_row = c + static_cast<std::size_t>(token) * n + row0;
+        const Accumulator* up_row   = gate_row + out_rows;
+        const float* gate_rs        = row_scale + row0;
+        const float* up_rs          = gate_rs + out_rows;
+        __nv_bfloat16* out_row =
+            out + static_cast<std::size_t>(token_base + token) * out_ld + row0;
+        const bool aligned = count == 4 && (out_rows & 3) == 0 && (n & 3) == 0 &&
+                             (out_ld & 3) == 0 && (row0 & 3) == 0;
+        if (aligned) {
+            const float4 gr = *reinterpret_cast<const float4*>(gate_rs);
+            const float4 ur = *reinterpret_cast<const float4*>(up_rs);
+            const uint2 packed = [&] {
+                if constexpr (std::is_same_v<Accumulator, int>) {
+                    const int4 gv = *reinterpret_cast<const int4*>(gate_row);
+                    const int4 uv = *reinterpret_cast<const int4*>(up_row);
+                    const float g0 = static_cast<float>(gv.x) * gr.x * ts;
+                    const float g1 = static_cast<float>(gv.y) * gr.y * ts;
+                    const float g2 = static_cast<float>(gv.z) * gr.z * ts;
+                    const float g3 = static_cast<float>(gv.w) * gr.w * ts;
+                    const float u0 = static_cast<float>(uv.x) * ur.x * ts;
+                    const float u1 = static_cast<float>(uv.y) * ur.y * ts;
+                    const float u2 = static_cast<float>(uv.z) * ur.z * ts;
+                    const float u3 = static_cast<float>(uv.w) * ur.w * ts;
+                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
+                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
+                } else {
+                    const float4 gv = *reinterpret_cast<const float4*>(gate_row);
+                    const float4 uv = *reinterpret_cast<const float4*>(up_row);
+                    const float g0 = gv.x * gr.x * ts;
+                    const float g1 = gv.y * gr.y * ts;
+                    const float g2 = gv.z * gr.z * ts;
+                    const float g3 = gv.w * gr.w * ts;
+                    const float u0 = uv.x * ur.x * ts;
+                    const float u1 = uv.y * ur.y * ts;
+                    const float u2 = uv.z * ur.z * ts;
+                    const float u3 = uv.w * ur.w * ts;
+                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
+                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
+                }
+            }();
+            *reinterpret_cast<uint2*>(out_row) = packed;
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            const float gate = static_cast<float>(gate_row[i]) * gate_rs[i] * ts;
+            const float up   = static_cast<float>(up_row[i]) * up_rs[i] * ts;
+            out_row[i]       = __float2bfloat16(silu(gate) * up);
+        }
+    }
 }
 
 // dst[r, t] = C[row_begin + r, t] rescaled. One destination of a split parent.
@@ -723,14 +770,46 @@ template <class Accumulator>
 __global__ void add_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                              const float* __restrict__ token_scale, int n, int tokens,
                              int token_base, __nv_bfloat16* __restrict__ residual, int out_ld) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= n * tokens) { return; }
-    const int row    = index % n;
-    const int token  = index / n;
-    const float value = static_cast<float>(c[static_cast<std::size_t>(token) * n + row]) *
-                        row_scale[row] * token_scale[token_base + token];
-    __nv_bfloat16* slot = residual + static_cast<std::size_t>(token_base + token) * out_ld + row;
-    *slot               = __float2bfloat16(__bfloat162float(*slot) + value);
+    const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+    if (row0 >= n) { return; }
+    for (int token = static_cast<int>(blockIdx.y); token < tokens;
+         token += static_cast<int>(gridDim.y)) {
+        const int count     = min(4, n - row0);
+        const float ts      = token_scale[token_base + token];
+        const Accumulator* c_row = c + static_cast<std::size_t>(token) * n + row0;
+        const float* rs          = row_scale + row0;
+        __nv_bfloat16* slot =
+            residual + static_cast<std::size_t>(token_base + token) * out_ld + row0;
+        const bool aligned = count == 4 && (n & 3) == 0 && (out_ld & 3) == 0 && (row0 & 3) == 0;
+        if (aligned) {
+            const float4 rv = *reinterpret_cast<const float4*>(rs);
+            const __nv_bfloat162* slot2 = reinterpret_cast<const __nv_bfloat162*>(slot);
+            const float2 r01            = __bfloat1622float2(slot2[0]);
+            const float2 r23            = __bfloat1622float2(slot2[1]);
+            const uint2 packed          = [&] {
+                if constexpr (std::is_same_v<Accumulator, int>) {
+                    const int4 cv = *reinterpret_cast<const int4*>(c_row);
+                    return make_uint2(pack_bf16x2(r01.x + static_cast<float>(cv.x) * rv.x * ts,
+                                                  r01.y + static_cast<float>(cv.y) * rv.y * ts),
+                                      pack_bf16x2(r23.x + static_cast<float>(cv.z) * rv.z * ts,
+                                                  r23.y + static_cast<float>(cv.w) * rv.w * ts));
+                } else {
+                    const float4 cv = *reinterpret_cast<const float4*>(c_row);
+                    return make_uint2(
+                        pack_bf16x2(r01.x + cv.x * rv.x * ts, r01.y + cv.y * rv.y * ts),
+                        pack_bf16x2(r23.x + cv.z * rv.z * ts, r23.y + cv.w * rv.w * ts));
+                }
+            }();
+            *reinterpret_cast<uint2*>(slot) = packed;
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            const float value = static_cast<float>(c_row[i]) * rs[i] * ts;
+            slot[i] = __float2bfloat16(__bfloat162float(slot[i]) + value);
+        }
+    }
 }
 
 } // namespace
@@ -1027,9 +1106,8 @@ void w4_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out
     for (std::int32_t base = 0; base < tokens; base += step) {
         const std::int32_t tile = std::min(step, tokens - base);
         gemm_tile(blas, s, n, k, base, tile);
-        const int total  = out_rows * tile;
-        const int blocks = (total + 255) / 256;
-        swiglu_epilogue<<<blocks, 256, 0, stream>>>(
+        const dim3 grid((out_rows + 1023) / 1024, std::min(tile, 65535));
+        swiglu_epilogue<<<grid, 256, 0, stream>>>(
             s.c32, s.row_scale, s.token_scale, n, out_rows, tile, base,
             static_cast<__nv_bfloat16*>(out.data), out_rows);
         CUDA_CHECK(cudaGetLastError());
@@ -1054,10 +1132,9 @@ void w4_cublas_add_launch(const Tensor& x, const Weight& weight, Tensor& residua
     for (std::int32_t base = 0; base < tokens; base += step) {
         const std::int32_t tile = std::min(step, tokens - base);
         gemm_tile(blas, s, n, k, base, tile);
-        const int total  = n * tile;
-        const int blocks = (total + 255) / 256;
-        add_epilogue<<<blocks, 256, 0, stream>>>(s.c32, s.row_scale, s.token_scale, n, tile, base,
-                                                 static_cast<__nv_bfloat16*>(residual.data), n);
+        const dim3 grid((n + 1023) / 1024, std::min(tile, 65535));
+        add_epilogue<<<grid, 256, 0, stream>>>(s.c32, s.row_scale, s.token_scale, n, tile, base,
+                                               static_cast<__nv_bfloat16*>(residual.data), n);
         CUDA_CHECK(cudaGetLastError());
     }
 }

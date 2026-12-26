@@ -102,7 +102,7 @@ void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bf
 // RTX 3090, Glimmer's shapes, us (GEMM / cuBLAS): gate/up 2,428 / 2,832 at 512 columns, 3,504 /
 // 3,396 at 768, 20,484 / 11,009 at 4,096; down 1,515 / 1,541 at 512, 2,019 / 1,568 at 768; the
 // attention output, the smallest, still 383 / 429 at 768 and 560 / 520 at 1,024.
-inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 768;
+inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 256;
 
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.

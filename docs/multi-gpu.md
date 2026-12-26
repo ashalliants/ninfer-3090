@@ -44,7 +44,8 @@ ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
 | **KV formats** | `int8` and `rk4v4`; Muse Glimmer's `k8i4`. The others are accepted but have not been checked on a split |
 | **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
 | **Cache** | Prefix reuse, and pausing and replaying a request when KV runs short |
-| **Prefill** | Stage 0 of chunk k+1 overlaps the last stage of chunk k through the staged prefill pipeline (one lane, two stages, text only, no checkpoints/MTP/vision/GDN; `NINFER_PREFILL_PIPELINE=0` turns it off; +~260 MiB DFlash feature slot at chunk 4,096): 98,199-token prompt 734.8 -> 1,199.0 tok/s on 2 x RTX 3060 |
+| **Prefill** | Stage 0 of chunk k+1 overlaps the last stage of chunk k through the staged prefill pipeline (one lane, two stages, text only, no checkpoints/MTP/vision/GDN; `NINFER_PREFILL_PIPELINE=0` turns it off; +~260 MiB DFlash feature slot at chunk 4,096): 98,199-token prompt 734.8 -> 1,199.0 -> 1,311.3 tok/s on 2 x RTX 3060 after GQA-shared k8i4 prompt tiles and cuBLAS Q4_K dequant/epilogue tuning (9,099-token prompt 1,476.8 tok/s) |
+| **Long-context decode** | 80/96/112/128-query-row grouped verify tiles (two heads share dequantised KV in tiled prompt; 128-row grouped tiles halve verify KV loads): grouped attention 86.96 -> 74.29 ms at 98,199 tokens (-14.6%); decode 103.1 -> 105.7 tok/s on the 64-token nsys check; SM-aware small-T split plan cuts reduce launches 534 -> 62 |
 
 Qwen3.6-35B-A3B is accepted too, with no split result recorded here.
 

@@ -14,7 +14,7 @@ namespace ninfer::ops::detail {
 // Windowed: row i sees keys [max(0, base_pos + i - sliding_window + 1), base_pos + i]; the key
 // loop starts at the tile's first window start, so earlier key tiles are never read.
 template <typename Geometry, class Schedule, typename Metadata, bool Windowed = false,
-          int Quantized = 0>
+          int Quantized = 0, int HeadGroup = 1>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     void bf16_kv_tiled_mma_kernel(const __nv_bfloat16* __restrict__ q,
                                   const __nv_bfloat16* __restrict__ cache_k,
@@ -27,7 +27,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                                   __nv_bfloat16* __restrict__ out, std::int32_t width,
                                   std::int32_t sliding_window) {
     constexpr int D             = Geometry::kHeadDim;   // 256 or 128
-    constexpr int Br            = Schedule::kQueryRows; // 64 query rows
+    constexpr int Br            = Schedule::kQueryRows; // query rows across HeadGroup query heads
+    constexpr int BrToken       = Br / HeadGroup;      // token rows per query head
     constexpr int Bc            = Schedule::kKeyRows;   // 64 key cols
     constexpr int Threads       = Schedule::kThreads;   // 128
     constexpr int QKNt          = Bc / 8;               // 8  QK score n-tiles
@@ -37,6 +38,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     constexpr unsigned FullMask = 0xffffffffu;
 
     static_assert(Br == Schedule::kWarps * 16);
+    static_assert(HeadGroup >= 1 && Br % HeadGroup == 0 && BrToken % 16 == 0);
+    static_assert(Geometry::GroupSize % HeadGroup == 0 &&
+                  Geometry::QHeads % HeadGroup == 0);
     static_assert(bf16_kv_tiled_shared_bytes<Geometry, Schedule> <= kMaxDynamicSharedBytes);
 
     extern __shared__ __align__(16) __nv_bfloat16 causal_smem[];
@@ -45,17 +49,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     __nv_bfloat16* v_s = k_s + Bc * D; // [Bc, D] swizzled, pure BF16 (this fork's KV-plane typing)
 
     const int q_block = static_cast<int>(blockIdx.x);
-    const int q_head  = static_cast<int>(blockIdx.y);
+    const int q_head  = static_cast<int>(blockIdx.y) * HeadGroup;
     const int tid     = static_cast<int>(threadIdx.x);
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
-    const int q0      = q_block * Br;
+    const int q0      = q_block * BrToken;
     const int kv_head = q_head / Geometry::GroupSize;
     const int tokens  = metadata.valid_tokens(width);
 
     if (q_head >= Geometry::QHeads || q0 >= width) { return; }
     if (q0 >= tokens) {
-        causal_zero_rows<Geometry>(out, q_head, q0, min(q0 + Br, width), tid, Threads);
+        for (int hg = 0; hg < HeadGroup; ++hg) {
+            causal_zero_rows<Geometry>(out, q_head + hg, q0, min(q0 + BrToken, width), tid,
+                                       Threads);
+        }
         return;
     }
     const int base_pos              = positions[0];
@@ -69,7 +76,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const int a_rowoff  = a_rin + ((a_mat & 1) << 3);
     const int b_rin     = lane & 7;
     const int b_koff    = ((lane >> 3) & 1) << 3;
-    const int warp_row0 = warp * 16; // this warp owns rows [warp_row0, warp_row0+16)
+    const int warp_row0       = warp * 16; // this warp owns rows [warp_row0, warp_row0+16)
+    const int warp_token_row0 = warp_row0 % BrToken;
+    const int warp_head       = q_head + warp_row0 / BrToken;
 
     // Per-lane precomputed swizzled ldmatrix base addresses (see causal_swizzle_address).
     const unsigned q_sbase = smem_addr(q_s);
@@ -95,25 +104,42 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     // Stage Q into smem once via cp.async (overlaps with the K(0) prologue load
     // below); it stays resident for the key loop. Global token stride is D*QHeads.
     {
-        constexpr int VecPerRow      = D / 8;
-        constexpr int QRowStride     = D * Geometry::QHeads; // global stride between tokens
-        const __nv_bfloat16* q_block = q + causal_q_index<Geometry>(q_head, 0, q0);
-        if (q0 + Br <= tokens) {
+        constexpr int VecPerRow  = D / 8;
+        constexpr int QRowStride = D * Geometry::QHeads; // global stride between tokens
+        if constexpr (HeadGroup == 1) {
+            const __nv_bfloat16* q_block = q + causal_q_index<Geometry>(q_head, 0, q0);
+            if (q0 + Br <= tokens) {
 #pragma unroll
-            for (int chunk = tid; chunk < Br * VecPerRow; chunk += Threads) {
-                const int row    = chunk / VecPerRow;
-                const int d      = (chunk % VecPerRow) * 8;
-                __nv_bfloat16* p = &q_s[row * D + causal_swizzle(row, d)];
-                cp_async<16, Cache::cg>(p, &q_block[row * QRowStride + d]);
+                for (int chunk = tid; chunk < Br * VecPerRow; chunk += Threads) {
+                    const int row    = chunk / VecPerRow;
+                    const int d      = (chunk % VecPerRow) * 8;
+                    __nv_bfloat16* p = &q_s[row * D + causal_swizzle(row, d)];
+                    cp_async<16, Cache::cg>(p, &q_block[row * QRowStride + d]);
+                }
+            } else {
+#pragma unroll
+                for (int chunk = tid; chunk < Br * VecPerRow; chunk += Threads) {
+                    const int row    = chunk / VecPerRow;
+                    const int d      = (chunk % VecPerRow) * 8;
+                    __nv_bfloat16* p = &q_s[row * D + causal_swizzle(row, d)];
+                    if (q0 + row < tokens) {
+                        cp_async<16, Cache::cg>(p, &q_block[row * QRowStride + d]);
+                    } else {
+                        store_vec(p, make_int4(0, 0, 0, 0));
+                    }
+                }
             }
         } else {
 #pragma unroll
             for (int chunk = tid; chunk < Br * VecPerRow; chunk += Threads) {
-                const int row    = chunk / VecPerRow;
-                const int d      = (chunk % VecPerRow) * 8;
-                __nv_bfloat16* p = &q_s[row * D + causal_swizzle(row, d)];
-                if (q0 + row < tokens) {
-                    cp_async<16, Cache::cg>(p, &q_block[row * QRowStride + d]);
+                const int row       = chunk / VecPerRow;
+                const int d         = (chunk % VecPerRow) * 8;
+                const int row_head  = q_head + row / BrToken;
+                const int row_token = q0 + row % BrToken;
+                __nv_bfloat16* p    = &q_s[row * D + causal_swizzle(row, d)];
+                if (row_token < tokens) {
+                    cp_async<16, Cache::cg>(
+                        p, q + causal_q_index<Geometry>(row_head, d, row_token));
                 } else {
                     store_vec(p, make_int4(0, 0, 0, 0));
                 }
@@ -129,7 +155,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     }
     Bf16KvSoftmaxRow state0, state1;
 
-    const int tile_rows     = min(Br, tokens - q0);
+    const int tile_rows     = min(BrToken, tokens - q0);
     const int max_query_abs = base_pos + q0 + tile_rows - 1;
     const int n_block_max   = (max_query_abs / Bc) + 1;
     // The first row's window start is the smallest key the tile sees (0 unless Windowed).
@@ -238,10 +264,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             ninfer::ops::cp_commit();
         }
 
-        const int row0  = warp_row0 + gid;
-        const int row1  = warp_row0 + gid + 8;
-        const int qrow0 = q0 + row0;
-        const int qrow1 = q0 + row1;
+        const int qrow0 = q0 + warp_token_row0 + gid;
+        const int qrow1 = qrow0 + 8;
         const int qabs0 = (qrow0 < tokens) ? base_pos + qrow0 : -1;
         const int qabs1 = (qrow1 < tokens) ? base_pos + qrow1 : -1;
         [[maybe_unused]] const int qlow0 = qabs0 - sliding_window + 1;
@@ -379,10 +403,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     // A full tile needs no mask: every row sees every key. Causally that ends at the first row's
     // position; a window also needs the key tile to start at or after the last row's window start.
     // The three runs are contiguous, in key order, as the K prefetch in step() assumes.
-    const int full_end = q0 + Br <= tokens ? min(n_block_max, (base_pos + q0 + 1) / Bc) : 0;
+    const int full_end = q0 + BrToken <= tokens ? min(n_block_max, (base_pos + q0 + 1) / Bc) : 0;
     int full_begin     = n_block_min;
     if constexpr (Windowed) {
-        const int last_row_low = base_pos + q0 + Br - sliding_window; // last row's window start
+        const int last_row_low = base_pos + q0 + BrToken - sliding_window; // last row's window start
         full_begin = min(n_block_max, max(n_block_min, last_row_low <= 0 ? 0 : div_up(last_row_low, Bc)));
     }
     const int partial_end = max(full_begin, full_end);
@@ -396,18 +420,21 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 #pragma unroll
     for (int n = 0; n < PVNt; ++n) {
         const int d0    = n * 8 + 2 * lid;
-        const int qrow0 = q0 + warp_row0 + gid;
-        const int qrow1 = q0 + warp_row0 + gid + 8;
+        const int qrow0 = q0 + warp_token_row0 + gid;
+        const int qrow1 = qrow0 + 8;
         if (qrow0 < tokens) {
-            bf16_kv_store_pair<Geometry, false>({}, out, q_head, qrow0, d0, width, 0, acc[n][0],
+            bf16_kv_store_pair<Geometry, false>({}, out, warp_head, qrow0, d0, width, 0, acc[n][0],
                                                 acc[n][1], state0.scaled_maximum, state0.sum);
         }
         if (qrow1 < tokens) {
-            bf16_kv_store_pair<Geometry, false>({}, out, q_head, qrow1, d0, width, 0, acc[n][2],
+            bf16_kv_store_pair<Geometry, false>({}, out, warp_head, qrow1, d0, width, 0, acc[n][2],
                                                 acc[n][3], state1.scaled_maximum, state1.sum);
         }
     }
-    causal_zero_rows<Geometry>(out, q_head, tokens, min(q0 + Br, width), tid, Threads);
+    for (int hg = 0; hg < HeadGroup; ++hg) {
+        causal_zero_rows<Geometry>(out, q_head + hg, tokens, min(q0 + BrToken, width), tid,
+                                   Threads);
+    }
 }
 
 

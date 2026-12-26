@@ -113,9 +113,12 @@ void launch_bf16_kv_merge(const CausalAttentionOperands& p, Bf16KvCacheView<Writ
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Geometry, class Schedule, bool Windowed, int Quantized = 0>
+template <class Geometry, class Schedule, bool Windowed, int Quantized = 0, int HeadGroup = 1>
 void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView cache,
                               int sliding_window, cudaStream_t stream) {
+    static_assert(HeadGroup >= 1 && Geometry::QHeads % HeadGroup == 0 &&
+                  Geometry::GroupSize % HeadGroup == 0,
+                  "tiled attention: HeadGroup must divide query heads and KV group size");
     if constexpr (Quantized != 0) {
         static_assert(Geometry::kHeadDim == 128 && Geometry::QHeads == 32 && Geometry::KVHeads == 2,
                       "the quantized tiled route is [128,32,2] only");
@@ -131,10 +134,11 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
         throw std::invalid_argument("BF16 tiled attention: window does not match its instance");
     const auto launch = [&]<class Metadata>(Metadata metadata) {
         constexpr auto kernel =
-            bf16_kv_tiled_mma_kernel<Geometry, Schedule, Metadata, Windowed, Quantized>;
+            bf16_kv_tiled_mma_kernel<Geometry, Schedule, Metadata, Windowed, Quantized, HeadGroup>;
         const int bytes =
             bf16_kv_dynamic_shared<bf16_kv_tiled_shared_bytes<Geometry, Schedule>, kernel>();
-        const dim3 grid(div_up(p.width, Schedule::kQueryRows), Geometry::QHeads);
+        const dim3 grid(div_up(p.width, Schedule::kQueryRows / HeadGroup),
+                        Geometry::QHeads / HeadGroup);
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
             p.q, cache.keys, cache.values, cache.k_codes, cache.v_codes, cache.k_scales,
             cache.v_scales, metadata, p.positions, p.scale, p.out, p.width, sliding_window);

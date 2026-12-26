@@ -42,6 +42,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -403,6 +404,25 @@ struct TilePlan {
     int stages;
 };
 
+int multiprocessor_count() {
+    static std::atomic<int> cached[64];
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+        int count = 0;
+        if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+            count > 0) return count;
+        return 82;
+    }
+    int count = cached[device].load(std::memory_order_relaxed);
+    if (count > 0) return count;
+    if (cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+        count <= 0) {
+        count = 82;
+    }
+    cached[device].store(count, std::memory_order_relaxed);
+    return count;
+}
+
 template <int NT>
 TilePlan tile_plan(std::int32_t n, std::int32_t k) {
     using C                = ConfigFor<NT>;
@@ -411,12 +431,32 @@ TilePlan tile_plan(std::int32_t n, std::int32_t k) {
     // the same at every width from 17 to 64.
     const int tiles        = n / (NT <= 2 ? C::kRows : ConfigFor<4>::kRows);
     const int stages       = k / 256 / kBlocks;
+    const int sm_count     = multiprocessor_count();
+    // Choose the K split that minimises the wave makespan on this device's SM count (a long-K
+    // shape on a small GPU tiles poorly without splitting; the same split on a large GPU only adds
+    // reduce work), with a small fixed penalty for the reduce pass.
     int splits             = 1;
-    if (stages >= 48 / kBlocks) {
-        while (tiles * (splits + 1) <= 4 * 82 && stages / (splits + 1) >= 8) ++splits;
+    float best_cost        = static_cast<float>(stages) * static_cast<float>((tiles + sm_count - 1) / sm_count);
+    // At least two stages per split; the fixed 7-stage-equivalent penalty covers the partial-sum
+    // write/reduce launch (empirically tuned: large shapes stay unsplit on 28-SM cards, long-K
+    // down splits 3x on 82-SM cards, and the 256-row k/v projection splits 5x on both).
+    const int max_splits   = std::min(8, std::max(1, stages / 2));
+    for (int s = 2; s <= max_splits; ++s) {
+        const int max_len = (stages + s - 1) / s;
+        const int waves   = (tiles * s + sm_count - 1) / sm_count;
+        const float cost  = static_cast<float>(max_len * waves) + 7.0F;
+        if (cost + 1e-4F < best_cost) {
+            best_cost = cost;
+            splits    = s;
+        }
     }
     // Two stages of the widest tile fill what one SM's shared memory allows.
-    const int pipeline = NT >= 8 ? 2 : (stages < 24 / kBlocks ? 2 : 3);
+    int pipeline = NT >= 8 ? 2 : (stages < 24 / kBlocks ? 2 : 3);
+    if constexpr (NT == 1) {
+        // A narrow tile has enough shared memory headroom that three stages also pay off at
+        // eight stages of K (Muse's 6656x4096 attention output), where the wide rule used two.
+        pipeline = stages < 8 ? 2 : 3;
+    }
     return {splits, pipeline};
 }
 

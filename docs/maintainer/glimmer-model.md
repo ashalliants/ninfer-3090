@@ -421,6 +421,41 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
 - **cuBLAS A/B knob.** `NINFER_GGML_Q4K_CUBLAS=0` keeps GGML Q4_K prefill on the own GEMM route and
   drops its workspace reservation: at 98,199 tokens the rotated int8 cuBLAS route is worth
   734.8 vs 520.9 tok/s (+41%), 1,067.5 vs 680.3 at 4,215 tokens.
+- **cuBLAS Q4_K prefill tuning (ported from local `cefacade8` + epilogue work).** The rotated-int8
+  dequantiser and token quantiser are templated on Threads/Words/MinBlocks with five width
+  dispatches (256x1 for K<=2048 up to 512x5 MinBlocks=2 above 16384); `store_epilogue`,
+  `swiglu_epilogue` and `add_epilogue` take a (row-group, token) grid with four-row vector
+  loads/stores instead of per-element div/mod; `kGgmlQ4kCublasMinTokens` drops 768 -> 256 so
+  257..767-token trailing chunks stay on cuBLAS.
+- **GQA-shared k8i4 prompt attention.** The tiled route for the `[128,32,2]` k8i4 cache now uses a
+  128-query-row, 8-warp schedule with a `HeadGroup` template: two query heads share each CTA
+  (64 tokens per head, 64 KiB smem, same 8 active warps/SM as two Tiled64 blocks), so each
+  dequantised KV tile is staged once for two heads and CTA count halves. The `k8i4` dequantisers
+  now pack `bf16x2` words directly (no local BF16 arrays). Outputs were bit-identical to the old
+  tiled kernel in the 98,199- and 9,099-token greedy checks. Combined with the cuBLAS tuning,
+  staged-pipeline prefill on 2 x RTX 3060 moves 1,199.0 -> 1,311.3 tok/s at 98,199 tokens
+  (74.9 s prompt), 1,138.8 -> 1,209.7 at 4,215, and 1,365.0 -> 1,476.8 at 9,099.
+- **Wider grouped verify tiles (ported from local Grouped80..128).** Grouped decode/verify now
+  dispatches `rows=width*group` 80/96/112 and <=256 to 80/96/112/128-query-row schedules
+  (MinBlocks=1, KeyRows 32/64, 20-32 KiB smem union, split budget one SM wave instead of two).
+  At 98,199 tokens the grouped attention kernel drops 86.96 -> 74.29 ms (-14.6%) over the same 468
+  launches and long decode 611 -> 596 ms (64 tokens, 103.1 -> 105.7 tok/s; drafts 86/54
+  unchanged). Reordering the FP reductions changes greedy text occasionally beyond 24 tokens
+  (the 9,099-token smoke stays `fad01bfe8db82da7`). The 128-query-row k8i4 schedule is
+  `[128,32,2]`-only; other geometries keep Grouped64.
+- **Small-T Q4_K SM-aware split plan (ported from local `bda03bb82`).** `tile_plan` now builds a
+  wave-makespan cost from the device's actual SM count (28 on RTX 3060) with a 7-stage reduce
+  penalty and 3-stage pipeline for NT=1 at >=8 stages. On this pair the reduce kernel's calls drop
+  534 -> 62 (3.35 -> 2.61 ms) and tile time is unchanged (~539 ms total, weight-bandwidth bound:
+  1993 launches, ~78% of decode kernel time).
+- **Not applicable to upstream Glimmer's drafter:** local `55f8cfde9`'s int8 tensor-core Q4
+  projections live in `ops/dspark/dspark_fp32.cu`, but Glimmer's DFlash2 drafter runs through
+  `qwen3_5/execution/draft.cpp` and standard linear ops (the decode profile has no
+  `dense_projection_*` kernels; only 37 extra small-T calls beyond the target's 2,080). Likewise
+  local `68d508832`'s flattened grouped small-T launch needs `0215d2eee`'s group API for separate
+  gate/up and QKV projections, while upstream already fuses gate+up into one weight and QKV into
+  one `ggml_attn_input_split`. The deeper INT8 FA2 prompt-attention kernel (local `4f2ae4c92`) is
+  not ported yet; global prompt attention still uses BF16 MMA.
 
 ## Not supported yet
 
