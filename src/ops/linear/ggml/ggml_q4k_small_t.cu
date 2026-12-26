@@ -32,7 +32,9 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/smem_limit.h"
 #include "ops/common/mma.cuh"
 #include "ops/linear/ggml/ggml_blocks.cuh"
 #include "ops/linear/ggml/ggml_launch.h"
@@ -786,6 +788,300 @@ void ggml_q4k_small_t_group_launch(const __nv_bfloat16* x,
                 break;
             }
         }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// Fused small-T Q4_K SwiGLU: the gate/up parent [2 * output_rows, k] is read once; gate and up
+// accumulators share each staged activation tile, and the final reduction rounds gate/up to BF16
+// and writes silu(gate) * up exactly as the separate linear + silu_mul pair does (same bits).
+// Used for decode/verify widths 2..16 (NT 1..2).
+template <int NT, int Stages>
+__device__ __forceinline__ void q4k_small_t_swiglu_tile_body(
+    const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
+    const float2* __restrict__ xs, __nv_bfloat16* __restrict__ out, int output_rows, int k,
+    int t, int row_tile, unsigned char* __restrict__ tile_bytes) {
+    using C                    = ConfigFor<NT>;
+    constexpr int kStageBlocks = C::kRowBytes / kBlockBytes;
+    constexpr int M            = C::kMTiles;
+    constexpr int kCols        = 8 * NT;
+    constexpr int kHalfBytes   = C::kWeightBytes;
+    constexpr int kStage       = 2 * kHalfBytes + 8 * NT * (C::kCodeStride + C::kScaleStride);
+    constexpr int kCodesAt     = 2 * kHalfBytes;
+    constexpr int kScalesAt    = kCodesAt + kCols * C::kCodeStride;
+    constexpr int kRowChunks   = C::kRowBytes / 16;
+    constexpr int kWeightHalf  = C::kRows * kRowChunks;
+    constexpr int kCodeChunks  = kCols * C::kCodeBytes / 16;
+    constexpr int kScaleChunks = kCols * C::kScaleBytes / 16;
+    constexpr int kAllChunks   = 2 * kWeightHalf + kCodeChunks + kScaleChunks;
+    constexpr int kChunks      = (kAllChunks + C::kThreads - 1) / C::kThreads;
+
+    const int warp = static_cast<int>(threadIdx.x) / 32;
+    const int lane = static_cast<int>(threadIdx.x) % 32;
+    const int g = lane / 4, l = lane % 4;
+    const int group = warp / C::kPairs, gw = warp % C::kPairs;
+    const int row0   = row_tile * C::kRows;
+    const int blocks = k / 256;
+    const int groups = k / 32;
+    const int all_stages = blocks / kStageBlocks;
+    const int first      = 0;
+    const int stages     = all_stages;
+    const std::size_t row_bytes = static_cast<std::size_t>(blocks) * kBlockBytes;
+
+    const std::uint8_t* chunk_src[kChunks];
+    int chunk_dst[kChunks], chunk_step[kChunks], chunk_bytes[kChunks];
+    bool chunk_live[kChunks];
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        int chunk     = static_cast<int>(threadIdx.x) + C::kThreads * c;
+        chunk_live[c] = chunk < kAllChunks;
+        if (!chunk_live[c]) chunk = 0;
+        if (chunk < 2 * kWeightHalf) {
+            const int half = chunk / kWeightHalf;
+            const int e    = chunk - half * kWeightHalf;
+            const int r = e / kRowChunks, o = 16 * (e % kRowChunks);
+            const std::size_t weight_row =
+                static_cast<std::size_t>(half * output_rows + row0 + r);
+            chunk_src[c]  = w + weight_row * row_bytes +
+                           static_cast<std::size_t>(first) * C::kRowBytes + o;
+            chunk_dst[c]   = half * kHalfBytes + r * C::kRowStride + o;
+            chunk_step[c]  = C::kRowBytes;
+            chunk_bytes[c] = 16;
+        } else if (chunk < 2 * kWeightHalf + kCodeChunks) {
+            const int e = chunk - 2 * kWeightHalf;
+            const int col = e / (C::kCodeBytes / 16), o = 16 * (e % (C::kCodeBytes / 16));
+            const int live = min(col, t - 1);
+            chunk_src[c]  = reinterpret_cast<const std::uint8_t*>(xq) +
+                           static_cast<std::size_t>(live) * k +
+                           static_cast<std::size_t>(first) * C::kCodeBytes + o;
+            chunk_dst[c]   = kCodesAt + col * C::kCodeStride + o;
+            chunk_step[c]  = C::kCodeBytes;
+            chunk_bytes[c] = col < t ? 16 : 0;
+        } else {
+            const int e = chunk - 2 * kWeightHalf - kCodeChunks;
+            const int col = e / (C::kScaleBytes / 16), o = 16 * (e % (C::kScaleBytes / 16));
+            const int live = min(col, t - 1);
+            chunk_src[c]  = reinterpret_cast<const std::uint8_t*>(xs +
+                               static_cast<std::size_t>(live) * groups) +
+                           static_cast<std::size_t>(first) * C::kScaleBytes + o;
+            chunk_dst[c]   = kScalesAt + col * C::kScaleStride + o;
+            chunk_step[c]  = C::kScaleBytes;
+            chunk_bytes[c] = col < t ? 16 : 0;
+        }
+    }
+    const auto issue = [&](int stage) {
+        unsigned char* dst = tile_bytes + (stage % Stages) * kStage;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            if (chunk_live[c]) {
+                ops::cp_async_zfill<16, Cache::cg>(
+                    dst + chunk_dst[c],
+                    chunk_src[c] + static_cast<std::size_t>(stage) * chunk_step[c],
+                    chunk_bytes[c]);
+            }
+        }
+    };
+
+    float acc_g[NT][M][4], acc_u[NT][M][4];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc_g[nt][m][i] = acc_u[nt][m][i] = 0.0F;
+
+#pragma unroll
+    for (int s = 0; s < Stages - 1; ++s) {
+        if (s < stages) issue(s);
+        cp_commit();
+    }
+    const int local_block = gw / 4, j = gw % 4;
+    const int sub_local   = 8 * local_block + 2 * j;
+    for (int s = 0; s < stages; ++s) {
+        cp_wait<Stages - 2>();
+        __syncthreads();
+        if (s + Stages - 1 < stages) issue(s + Stages - 1);
+        cp_commit();
+
+        const unsigned char* stage = tile_bytes + (s % Stages) * kStage;
+        const unsigned char* base_g =
+            stage + group * C::kWarpRows * C::kRowStride + local_block * kBlockBytes;
+        const unsigned char* base_u = base_g + kHalfBytes;
+
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            int b[2][2];
+            float2 cols[2][2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint2 v = *reinterpret_cast<const uint2*>(
+                    stage + kCodesAt + (8 * nt + g) * C::kCodeStride + 32 * (sub_local + h) +
+                    8 * l);
+                b[h][0] = static_cast<int>(v.x);
+                b[h][1] = static_cast<int>(v.y);
+            }
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const float4 v = *reinterpret_cast<const float4*>(
+                    stage + kScalesAt + (8 * nt + 2 * l + c) * C::kScaleStride + 8 * sub_local);
+                cols[0][c] = make_float2(v.x, v.y);
+                cols[1][c] = make_float2(v.z, v.w);
+            }
+            const auto compute_weight = [&](const unsigned char* base,
+                                            float (&acc)[NT][M][4]) {
+                int a[M][2][4];
+#pragma unroll
+                for (int m = 0; m < M; ++m) {
+                    uint2 codes[2];
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        codes[h] = *reinterpret_cast<const uint2*>(
+                            base + (16 * m + 8 * h + g) * C::kRowStride + 16 + 32 * j + 8 * l);
+                    }
+#pragma unroll
+                    for (int sb = 0; sb < 2; ++sb) {
+                        const int shift = 4 * sb;
+                        a[m][sb][0] = static_cast<int>((codes[0].x >> shift) & 0x0F0F0F0FU);
+                        a[m][sb][1] = static_cast<int>((codes[1].x >> shift) & 0x0F0F0F0FU);
+                        a[m][sb][2] = static_cast<int>((codes[0].y >> shift) & 0x0F0F0F0FU);
+                        a[m][sb][3] = static_cast<int>((codes[1].y >> shift) & 0x0F0F0F0FU);
+                    }
+                }
+                float own_scale[2], own_offset[2];
+                pair_scales(*reinterpret_cast<const uint4*>(
+                                base + (lane % C::kWarpRows) * C::kRowStride),
+                            j, own_scale, own_offset);
+                float scale[M][2][2], offset[M][2][2];
+#pragma unroll
+                for (int m = 0; m < M; ++m)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+#pragma unroll
+                        for (int sb = 0; sb < 2; ++sb) {
+                            scale[m][h][sb]  = __shfl_sync(0xFFFFFFFFU, own_scale[sb], 16 * m + 8 * h + g);
+                            offset[m][h][sb] = __shfl_sync(0xFFFFFFFFU, own_offset[sb], 16 * m + 8 * h + g);
+                        }
+                compute_tile(a, scale, offset, b, cols, acc[nt]);
+            };
+            compute_weight(base_g, acc_g);
+            compute_weight(base_u, acc_u);
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+
+    constexpr int kChunkCols = kCols; // NT <= 2: one reduction chunk
+    constexpr std::size_t kPartialFloats =
+        static_cast<std::size_t>(C::kGroups) * C::kPairs * C::kWarpRows * kChunkCols;
+    static_assert(2 * kPartialFloats * sizeof(float) <= Stages * kStage);
+    auto* partial_g = reinterpret_cast<float(*)[C::kPairs][C::kWarpRows][kChunkCols]>(tile_bytes);
+    auto* partial_u = reinterpret_cast<float(*)[C::kPairs][C::kWarpRows][kChunkCols]>(
+        tile_bytes + kPartialFloats * sizeof(float));
+#pragma unroll
+    for (int ct = 0; ct < NT; ++ct)
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int rr = 16 * m + 8 * (i >> 1) + g;
+                const int cc = 8 * ct + 2 * l + (i & 1);
+                partial_g[group][gw][rr][cc] = acc_g[ct][m][i];
+                partial_u[group][gw][rr][cc] = acc_u[ct][m][i];
+            }
+    __syncthreads();
+    for (int e = static_cast<int>(threadIdx.x); e < C::kRows * kCols; e += C::kThreads) {
+        const int r = e / kCols, c = e % kCols;
+        if (c >= t) continue;
+        const int rg = r / C::kWarpRows, rr = r % C::kWarpRows;
+        float sg = 0.0F, su = 0.0F;
+#pragma unroll
+        for (int v = 0; v < C::kPairs; ++v) {
+            sg += partial_g[rg][v][rr][c];
+            su += partial_u[rg][v][rr][c];
+        }
+        const __nv_bfloat16 gb = __float2bfloat16_rn(sg);
+        const __nv_bfloat16 ub = __float2bfloat16_rn(su);
+        const float gf = __bfloat162float(gb), uf = __bfloat162float(ub);
+        out[static_cast<std::size_t>(c) * output_rows + row0 + r] =
+            __float2bfloat16_rn(silu(gf) * uf);
+    }
+}
+
+template <int NT, int Stages>
+__global__ void __launch_bounds__(ConfigFor<NT>::kThreads, 1)
+    q4k_small_t_swiglu_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
+                              const float2* __restrict__ xs, __nv_bfloat16* __restrict__ out,
+                              int output_rows, int k, int t) {
+    extern __shared__ __align__(16) unsigned char tile_bytes[];
+    q4k_small_t_swiglu_tile_body<NT, Stages>(w, xq, xs, out, output_rows, k, t,
+                                             static_cast<int>(blockIdx.x), tile_bytes);
+}
+
+template <int NT>
+void launch_swiglu(const std::uint8_t* w, const std::int8_t* xq, const float2* xs,
+                   __nv_bfloat16* out, int output_rows, int k, int t, cudaStream_t stream) {
+    using C                    = ConfigFor<NT>;
+    constexpr int kStageBytes  = 2 * C::kWeightBytes + 8 * NT * (C::kCodeStride + C::kScaleStride);
+    constexpr int kSharedBytes = 2 * kStageBytes;
+    static_assert(kSharedBytes <= kMaxDynamicSharedBytes);
+    configure_cuda_device_once([] {
+        return cudaFuncSetAttribute(q4k_small_t_swiglu_kernel<NT, 2>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
+    });
+    const dim3 grid(static_cast<unsigned>(output_rows / C::kRows), 1, 1);
+    q4k_small_t_swiglu_kernel<NT, 2>
+        <<<grid, C::kThreads, kSharedBytes, stream>>>(w, xq, xs, out, output_rows, k, t);
+}
+
+bool ggml_q4k_small_t_swiglu_supported(const Weight& weight, std::int32_t t) {
+    if (weight.qtype != QType::GGML_Q4_K || weight.layout != QuantLayout::GgmlBlocks ||
+        weight.ndim != 2 || weight.qdata == nullptr || weight.scales != nullptr ||
+        weight.qhigh != nullptr || weight.n <= 0 || weight.n % 2 != 0 || weight.k <= 0 ||
+        weight.k % 512 != 0 || weight.shape[0] != weight.n || weight.shape[1] != weight.k ||
+        weight.padded_shape[0] != weight.n || weight.padded_shape[1] != weight.k ||
+        reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 != 0) {
+        return false;
+    }
+    if (t < 2 || t > 16 || !ggml_q4k_small_t_supported(weight.n, weight.k, t)) { return false; }
+    const int output_rows = weight.n / 2;
+    if (tile_columns(t) > 2) { return false; }
+    const int c_rows = ConfigFor<2>::kRows;
+    if (output_rows % c_rows != 0) { return false; }
+    const TilePlan plan = tile_columns(t) == 1 ? tile_plan<1>(output_rows, weight.k)
+                                                : tile_plan<2>(output_rows, weight.k);
+    return plan.splits == 1;
+}
+
+std::size_t ggml_q4k_small_t_swiglu_workspace_bytes(const Weight& weight, std::int32_t t) {
+    if (!ggml_q4k_small_t_swiglu_supported(weight, t)) {
+        throw std::invalid_argument("ggml Q4_K small-T SwiGLU: unsupported shape or width");
+    }
+    const std::size_t codes = static_cast<std::size_t>(t) * weight.k;
+    const std::size_t pairs = static_cast<std::size_t>(t) * (weight.k / 32) * sizeof(float2);
+    return (codes + 255) / 256 * 256 + (pairs + 255) / 256 * 256 + 768;
+}
+
+void ggml_q4k_small_t_swiglu_launch(const std::uint8_t* w, const __nv_bfloat16* x,
+                                    __nv_bfloat16* out, std::int32_t gate_up_n, std::int32_t k,
+                                    std::int32_t t, WorkspaceArena& workspace,
+                                    cudaStream_t stream) {
+    if (w == nullptr || x == nullptr || out == nullptr || t < 2 || t > 16 ||
+        !ggml_q4k_small_t_supported(gate_up_n, k, t)) {
+        throw std::invalid_argument("ggml Q4_K small-T SwiGLU: unsupported call");
+    }
+    const int output_rows = gate_up_n / 2;
+    auto scope = workspace.scope();
+    auto* xq   = static_cast<std::int8_t*>(workspace.alloc_bytes(
+        static_cast<std::size_t>(t) * k, 256).data);
+    auto* xs = static_cast<float2*>(workspace.alloc_bytes(
+        static_cast<std::size_t>(t) * (k / 32) * sizeof(float2), 256).data);
+    const int groups = t * (k / 32);
+    q4k_small_t_quantize_kernel<<<(groups + kQuantThreads - 1) / kQuantThreads, kQuantThreads, 0,
+                                  stream>>>(x, groups, xq, xs);
+    if (tile_columns(t) == 1) {
+        launch_swiglu<1>(w, xq, xs, out, output_rows, k, t, stream);
+    } else {
+        launch_swiglu<2>(w, xq, xs, out, output_rows, k, t, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }

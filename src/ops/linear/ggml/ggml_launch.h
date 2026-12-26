@@ -85,6 +85,16 @@ inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 64;
 void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
                              std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
                              WorkspaceArena& workspace, cudaStream_t stream);
+// Fused small-T Q4_K SwiGLU for a [2 * output_rows, k] gate/up GGML parent at T 2..16
+// (registration + split-plan gated by supported): gate and up share each staged activation tile,
+// and the reduce writes silu(gate) * up with the same BF16 rounding as linear + silu_mul.
+[[nodiscard]] bool ggml_q4k_small_t_swiglu_supported(const Weight& weight, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_small_t_swiglu_workspace_bytes(const Weight& weight,
+                                                                 std::int32_t t);
+void ggml_q4k_small_t_swiglu_launch(const std::uint8_t* w, const __nv_bfloat16* x,
+                                    __nv_bfloat16* out, std::int32_t gate_up_n, std::int32_t k,
+                                    std::int32_t t, WorkspaceArena& workspace,
+                                    cudaStream_t stream);
 // The same route with FP32 output (projection_fp32's Q4_K head); no BF16 output rounding.
 void ggml_q4k_small_t_launch_fp32(const std::uint8_t* w, const __nv_bfloat16* x, float* out,
                                   std::int32_t n, std::int32_t k, std::int32_t t,
