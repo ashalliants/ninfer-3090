@@ -5,6 +5,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/schedule.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/operands.h"
 
@@ -113,6 +114,28 @@ __device__ __forceinline__ void i4_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat
     store_vec(reinterpret_cast<int4*>(dst1), hi);
 }
 
+// Packed Lloyd-Max 4-bit keys (group 64): 16 codes are 8 bytes (two indices per byte, low
+// nibble = even dimension), expanded through the Lloyd-Max table to signed INT8 codes.
+__device__ __forceinline__ void rloy4_kv_dequant16(__nv_bfloat16* dst0, __nv_bfloat16* dst1,
+                                                   const std::int8_t* codes, float scale) {
+    const uint2 packed  = load_vec<uint2>(codes);
+    const int4 expanded = kv_cache_lloyd4_expand16(packed);
+    const std::uint32_t words[4] = {static_cast<std::uint32_t>(expanded.x),
+                                    static_cast<std::uint32_t>(expanded.y),
+                                    static_cast<std::uint32_t>(expanded.z),
+                                    static_cast<std::uint32_t>(expanded.w)};
+    const int4 lo = make_int4(static_cast<int>(i8_kv_pair(words[0], 0, 8, scale)),
+                              static_cast<int>(i8_kv_pair(words[0], 16, 24, scale)),
+                              static_cast<int>(i8_kv_pair(words[1], 0, 8, scale)),
+                              static_cast<int>(i8_kv_pair(words[1], 16, 24, scale)));
+    const int4 hi = make_int4(static_cast<int>(i8_kv_pair(words[2], 0, 8, scale)),
+                              static_cast<int>(i8_kv_pair(words[2], 16, 24, scale)),
+                              static_cast<int>(i8_kv_pair(words[3], 0, 8, scale)),
+                              static_cast<int>(i8_kv_pair(words[3], 16, 24, scale)));
+    store_vec(reinterpret_cast<int4*>(dst0), lo);
+    store_vec(reinterpret_cast<int4*>(dst1), hi);
+}
+
 // Dequantizing stage of bf16_kv_stage_tile: rows outside [min_key, max_query_abs] are zeroed
 // the same way (min_key is the tile's smallest window start, 0 unless Windowed).
 template <typename Geometry, class Schedule, int Bits = 8, bool Windowed = false>
@@ -149,6 +172,50 @@ __device__ __forceinline__ void bf16_kv_stage_tile_i8(__nv_bfloat16* dst, const 
             store_vec(reinterpret_cast<int4*>(p0), make_int4(0, 0, 0, 0));
             store_vec(reinterpret_cast<int4*>(p1), make_int4(0, 0, 0, 0));
         }
+    }
+}
+
+template <typename Geometry, class Schedule, int Quantized, bool Key, bool Windowed = false>
+__device__ __forceinline__ void bf16_kv_stage_tile_quant(
+    __nv_bfloat16* dst, const std::int8_t* codes, const __half* scales, int kv_head, int k0,
+    int max_query_abs, int physical_page, int tid, int min_key = 0) {
+    if constexpr (Quantized == kQuantizedK8I4Code) {
+        bf16_kv_stage_tile_i8<Geometry, Schedule, Key ? 8 : 4, Windowed>(
+            dst, codes, scales, kv_head, k0, max_query_abs, physical_page, tid, min_key);
+    } else if constexpr (Quantized == kQuantizedRk4V4Code) {
+        constexpr int D         = Geometry::kHeadDim;
+        constexpr int Bc        = Schedule::kKeyRows;
+        constexpr int Threads   = Schedule::kThreads;
+        constexpr int VecPerRow = D / 16;
+        constexpr int RowBytes  = D / 2;
+        constexpr int Group     = Key ? 64 : 32;
+        const std::int8_t* cache_block =
+            codes + paged_kv_element_offset<RowBytes, Geometry::KVHeads>(
+                        physical_page, kv_head, k0 & kPagedKVPageMask, 0);
+        const __half* scale_block =
+            scales + paged_kv_element_offset<D / Group, Geometry::KVHeads>(
+                         physical_page, kv_head, k0 & kPagedKVPageMask, 0);
+#pragma unroll
+        for (int chunk = tid; chunk < Bc * VecPerRow; chunk += Threads) {
+            const int row = chunk / VecPerRow;
+            const int d   = (chunk % VecPerRow) * 16;
+            auto* p0      = dst + row * D + causal_swizzle(row, d);
+            auto* p1      = dst + row * D + causal_swizzle(row, d + 8);
+            const int key = k0 + row;
+            if (key <= max_query_abs && (!Windowed || key >= min_key)) {
+                const float sc = __half2float(scale_block[row * (D / Group) + d / Group]);
+                if constexpr (Key) {
+                    rloy4_kv_dequant16(p0, p1, cache_block + row * RowBytes + d / 2, sc);
+                } else {
+                    i4_kv_dequant16(p0, p1, cache_block + row * RowBytes + d / 2, sc);
+                }
+            } else {
+                store_vec(reinterpret_cast<int4*>(p0), make_int4(0, 0, 0, 0));
+                store_vec(reinterpret_cast<int4*>(p1), make_int4(0, 0, 0, 0));
+            }
+        }
+    } else {
+        static_assert(Quantized != 0, "bf16_kv_stage_tile_quant needs a quantized route");
     }
 }
 

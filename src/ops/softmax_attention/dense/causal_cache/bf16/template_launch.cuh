@@ -86,8 +86,11 @@ void launch_bf16_kv_grouped_mma(const CausalAttentionOperands& p, Bf16KvCacheVie
     {
         constexpr auto kernel =
             bf16_kv_grouped_mma_kernel<G, S, MultiBatch, Masked, Input, Windowed, Quantized>;
-        constexpr int bytes   = sizeof(Bf16KvGroupedStorage<G, S>);
-        int dynamic           = 0;
+        using KernelStorage = std::conditional_t<Quantized == kQuantizedRk4V4Code,
+                                                 Bf16KvGroupedQuantizedStorage<G, S>,
+                                                 Bf16KvGroupedStorage<G, S>>;
+        constexpr int bytes = sizeof(KernelStorage);
+        int dynamic         = 0;
         if constexpr (bytes > 48 * 1024) dynamic = bf16_kv_dynamic_shared<bytes, kernel>();
         const dim3 grid(G::KVHeads * div_up(p.width * G::GroupSize, S::kQueryRows),
                         partition.capacity, p.batch);
@@ -123,9 +126,10 @@ void launch_bf16_kv_tiled_mma(const CausalAttentionOperands& p, Bf16KvReadView c
         static_assert(Geometry::kHeadDim == 128 && Geometry::QHeads == 32 && Geometry::KVHeads == 2,
                       "the quantized tiled route is [128,32,2] only");
         if (cache.quant_bits != Quantized)
-            throw std::invalid_argument("BF16 tiled attention: quantized launch needs a k8i4 view");
+            throw std::invalid_argument(
+                "BF16 tiled attention: quantized launch needs a matching cache view");
     } else if (cache.quant_bits != 0) {
-        throw std::invalid_argument("BF16 tiled attention: k8i4 view needs the quantized launch");
+        throw std::invalid_argument("BF16 tiled attention: quantized view needs the quantized launch");
     }
     validate_bf16_kv_operands<Geometry>(p, cache);
     if (p.batch != 1)

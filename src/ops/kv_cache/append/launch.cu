@@ -31,7 +31,8 @@ void require_supported_geometry(const Tensor& k, KvCacheStorage storage, const c
     if (is_d256_geometry(k)) return;
     if (is_d128_kv8_geometry(k) && storage == KvCacheStorage::BFloat16) return;
     if (is_d128_kv2_geometry(k) &&
-        (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value))
+        (storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value ||
+         storage == KvCacheStorage::RotatedLloyd4KeyInt4Value))
         return;
     throw std::invalid_argument(message);
 }
@@ -44,8 +45,9 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     Tensor& cache_v   = cache.v_pages;
     if constexpr (Geometry::kHeadDim != kKVCacheAppendFullHeadDim) {
         if (cache.storage != KvCacheStorage::BFloat16 &&
-            cache.storage != KvCacheStorage::Int8KeyInt4Value)
-            throw std::invalid_argument("kv_cache_append: D128 caches are BF16 or k8i4 only");
+            cache.storage != KvCacheStorage::Int8KeyInt4Value &&
+            cache.storage != KvCacheStorage::RotatedLloyd4KeyInt4Value)
+            throw std::invalid_argument("kv_cache_append: D128 caches are BF16, k8i4 or rk4v4 only");
     } else if (cache.storage == KvCacheStorage::Fp8E4M3Row256) {
         Tensor& cache_k_scale = cache.k_scale_pages;
         Tensor& cache_v_scale = cache.v_scale_pages;
@@ -132,6 +134,28 @@ void launch_full(const Tensor& k, const Tensor& v, const Tensor& positions, Cach
     }
 
     if constexpr (Geometry::kHeadDim == 128 && Geometry::KVHeads == 2) {
+        if (cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
+            constexpr int Warps      = kBlock / 32;
+            const std::int64_t units = static_cast<std::int64_t>(tokens) * Geometry::KVHeads;
+            const dim3 grid(static_cast<unsigned>(div_up(units, static_cast<std::int64_t>(Warps))), 1,
+                            MultiBatch ? static_cast<unsigned>(k.ne[3]) : 1U);
+            assert_kv_planes<KvCacheStorage::RotatedLloyd4KeyInt4Value,
+                             KvKeyCodeT<KvCacheStorage::RotatedLloyd4KeyInt4Value>,
+                             KvValueCodeT<KvCacheStorage::RotatedLloyd4KeyInt4Value>,
+                             KvKeyScaleT<KvCacheStorage::RotatedLloyd4KeyInt4Value>,
+                             KvValueScaleT<KvCacheStorage::RotatedLloyd4KeyInt4Value>>();
+            kv_cache_append_full_rk4v4_d128_kernel<Geometry, Metadata, MultiBatch>
+                <<<grid, kBlock, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(k.data),
+                    static_cast<const __nv_bfloat16*>(v.data),
+                    static_cast<const std::int32_t*>(positions.data), metadata,
+                    static_cast<std::uint8_t*>(cache_k.data),
+                    static_cast<std::uint8_t*>(cache_v.data),
+                    static_cast<__half*>(cache.k_scale_pages.data),
+                    static_cast<__half*>(cache.v_scale_pages.data), tokens);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (cache.storage == KvCacheStorage::Int8KeyInt4Value) {
             constexpr int Warps = kBlock / 32;
             const std::int64_t units =

@@ -168,13 +168,14 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const float scale_l2 = scale * kLog2E;
     int physical_page    = block_table[(n_block_min * Bc) >> kPagedKVPageShift];
 
-    // Stage one K/V tile: raw cp.async for BF16 planes, dequantizing stores for k8i4 (the
-    // synchronous stores publish at the same cp_wait/__syncthreads points).
-    const auto stage_tile = [&]<int Bits>(__nv_bfloat16* dst, const __nv_bfloat16* bf16_src,
-                                          const std::int8_t* codes, const __half* scales, int k0v,
-                                          int pagev) {
-        if constexpr (Quantized) {
-            bf16_kv_stage_tile_i8<Geometry, Schedule, Bits, Windowed>(
+    // Stage one K/V tile: raw cp.async for BF16 planes, dequantizing stores for quantized clouds
+    // (the synchronous stores publish at the same cp_wait/__syncthreads points).
+    const auto stage_tile = [&]<int Code, bool Key>(__nv_bfloat16* dst,
+                                                    const __nv_bfloat16* bf16_src,
+                                                    const std::int8_t* codes, const __half* scales,
+                                                    int k0v, int pagev) {
+        if constexpr (Code != kQuantizedBf16Code) {
+            bf16_kv_stage_tile_quant<Geometry, Schedule, Code, Key, Windowed>(
                 dst, codes, scales, kv_head, k0v, max_query_abs, pagev, tid, min_query_low);
         } else {
             bf16_kv_stage_tile<Geometry, Schedule, Windowed>(dst, bf16_src, kv_head, k0v,
@@ -185,9 +186,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
 
     // Prologue: commit Q, then kick off K(n_block_min). The loop's wait<0> below drains both.
     ninfer::ops::cp_commit();
-    stage_tile.template operator()<kv_key_bits(Quantized)>(k_s, cache_k, cache_k_i8,
-                                                             cache_k_scales, n_block_min * Bc,
-                                                             physical_page);
+    stage_tile.template operator()<Quantized, true>(k_s, cache_k, cache_k_i8,
+                                                    cache_k_scales, n_block_min * Bc,
+                                                    physical_page);
     ninfer::ops::cp_commit();
 
     const auto step = [&]<bool FullTile>(int kb) {
@@ -199,11 +200,34 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         ninfer::ops::cp_wait<0>(); // K(kb) landed (also publishes q_s / prev PV done)
         __syncthreads();
 
+        // rk4v4 keys are stored in the normalized-Hadamard basis (symmetric orthonormal H128).
+        // Rotate the staged Q rows once with the same transform so QK stays q.k and the output
+        // needs no inverse rotation.
+        if constexpr (kv_rotates_keys(Quantized)) {
+            if (kb == n_block_min) {
+                constexpr int QWarps = Schedule::kThreads / 32;
+                for (int row = warp; row < Br; row += QWarps) {
+                    float values[4];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int d = lane + 32 * r;
+                        values[r]   = __bfloat162float(q_s[row * D + causal_swizzle(row, d)]);
+                    }
+                    normalized_hadamard_d128_strided_inplace(values, lane);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        const int d = lane + 32 * r;
+                        q_s[row * D + causal_swizzle(row, d)] = __float2bfloat16(values[r]);
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
         // Overlap V(kb) load against the QK MMA below. V is pure BF16 in the cache
         // (this fork's KV-plane typing), not the mixed-precision FP16 V upstream ships.
-        stage_tile.template operator()<kv_value_bits(Quantized)>(v_s, cache_v, cache_v_i8,
-                                                                   cache_v_scales, k0,
-                                                                   physical_page);
+        stage_tile.template operator()<Quantized, false>(v_s, cache_v, cache_v_i8,
+                                                         cache_v_scales, k0, physical_page);
         ninfer::ops::cp_commit();
 
         // S = Q Kᵀ for this warp's 16 rows over all Bc keys, in registers.
@@ -258,9 +282,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         // Prefetch K(kb+1) into the (now-free) K buffer, overlapping the PV MMA.
         if (kb + 1 < n_block_max) {
             physical_page = next_physical_page;
-            stage_tile.template operator()<kv_key_bits(Quantized)>(k_s, cache_k, cache_k_i8,
-                                                                     cache_k_scales, (kb + 1) * Bc,
-                                                                     physical_page);
+            stage_tile.template operator()<Quantized, true>(k_s, cache_k, cache_k_i8,
+                                                            cache_k_scales, (kb + 1) * Bc,
+                                                            physical_page);
             ninfer::ops::cp_commit();
         }
 

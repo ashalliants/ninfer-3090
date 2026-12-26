@@ -63,23 +63,28 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
                 invoke.template operator()<true, false, Windowed, Quantized>();
         }
     };
-    // k8i4 planes: registered only for [128,32,2] (global and windowed); anything else throws
-    // here rather than instantiating the quantized kernels for another geometry.
-    if (cache.quant_bits == kQuantizedK8I4Code) {
-        const auto run_quantized = [&]<bool Windowed>() {
+    // Quantized planes: k8i4 and rk4v4 are registered only for [128,32,2] (global and
+    // windowed); anything else throws here rather than instantiating the kernels elsewhere.
+    if (cache.quant_bits == kQuantizedK8I4Code || cache.quant_bits == kQuantizedRk4V4Code) {
+        const auto run_quantized = [&]<int Code>() {
             if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
-                by_batch.template operator()<Windowed, kQuantizedK8I4Code>();
+                const auto by_window = [&]<bool Windowed>() {
+                    by_batch.template operator()<Windowed, Code>();
+                };
+                if constexpr (kWindowable<G>) {
+                    if (plan.windowed()) return by_window.template operator()<true>();
+                } else if (plan.windowed()) {
+                    throw std::logic_error(
+                        "BF16 grouped attention: this geometry has no windowed instance");
+                }
+                by_window.template operator()<false>();
             } else {
                 throw std::logic_error(
-                    "BF16 grouped attention: the k8i4 route is [128,32,2] only");
+                    "BF16 grouped attention: the quantized route is [128,32,2] only");
             }
         };
-        if constexpr (kWindowable<G>) {
-            if (plan.windowed()) return run_quantized.template operator()<true>();
-        } else if (plan.windowed()) {
-            throw std::logic_error("BF16 grouped attention: this geometry has no windowed instance");
-        }
-        return run_quantized.template operator()<false>();
+        if (cache.quant_bits == kQuantizedK8I4Code) return run_quantized.template operator()<kQuantizedK8I4Code>();
+        return run_quantized.template operator()<kQuantizedRk4V4Code>();
     }
     if (cache.quant_bits != kQuantizedBf16Code)
         throw std::logic_error("BF16 grouped attention: unsupported KV quantization code");
@@ -139,12 +144,12 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
            cudaStream_t stream) {
     const int window  = plan.partition.sliding_window;
     const auto invoke = [&]<bool Windowed, int Quantized>() {
-        if constexpr (Quantized == kQuantizedK8I4Code) {
-            // Two query heads share one 128-row CTA so each dequantized k8i4 KV tile is staged
+        if constexpr (Quantized == kQuantizedK8I4Code || Quantized == kQuantizedRk4V4Code) {
+            // Two query heads share one 128-row CTA so each dequantized KV tile is staged
             // once for both (Glimmer QHeads=32, KVHeads=2): eight warps and 64 KiB shared memory
             // keep the same active warps per SM as two Tiled64 blocks while halving KV work.
             launch_bf16_kv_tiled_mma<G, Bf16KvTiledMmaSchedule<128, 64, 1>, Windowed,
-                                     kQuantizedK8I4Code, 2>(p, cache, window, stream);
+                                     Quantized, 2>(p, cache, window, stream);
         } else if constexpr (G::QHeads == 16) {
             // The plan selects Tiled128 for the [256,16,2] geometry only.
             if (plan.instance == Bf16KvInstance::Tiled128)
@@ -164,20 +169,26 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
                                      Windowed, Quantized>(p, cache, window, stream);
         }
     };
-    if (cache.quant_bits == kQuantizedK8I4Code) {
-        const auto run_quantized = [&]<bool Windowed>() {
+    if (cache.quant_bits == kQuantizedK8I4Code || cache.quant_bits == kQuantizedRk4V4Code) {
+        const auto run_quantized = [&]<int Code>() {
             if constexpr (G::kHeadDim == 128 && G::QHeads == 32 && G::KVHeads == 2) {
-                invoke.template operator()<Windowed, kQuantizedK8I4Code>();
+                const auto by_window = [&]<bool Windowed>() {
+                    invoke.template operator()<Windowed, Code>();
+                };
+                if constexpr (kWindowable<G>) {
+                    if (plan.windowed()) return by_window.template operator()<true>();
+                } else if (plan.windowed()) {
+                    throw std::logic_error(
+                        "BF16 tiled attention: this geometry has no windowed instance");
+                }
+                by_window.template operator()<false>();
             } else {
-                throw std::logic_error("BF16 tiled attention: the k8i4 route is [128,32,2] only");
+                throw std::logic_error(
+                    "BF16 tiled attention: the quantized route is [128,32,2] only");
             }
         };
-        if constexpr (kWindowable<G>) {
-            if (plan.windowed()) return run_quantized.template operator()<true>();
-        } else if (plan.windowed()) {
-            throw std::logic_error("BF16 tiled attention: this geometry has no windowed instance");
-        }
-        return run_quantized.template operator()<false>();
+        if (cache.quant_bits == kQuantizedK8I4Code) return run_quantized.template operator()<kQuantizedK8I4Code>();
+        return run_quantized.template operator()<kQuantizedRk4V4Code>();
     }
     if (cache.quant_bits != kQuantizedBf16Code)
         throw std::logic_error("BF16 tiled attention: unsupported KV quantization code");
@@ -211,7 +222,8 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
                                   PagedKVBatchLayerView cache, const Bf16KvCausalPlan& plan,
                                   WorkspaceArena& workspace, Tensor& out,
                                   const unsigned long long* tree_masks, cudaStream_t stream) {
-    if (cache.storage == KvCacheStorage::Int8KeyInt4Value) {
+    if (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
+        cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value) {
         // Quantize-append first, then read back through the cached routes (their loaders
         // dequantize on stage). The grouped in-kernel append write is BF16-only.
         kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
