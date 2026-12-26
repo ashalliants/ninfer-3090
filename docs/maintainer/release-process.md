@@ -437,3 +437,13 @@ Built entirely locally, with a warm ccache: Windows about 5 minutes, both WSL tr
 - **Give an image smoke test at least 4,000 output tokens, and read the answer.** Glimmer thinks first: at 600 tokens it
   stopped with `finish_reason: length` and an empty `content`, which is not a pass. A generated picture with a known
   word, shape and colour makes the answer checkable.
+
+## Traps hit in v0.28.2
+
+Built entirely locally with a warm ccache: Windows and both WSL trees finished in about six minutes, side by side.
+
+- **Run WSL helper scripts with `bash`, not `bash -l`, when they end in `exit`.** One packaging script printed `rc=0`
+  and still returned 1; the same script under plain `bash` returned 0. The likely cause is that a login shell runs
+  `~/.bash_logout` on `exit`, which can fail without a console. Set `PATH` to CUDA 12.8 inside the script instead.
+- **For a Linux host-memory change, read `/proc/PID/maps` in the smoke test.** Adding up the `rw-s /dev/zero` mappings of
+  the packaged server checked the notes' main figure (78 MiB) on the binary that ships.
