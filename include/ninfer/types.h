@@ -972,6 +972,11 @@ struct EngineOptions {
     // Empty: every layer stores kv_cache. Qwen3.5-family models only; it must name every
     // full-attention layer and mix at least two formats.
     std::vector<KvCacheStorage> kv_layers;
+    // Sliding-window KV ring (--sliding-ring): sliding-window attention layers keep their KV in a
+    // cyclic ring of their window plus one prefill chunk instead of growing through the paged
+    // cache. Opt-in; Muse Glimmer only, one lane, without prefix reuse, prompt grafts or suspend
+    // (no ring state travels through the checkpoints).
+    bool kv_sliding_ring = false;
     // Value centring of the 4-bit KV value planes (rk8v4, rk4v4 layers; Qwen3.5-family models):
     // each attention layer's calibrated value mean is subtracted before the values are stored and
     // added back to the attention output. Exact in real arithmetic; it shrinks the int4 rounding

@@ -14,7 +14,10 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys = 262144;
+// The largest visible-key interval a causal attention envelope may name: up to the 1M context
+// of the streaming models (was 262,144 before the sliding-window KV ring, which lets a
+// Glimmer-class model reach that context on a pair of 12 GB cards).
+inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys = 1048576;
 
 struct CausalAttentionExecutionEnvelope {
     std::uint32_t min_visible_keys = 0;

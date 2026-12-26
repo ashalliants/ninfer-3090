@@ -44,6 +44,7 @@ ninfer model.ninfer --devices 0,1,2 --stage-layers 20,22,22 --prompt "..."
 | **KV formats** | `int8` and `rk4v4`; Muse Glimmer's `k8i4`. The others are accepted but have not been checked on a split |
 | **Images** | The vision tower stays on the first GPU, resident or with `--vision-residency overlay` |
 | **Cache** | Prefix reuse, and pausing and replaying a request when KV runs short |
+| **Prefill** | Stage 0 of chunk k+1 overlaps the last stage of chunk k through the staged prefill pipeline (one lane, two stages, text only, no checkpoints/MTP/vision/GDN; `NINFER_PREFILL_PIPELINE=0` turns it off; +~260 MiB DFlash feature slot at chunk 4,096): 98,199-token prompt 734.8 -> 1,199.0 tok/s on 2 x RTX 3060 |
 
 Qwen3.6-35B-A3B is accepted too, with no split result recorded here.
 

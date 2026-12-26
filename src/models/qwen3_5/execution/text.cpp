@@ -167,7 +167,8 @@ private:
 } // namespace
 
 void DFlashFeatureSink::begin(const Tensor& value) {
-    const bool prefill = features != nullptr && positions != nullptr && batch_features == nullptr;
+    const bool prefill = features.data != nullptr && positions.data != nullptr &&
+                         batch_features == nullptr;
     const bool batch   = batch_features != nullptr && batch_lanes != nullptr &&
                        batch_valid_columns != nullptr && batch_width > 0 && batch_size > 0;
     if ((!prefill && !batch) || layers.empty()) {
@@ -184,7 +185,7 @@ void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream
     const auto it = std::find(layers.begin(), layers.end(), layer);
     if (it == layers.end()) { return; }
     const std::size_t index = static_cast<std::size_t>(it - layers.begin());
-    Tensor* destination     = batch_features != nullptr ? batch_features : features;
+    Tensor* destination     = batch_features != nullptr ? batch_features : &features;
     if (layers.size() > 32 || active_tokens <= 0 || value.dtype != DType::BF16 ||
         destination == nullptr ||
         value.ne[0] * static_cast<std::int32_t>(layers.size()) != destination->ne[0] ||
@@ -202,25 +203,29 @@ void DFlashFeatureSink::capture_layer(int layer, const Tensor& value, cudaStream
         captured_mask |= 1U << index;
         return;
     }
-    if (active_tokens > features->ne[1]) {
+    if (active_tokens > features.ne[1]) {
         throw std::logic_error("DFlash prefill feature capture exceeds its buffer");
     }
     const std::size_t element_bytes = dtype_size(DType::BF16);
     const std::size_t width_bytes   = static_cast<std::size_t>(value.ne[0]) * element_bytes;
     const std::size_t source_pitch  = static_cast<std::size_t>(value.nb[1]);
-    const std::size_t target_pitch  = static_cast<std::size_t>(features->nb[1]);
-    auto* target                    = static_cast<std::byte*>(features->data) + index * width_bytes;
+    const std::size_t target_pitch  = static_cast<std::size_t>(features.nb[1]);
+    auto* target                    = static_cast<std::byte*>(features.data) + index * width_bytes;
     CUDA_CHECK(cudaMemcpy2DAsync(target, target_pitch, value.data, source_pitch, width_bytes,
                                  static_cast<std::size_t>(active_tokens), cudaMemcpyDeviceToDevice,
                                  stream));
     captured_mask |= 1U << index;
 }
 
-void DFlashFeatureSink::capture_positions(const Tensor& source, cudaStream_t stream) {
+void DFlashFeatureSink::verify_captured() const {
     const std::uint32_t complete_mask = layers.size() == 32 ? ~0U : ((1U << layers.size()) - 1U);
     if (captured_mask != complete_mask) {
         throw std::logic_error("DFlash target call did not publish every feature layer");
     }
+}
+
+void DFlashFeatureSink::capture_positions(const Tensor& source, cudaStream_t stream) {
+    verify_captured();
     if (batch_features != nullptr) {
         if (source.dtype != DType::I32 || source.ne[0] != batch_width ||
             source.ne[1] != batch_size) {
@@ -228,11 +233,18 @@ void DFlashFeatureSink::capture_positions(const Tensor& source, cudaStream_t str
         }
         return;
     }
+    stage_positions(source, stream);
+}
+
+void DFlashFeatureSink::stage_positions(const Tensor& source, cudaStream_t stream) {
+    if (batch_features != nullptr) {
+        throw std::logic_error("DFlash batch feature positions cannot be staged");
+    }
     if (active_tokens <= 0 || source.dtype != DType::I32 || source.ne[0] != active_tokens ||
-        positions == nullptr || active_tokens > positions->ne[0]) {
+        positions.data == nullptr || active_tokens > positions.ne[0]) {
         throw std::logic_error("DFlash feature positions are invalid");
     }
-    CUDA_CHECK(cudaMemcpyAsync(positions->data, source.data,
+    CUDA_CHECK(cudaMemcpyAsync(positions.data, source.data,
                                static_cast<std::size_t>(active_tokens) * sizeof(std::int32_t),
                                cudaMemcpyDeviceToDevice, stream));
 }
@@ -241,8 +253,8 @@ void DFlashFeatureSink::consume_prefill_chunk(std::int32_t tokens, bool rewrite_
     if (!consume_prefill || tokens != active_tokens) {
         throw std::logic_error("DFlash prefill feature consumer is unavailable");
     }
-    Tensor feature_window  = features->slice(1, 0, tokens);
-    Tensor position_window = positions->slice(0, 0, tokens);
+    Tensor feature_window  = features.slice(1, 0, tokens);
+    Tensor position_window = positions.slice(0, 0, tokens);
     consume_prefill(feature_window, position_window, rewrite_checkpoint);
 }
 
@@ -1715,7 +1727,8 @@ StageFeatureCollector stage_features(const TextParameters& text, std::size_t sta
 // 0's layers capture directly; a later stage collects its feature layers into one block that crosses
 // back to rank 0 after the residual, where the tap reads each layer's columns as if captured there.
 template <class Tap>
-void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
+void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap, bool defer_tail,
+                             bool return_residual, std::uint32_t* slot_out) {
     StageRuntime& runtime    = *stage_runtime_;
     const std::size_t stages = parameters_.text.rank_count;
     if (runtime.forward.size() + 1 != stages || runtime.control.size() + 1 != stages ||
@@ -1724,9 +1737,9 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
     }
     const std::uint32_t slot = runtime.next_slot;
     runtime.next_slot        = (slot + 1U) % static_cast<std::uint32_t>(runtime.forward.front().slots());
+    if (slot_out != nullptr) { *slot_out = slot; }
 
     std::array<StageFeatureCollector, kMaxRanks> features{};
-    std::size_t widest_features = 0;
     if constexpr (Tap::enabled) {
         for (std::size_t stage = 1; stage < stages; ++stage) {
             features[stage] = stage_features(parameters_.text, stage, tap.layers);
@@ -1734,7 +1747,6 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
             if (runtime.features.size() + 1 != stages || !runtime.features[stage - 1]) {
                 throw std::logic_error("a pipeline stage holding DFlash feature layers has no link");
             }
-            widest_features = std::max(widest_features, features[stage].count);
         }
     }
 
@@ -1826,27 +1838,63 @@ void TextContext::run_staged(Tensor& x, Phase ph, Tap& tap) {
         }
         if (stage + 1 < stages) {
             runtime.forward[stage].send(stage_x.data, stage_x.bytes(), slot, ctx_.stream);
-        } else {
+        } else if (return_residual) {
             runtime.back->send(stage_x.data, stage_x.bytes(), slot, ctx_.stream);
         }
     }
-    runtime.back->recv(x.data, x.bytes(), slot, entry_stream);
+    if (!defer_tail) { finish_staged_tail(&x, tap, slot, true); }
+}
 
+template <class Tap>
+void TextContext::finish_staged_tail(Tensor* residual, Tap& tap, std::uint32_t slot,
+                                     bool return_residual) {
+    StageRuntime& runtime    = *stage_runtime_;
+    const std::size_t stages = parameters_.text.rank_count;
+    if (runtime.forward.size() + 1 != stages || runtime.control.size() + 1 != stages ||
+        !runtime.back.has_value()) {
+        throw std::logic_error("stage runtime does not match the model's stages");
+    }
+    ScopedDeviceRank rank_guard(ctx_, 0);
+    ScopedArenaRank arena_guard(work_, 0);
+    auto scope                      = work_.scope();
+    const cudaStream_t entry_stream = ctx_.stream_for_rank(0);
+    if (return_residual) {
+        if (residual == nullptr || residual->data == nullptr) {
+            throw std::logic_error("a pipeline tail returning the residual has no buffer");
+        }
+        runtime.back->recv(residual->data, residual->bytes(), slot, entry_stream);
+    }
     if constexpr (Tap::enabled) {
-        if (widest_features == 0) { return; }
-        // One rank-0 block holds each later stage's features in turn; the stream orders every
-        // capture out of it before the next stage's block overwrites it.
-        Tensor relay = work_.alloc(
-            x.dtype, {x.ne[0], x.ne[1] * static_cast<std::int32_t>(widest_features)});
+        if (tap.active_tokens <= 0) {
+            throw std::logic_error("a pipelined feature tap has no active tokens");
+        }
+        const std::int32_t tokens = tap.active_tokens;
+        std::array<StageFeatureCollector, kMaxRanks> features{};
+        std::size_t widest_features = 0;
         for (std::size_t stage = 1; stage < stages; ++stage) {
-            const StageFeatureCollector& collected = features[stage];
-            if (collected.count == 0) { continue; }
-            Tensor block = relay.slice(1, 0, x.ne[1] * static_cast<std::int32_t>(collected.count));
-            runtime.features[stage - 1]->recv(block.data, block.bytes(), slot, entry_stream);
-            for (std::size_t i = 0; i < collected.count; ++i) {
-                tap.capture_layer(static_cast<int>(collected.layers[i]),
-                                  block.slice(1, static_cast<std::int32_t>(i) * x.ne[1], x.ne[1]),
-                                  entry_stream);
+            features[stage] = stage_features(parameters_.text, stage, tap.layers);
+            if (features[stage].count == 0) { continue; }
+            if (runtime.features.size() + 1 != stages || !runtime.features[stage - 1]) {
+                throw std::logic_error("a pipeline stage holding DFlash feature layers has no link");
+            }
+            widest_features = std::max(widest_features, features[stage].count);
+        }
+        if (widest_features != 0) {
+            const std::int32_t hidden = dimension(config_.hidden_size);
+            // One rank-0 block holds each later stage's features in turn; the stream orders every
+            // capture out of it before the next stage's block overwrites it.
+            Tensor relay = work_.alloc(DType::BF16,
+                                       {hidden, tokens * static_cast<std::int32_t>(widest_features)});
+            for (std::size_t stage = 1; stage < stages; ++stage) {
+                const StageFeatureCollector& collected = features[stage];
+                if (collected.count == 0) { continue; }
+                Tensor block = relay.slice(1, 0, tokens * static_cast<std::int32_t>(collected.count));
+                runtime.features[stage - 1]->recv(block.data, block.bytes(), slot, entry_stream);
+                for (std::size_t i = 0; i < collected.count; ++i) {
+                    tap.capture_layer(static_cast<int>(collected.layers[i]),
+                                      block.slice(1, static_cast<std::int32_t>(i) * tokens, tokens),
+                                      entry_stream);
+                }
             }
         }
     }
@@ -1875,9 +1923,14 @@ void TextContext::run_layers(Tensor& x, Phase ph) {
 template <class Tap>
 PrefillChunkResult
 TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_prefill,
-                          const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end) {
+                          const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end,
+                          PrefillPipelineRecord* pipeline) {
     runtime::ExecutionTimingRecorder timing;
     if (ids.empty()) { throw std::invalid_argument("TextContext::prefill requires tokens"); }
+    if (pipeline != nullptr &&
+        (multimodal != nullptr || text_prefill == nullptr || prefill_slice_ != nullptr)) {
+        throw std::logic_error("pipelined prefill is text-only and cannot slice");
+    }
     if (ids.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::overflow_error("TextContext::prefill token count exceeds int32");
     }
@@ -2105,9 +2158,22 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     }
                     return PrefillChunkResult{.partial = true, .timing = timing.finish()};
                 }
+            } else if (pipeline != nullptr) {
+                run_staged(x, Phase::Prefill, tap, /*defer_tail=*/true, pipeline->returns_residual,
+                           &pipeline->slot);
+                if constexpr (requires { tap.active_tokens; }) {
+                    pipeline->captured_mask = tap.captured_mask;
+                    pipeline->dflash         = true;
+                }
+                if constexpr (requires { tap.stage_positions(positions, s); }) {
+                    tap.stage_positions(positions, s);
+                }
+                pipeline->tokens    = static_cast<std::uint32_t>(len);
+                pipeline->text_base = base + static_cast<std::uint32_t>(t0);
             } else {
                 run_layers(x, Phase::Prefill, tap);
             }
+            if (pipeline == nullptr) {
             if constexpr (requires { tap.capture_positions(positions, s); }) {
                 tap.capture_positions(positions, s);
             }
@@ -2197,11 +2263,14 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                                            checkpoint_hidden.data, checkpoint_hidden.bytes(),
                                            cudaMemcpyDeviceToDevice, s));
             }
+            }
         }
 
-        if constexpr (requires { tap.consume_prefill_chunk(len, false); }) {
-            work_.reset();
-            tap.consume_prefill_chunk(len, split_rel > 0 && t0 + len == split_rel);
+        if (pipeline == nullptr) {
+            if constexpr (requires { tap.consume_prefill_chunk(len, false); }) {
+                work_.reset();
+                tap.consume_prefill_chunk(len, split_rel > 0 && t0 + len == split_rel);
+            }
         }
 
         t0 += len;
@@ -2213,6 +2282,13 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     prefill_state_split_boundaries_ = {};
     active_state_split_column_      = -1;
     active_state_cut_count_         = 0;
+
+    if (pipeline != nullptr) {
+        work_.reset();
+        return PrefillChunkResult{.processed_tokens = static_cast<std::uint32_t>(t0),
+                                  .finalized        = false,
+                                  .timing           = timing.finish()};
+    }
 
     if (prefill_gpu_timer_) { prefill_gpu_timer_->record_stop(); }
     timing.begin_wait();
@@ -2672,6 +2748,117 @@ PrefillChunkResult TextContext::prefill_chunk(const qwen3_5::PreparedPromptData&
     const MultimodalPrefill multimodal{tokens, input.positions, &vision, begin, input.rope_delta};
     return prefill_impl(tokens.subspan(begin, nominal_length), nullptr, &multimodal, sink,
                         finalize_at_end);
+}
+
+PrefillChunkResult TextContext::prefill_chunk_pipelined(std::span<const int> full_ids,
+                                                        std::uint32_t begin,
+                                                        std::uint32_t nominal_length,
+                                                        PrefillPipelineRecord& record,
+                                                        std::span<const std::int32_t> rope_positions) {
+    if (begin >= full_ids.size() || nominal_length == 0 ||
+        nominal_length > full_ids.size() - begin) {
+        throw std::invalid_argument("pipelined text prefill chunk is outside the prompt");
+    }
+    record.tokens        = 0;
+    record.text_base     = 0;
+    record.captured_mask = 0;
+    record.dflash        = false;
+    const TextPrefill text_prefill{full_ids, begin, rope_positions};
+    NullTap tap;
+    return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, tap, false,
+                        &record);
+}
+
+PrefillChunkResult TextContext::prefill_chunk_pipelined(std::span<const int> full_ids,
+                                                        std::uint32_t begin,
+                                                        std::uint32_t nominal_length,
+                                                        DFlashFeatureSink& sink,
+                                                        PrefillPipelineRecord& record,
+                                                        std::span<const std::int32_t> rope_positions) {
+    if (begin >= full_ids.size() || nominal_length == 0 ||
+        nominal_length > full_ids.size() - begin) {
+        throw std::invalid_argument("pipelined text prefill chunk is outside the prompt");
+    }
+    record.tokens        = 0;
+    record.text_base     = 0;
+    record.captured_mask = 0;
+    const TextPrefill text_prefill{full_ids, begin, rope_positions};
+    return prefill_impl(full_ids.subspan(begin, nominal_length), &text_prefill, nullptr, sink,
+                        false, &record);
+}
+
+template <class Tap>
+PrefillChunkResult TextContext::finish_prefill_pipeline_impl(Tap& tap, PrefillPipelineRecord& record,
+                                                             bool finalize_at_end) {
+    if (stage_runtime_ == nullptr) {
+        throw std::logic_error("pipelined prefill finish needs a stage runtime");
+    }
+    if (record.tokens == 0 || record.tokens > prefill_chunk_) {
+        throw std::logic_error("pipelined prefill finish has an invalid chunk width");
+    }
+    if (prefill_split_frontier_ >= 0 || prefill_state_split_frontier_ >= 0 ||
+        rewrite_checkpoint_hidden_output_ != nullptr) {
+        throw std::logic_error("pipelined prefill finish does not carry checkpoints");
+    }
+    const int T              = static_cast<int>(record.tokens);
+    const std::uint32_t base = record.text_base;
+    runtime::ExecutionTimingRecorder timing;
+    work_.reset();
+    if (prefill_gpu_timer_ && finalize_at_end) { prefill_gpu_timer_->start(); }
+    {
+        ScopedDeviceRank rank_guard(ctx_, 0);
+        ScopedArenaRank arena_guard(work_, 0);
+        cudaStream_t s = ctx_.stream_for_rank(0);
+        Tensor x;
+        if (finalize_at_end) {
+            x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), T});
+        }
+        finish_staged_tail(finalize_at_end ? &x : nullptr, tap, record.slot, finalize_at_end);
+        if constexpr (requires { tap.verify_captured(); }) { tap.verify_captured(); }
+        if (finalize_at_end) {
+            const int base_i = static_cast<int>(base);
+            Tensor xf = prefill_hidden_.data != nullptr
+                            ? matrix_window(prefill_hidden_, T)
+                            : work_.alloc(DType::BF16, {dimension(config_.hidden_size), T});
+            ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps,
+                         !config_.glimmer && !config_.minicpm5, xf, s);
+            sample_prompt_end(xf.slice(1, T - 1, 1), base_i + T);
+            if (mtp_enabled() && io_.mtp.has_value()) {
+                throw std::logic_error("pipelined prefill does not carry MTP");
+            }
+        }
+        if constexpr (requires { tap.consume_prefill_chunk(std::int32_t{}, false); }) {
+            work_.reset();
+            tap.consume_prefill_chunk(T, false);
+        }
+    }
+    if (finalize_at_end) {
+        if (prefill_gpu_timer_) { prefill_gpu_timer_->record_stop(); }
+        timing.begin_wait();
+        ctx_.synchronize();
+        timing.end_wait();
+        if (prefill_gpu_timer_) {
+            timing.include({.gpu_elapsed_ns = static_cast<std::uint64_t>(
+                                static_cast<double>(prefill_gpu_timer_->elapsed_ms()) * 1.0e6 +
+                                0.5)});
+        }
+        work_.reset();
+    }
+    return PrefillChunkResult{.processed_tokens = record.tokens,
+                              .finalized        = finalize_at_end,
+                              .timing           = timing.finish()};
+}
+
+PrefillChunkResult TextContext::finish_prefill_pipeline(PrefillPipelineRecord& record,
+                                                        bool finalize_at_end) {
+    NullTap tap;
+    return finish_prefill_pipeline_impl(tap, record, finalize_at_end);
+}
+
+PrefillChunkResult TextContext::finish_prefill_pipeline(DFlashFeatureSink& sink,
+                                                        PrefillPipelineRecord& record,
+                                                        bool finalize_at_end) {
+    return finish_prefill_pipeline_impl(sink, record, finalize_at_end);
 }
 
 PrefillChunkResult TextContext::scout_chunk(const TextPrefill& prompt, std::uint32_t u_begin,

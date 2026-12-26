@@ -147,22 +147,23 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     require_matrix(base_positions, DType::I32, batch, 1, op, "base_positions");
     require_matrix(kv_table_rows, DType::I32, batch, 1, op, "kv_table_rows");
     detail::KvCompactTreeArgs args{};
-    const Tensor& tables = layers.front().block_tables;
     for (std::size_t l = 0; l < layers.size(); ++l) {
         const auto& layer = layers[l];
         if (layer.storage != KvCacheStorage::BFloat16 || layer.head_dim != 128 ||
-            layer.num_kv_heads != 2 || layer.block_tables.data != tables.data ||
-            layer.k_pages.data == nullptr || layer.v_pages.data == nullptr) {
-            refuse(op, "every layer must be a BF16 [128, 2 heads] cache over one table matrix");
+            layer.num_kv_heads != 2 || layer.block_tables.data == nullptr ||
+            layer.block_tables.dtype != DType::I32 || !layer.block_tables.is_contiguous() ||
+            layer.block_tables.ne[0] <= 0 || layer.k_pages.data == nullptr ||
+            layer.v_pages.data == nullptr) {
+            refuse(op, "every layer must be a BF16 [128, 2 heads] cache over an int32 block table");
         }
-        args.keys[l]   = static_cast<__nv_bfloat16*>(layer.k_pages.data);
-        args.values[l] = static_cast<__nv_bfloat16*>(layer.v_pages.data);
+        args.keys[l]          = static_cast<__nv_bfloat16*>(layer.k_pages.data);
+        args.values[l]        = static_cast<__nv_bfloat16*>(layer.v_pages.data);
+        args.tables[l]        = static_cast<const std::int32_t*>(layer.block_tables.data);
+        args.table_strides[l] = layer.block_tables.ne[0];
     }
-    args.tables         = static_cast<const std::int32_t*>(tables.data);
     args.table_rows     = static_cast<const std::int32_t*>(kv_table_rows.data);
     args.base_positions = static_cast<const std::int32_t*>(base_positions.data);
     args.path           = static_cast<const std::int32_t*>(path.data);
-    args.table_stride   = tables.ne[0];
     args.width          = width;
     detail::kv_cache_compact_tree_launch(args, static_cast<int>(layers.size()), batch, stream);
 }

@@ -218,6 +218,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
             0,
             sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend) : 0,
             dflash_prefill_host_ingress,
+            nullptr,
             sequence.rope_delta};
         context.prefill_gpu_timer = &prefill_gpu_timer_;
         context.execution.steering = steering_rows(sequence);

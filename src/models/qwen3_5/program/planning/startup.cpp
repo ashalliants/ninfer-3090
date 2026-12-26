@@ -178,6 +178,35 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     for (LayoutBuilder& each : builders) { builder_pointers.push_back(&each); }
     LayoutBuilder& builder = builders.front();
 
+    // Sliding-window ring cache (EngineOptions::kv_sliding_ring): one flag per full-attention
+    // layer, true where the layer is a sliding-window layer of the model.
+    std::vector<std::uint8_t> text_sliding;
+    std::uint32_t sliding_window = 0;
+    if (plan.sliding_ring) {
+        if (!config.glimmer || config.glimmer->sliding_window == 0) {
+            throw std::invalid_argument(
+                "--sliding-ring needs a model with sliding-window attention layers (Muse Glimmer)");
+        }
+        text_sliding.assign(config.full_attention_layers, false);
+        std::uint32_t attention_index = 0;
+        for (std::size_t layer = 0; layer < config.layer_types.size(); ++layer) {
+            if (config.layer_types[layer] != MixerKind::FullAttention) { continue; }
+            if (attention_index >= text_sliding.size()) {
+                throw std::logic_error(
+                    "Qwen3.5 layer types name more attention layers than the model count");
+            }
+            text_sliding[attention_index] =
+                layer < config.glimmer->sliding.size() && config.glimmer->sliding[layer] ? 1U : 0U;
+            ++attention_index;
+        }
+        if (attention_index != text_sliding.size() ||
+            std::none_of(text_sliding.begin(), text_sliding.end(),
+                         [](std::uint8_t sliding) { return sliding != 0; })) {
+            throw std::invalid_argument("--sliding-ring found no sliding-window layer to ring");
+        }
+        sliding_window = config.glimmer->sliding_window;
+    }
+
     std::vector<std::size_t> attention_layer_rank;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
@@ -218,6 +247,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             .text_physical_page_groups = physical_pages,
             .mtp_physical_page_groups  = mtp_physical_pages,
             .text_layer_rank           = std::move(attention_layer_rank),
+            .text_sliding_layers       = std::move(text_sliding),
+            .text_sliding_window       = sliding_window,
+            .text_prefill_chunk        = static_cast<std::uint32_t>(effective_prefill_chunk),
         });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -332,6 +364,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 "DFlash prefill target features");
             dflash.prefill_positions = add_tensor(builder, DType::I32, {effective_prefill_chunk},
                                                   "DFlash prefill target positions");
+            dflash.prefill_features_alt = add_tensor(
+                builder, DType::BF16,
+                {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
+                 effective_prefill_chunk},
+                "DFlash prefill target features (pipeline slot 1)");
+            dflash.prefill_positions_alt = add_tensor(
+                builder, DType::I32, {effective_prefill_chunk},
+                "DFlash prefill target positions (pipeline slot 1)");
             dflash.pending_features  = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
@@ -1319,6 +1359,34 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                 "(ninfer_qwen3_5_context_rows_real_test, 2026-11-10): use --max-concurrency 1");
         }
     }
+    if (options.kv_sliding_ring) {
+        const TextConfig& text = parameters.model.config().text;
+        const bool sliding_model =
+            text.glimmer.has_value() && text.glimmer->sliding_window != 0 &&
+            std::any_of(text.glimmer->sliding.begin(), text.glimmer->sliding.end(),
+                        [](bool sliding) { return sliding; });
+        if (!sliding_model) {
+            throw std::invalid_argument(
+                "--sliding-ring needs a model with sliding-window attention layers");
+        }
+        if (options.max_concurrency != 1) {
+            throw std::invalid_argument("--sliding-ring supports one lane (--max-concurrency 1)");
+        }
+        if (options.context_cache.enabled) {
+            throw std::invalid_argument(
+                "--sliding-ring needs --no-prefix-reuse: prefix reuse and pause snapshots carry "
+                "no ring state");
+        }
+        if (options.context_store.enabled()) {
+            throw std::invalid_argument("--sliding-ring cannot use --context-store");
+        }
+        if (!options.grafts.empty()) {
+            throw std::invalid_argument("--sliding-ring cannot use prompt grafts");
+        }
+        if (options.suspend.enabled) {
+            throw std::invalid_argument("--sliding-ring cannot use model suspend");
+        }
+    }
     if (device.compute_capability() != 70 && device.compute_capability() != 80 &&
         device.compute_capability() != 86 && device.compute_capability() != 89) {
         throw std::invalid_argument(
@@ -1416,6 +1484,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_layers            = inputs.kv_layers;
     impl->adaptive_draft_tokens = inputs.adaptive_draft_tokens;
     impl->draft_tree            = inputs.draft_tree;
+    impl->sliding_ring          = inputs.sliding_ring;
     impl->mtp_batch_window      = inputs.mtp_batch_window;
     impl->lossy_prefill        = inputs.lossy_prefill;
     impl->round_shapes = speculative_round_shapes(inputs.speculative_backend, inputs.draft_window,
@@ -1650,6 +1719,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
         .draft_tree           = draft_tree_enabled(options, parameters),
+        .sliding_ring         = options.kv_sliding_ring,
         .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),

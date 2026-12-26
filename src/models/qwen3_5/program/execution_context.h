@@ -73,6 +73,9 @@ struct PrefillContext {
     std::uint32_t mtp_proposal_extent                          = 0;
     std::int32_t dflash_kv_table_row                           = 0;
     qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
+    // Set by the pipelined prefill path: recorded after each host-to-device ingress copy so the
+    // host does not overwrite its pinned ingress slot while that copy is still pending.
+    CudaCompletionEvent* dflash_prefill_ingress_copied = nullptr;
     std::int32_t rope_delta                                    = 0;
     CudaEventTimer* prefill_gpu_timer                          = nullptr;
     // Set when this request asked for the first token's log-probabilities.
@@ -267,7 +270,8 @@ void mtp_plain_decode_batch(MtpPlainBatchContext& state, std::int32_t batch_size
                             DecodeGraphExecutable* executable);
 
 [[nodiscard]] DFlashFeatureSink
-dflash_feature_sink(PrefillContext& state, DFlashFeatureSink::PrefillConsumer consume_prefill = {});
+dflash_feature_sink(PrefillContext& state, DFlashFeatureSink::PrefillConsumer consume_prefill = {},
+                    std::uint32_t prefill_slot = 0, std::uint32_t initial_captured_mask = 0);
 void dflash_append_context(DFlashAppendContext& state, const Tensor& features,
                            const Tensor& positions, const Tensor& commit_counts,
                            const Tensor& lanes, const Tensor& table_rows,

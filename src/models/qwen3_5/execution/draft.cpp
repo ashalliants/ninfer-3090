@@ -63,17 +63,21 @@ DFlashPersistentState& dflash_state(DFlashBatchContext& state) { return state.df
 DFlashPersistentState& dflash_state(DFlashAppendContext& state) { return state.dflash; }
 
 DFlashFeatureSink prefill_feature_sink_impl(PrefillContext& state,
-                                            DFlashFeatureSink::PrefillConsumer consume_prefill) {
+                                            DFlashFeatureSink::PrefillConsumer consume_prefill,
+                                            std::uint32_t prefill_slot,
+                                            std::uint32_t initial_captured_mask) {
     {
         require_dflash_state(state);
         const auto& target = state.execution.parameters.model.config().text;
         const auto& config = *state.execution.parameters.model.config().draft;
-        return DFlashFeatureSink{
-            .features        = &dflash_state(state).prefill_features,
-            .positions       = &dflash_state(state).prefill_positions,
+        DFlashFeatureSink sink{
+            .features        = dflash_state(state).prefill_feature_slot(prefill_slot),
+            .positions       = dflash_state(state).prefill_position_slot(prefill_slot),
             .layers          = std::span<const std::uint32_t>(config.target_layer_ids),
             .consume_prefill = std::move(consume_prefill),
         };
+        sink.captured_mask = initial_captured_mask;
+        return sink;
     }
 }
 
@@ -951,8 +955,11 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
 } // namespace
 
 DFlashFeatureSink dflash_feature_sink(PrefillContext& state,
-                                      DFlashFeatureSink::PrefillConsumer consume_prefill) {
-    return prefill_feature_sink_impl(state, std::move(consume_prefill));
+                                      DFlashFeatureSink::PrefillConsumer consume_prefill,
+                                      std::uint32_t prefill_slot,
+                                      std::uint32_t initial_captured_mask) {
+    return prefill_feature_sink_impl(state, std::move(consume_prefill), prefill_slot,
+                                     initial_captured_mask);
 }
 
 void dflash_append_context(DFlashAppendContext& state, const Tensor& features,

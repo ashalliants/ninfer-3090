@@ -790,7 +790,25 @@ public:
     std::optional<PinnedHostBuffer> dflash_host;
     qwen3_5::DFlashDecodeIngress* dflash_host_ingress          = nullptr;
     qwen3_5::DFlashDecodeEgress* dflash_host_egress            = nullptr;
-    qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress = nullptr;
+    qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress     = nullptr;
+    // Second pinned ingress slot and the per-slot copy events of the staged prefill pipeline.
+    qwen3_5::DFlashPrefillIngress* dflash_prefill_host_ingress_alt = nullptr;
+    std::vector<CudaCompletionEvent> prefill_ingress_copied_;
+
+    // The staged prefill pipeline: the previous chunk's finish half (rank-0 feature relays and
+    // DFlash context append) is enqueued after the next chunk's forward half, so the stage 0 of
+    // one chunk overlaps the last stage of the chunk before it.
+    struct PrefillPipelinePending {
+        bool active = false;
+        std::uint32_t lane = 0;
+        execution::PrefillPipelineRecord record{};
+        std::int32_t state_source_slot      = 0;
+        std::int32_t state_destination_slot = 0;
+        std::int32_t dflash_kv_table_row    = 0;
+        std::uint32_t text_kv_base          = 0;
+        std::uint32_t ingress_slot          = 0;
+    };
+    PrefillPipelinePending prefill_pipeline_;
 
     std::size_t workspace_logical_peak_bytes = 0;
     std::size_t vision_handoff_peak_bytes    = 0;
@@ -1068,12 +1086,22 @@ public:
     // The pieces of a prefill step that the solo and batched steps share. The context of a prefill
     // call for the sequence at its cursor (sampling, KV views, state slots, MTP extent, steering).
     [[nodiscard]] execution::PrefillContext prefill_context(SequenceState&, RequestControl&,
-                                                            const StateImageSelectors&,
-                                                            Tensor* rewrite_capture_hidden);
+                                                            const StateImageSelectors&, Tensor*);
+    // Staged prefill pipeline helpers.
+    [[nodiscard]] bool prefill_pipeline_eligible(const RequestControl& request,
+                                                 const execution::PrefillContext& state,
+                                                 std::uint32_t nominal, std::uint32_t max_tokens,
+                                                 std::uint32_t layer_slices) const noexcept;
+    [[nodiscard]] execution::PrefillContext
+    prefill_pipeline_flush_context(std::uint32_t lane, const PrefillPipelinePending& pending);
+    void flush_prefill_pipeline(std::uint32_t lane);
+    void drain_prefill_pipeline(std::uint32_t lane);
+    [[nodiscard]] qwen3_5::DFlashPrefillIngress*
+    prefill_ingress_host(std::uint32_t slot) const noexcept;
     // Commits one prefill call's `processed_tokens`: the cursor, KV frontiers, the state fork and
     // the tail hidden state from `last_hidden` (the call's last column).
     void commit_prefill_chunk(SequenceState&, RequestControl&, std::uint32_t processed_tokens,
-                              const Tensor& last_hidden);
+                              const Tensor& last_hidden, bool write_tail = true);
     // Takes a finished prompt's first token (`*token`, licensed in place; row `row` of the Begin
     // transaction) and initial MTP drafts into the sequence and moves the request to Pending.
     [[nodiscard]] runtime::PrefillStepResult

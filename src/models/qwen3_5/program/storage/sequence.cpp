@@ -132,6 +132,9 @@ void ProgramImpl::clear_lane(SequenceState& sequence, RequestControl& request) n
     const auto lane = sequence.lane;
     // A scout's pages are the lane's own and go with them; its saved state is only scratch.
     if (scout_session && scout_session->lane == lane) { scout_session.reset(); }
+    if (prefill_pipeline_.active && prefill_pipeline_.lane == lane) {
+        prefill_pipeline_.active = false;
+    }
     request.prefill.reset();
     release_sequence_kv(sequence);
     release_sequence_state(sequence);

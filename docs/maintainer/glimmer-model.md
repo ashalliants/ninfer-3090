@@ -394,11 +394,39 @@ prefix cache on the real model, ordinary and under DFlash2 with n-gram copies. A
 prefill's chunk boundary, so a conversation's next turn may part from its cold answer at a near-tie: the
 base model did at token 34 (0.125 nats), identically with and without an adapter loaded.
 
+## Staged prefill pipeline and sliding-window KV ring (branch port/sliding-ring)
+
+- **Sliding-window KV ring (`--sliding-ring`).** The 39 sliding layers keep a per-row cyclic ring
+  of `min(capacity, sliding_window - 1 + min(prefill_chunk, capacity))` tokens instead of full-context
+  planes; the 13 full-attention layers use the main paged pool. The ring is constant-cost in
+  capacity, so on 2 x RTX 3060 12 GB k8i4 it fits 524,288 tokens at chunk 4,096 (21,31 split,
+  524,288 capacity, 3.06 GiB runtime with the pipeline's second DFlash feature slot, 637 MiB
+  slack) where the full-context KV
+  fits only ~38,912 (chunk 4,096) to ~225,280 (chunk 512, graphs off). Gated to one lane,
+  text-only Glimmer with `--no-prefix-reuse`, no context store, prompt grafts or suspend; the
+  initial slice refuses prefix reuse, pause snapshots and grafts because ring planes live outside
+  the logical-page backup. `--sliding-ring` is opt-in; the KV storage for sliding layers is
+  two/four ring planes appended to the paged layout plus one I32 ring block table per rank.
+- **Staged prefill pipeline.** With two pipeline stages and one lane (see
+  `pipeline-parallel-plan.md`), a chunk's forward half is enqueued without rank 0's return/feature
+  post work, and that post work is enqueued after the next chunk's forward half, so both GPUs compute
+  during prefill instead of alternating. DFlash prefill features/positions gain a second slot
+  (+~260 MiB at chunk 4,096). `NINFER_PREFILL_PIPELINE=0` disables it. Measured on 2 x RTX 3060 12 GB
+  (tuned, k8i4, `--no-cuda-graph`, split 21,31, greedy 256 tokens): 98,199-token prompt prefill
+  **734.8 -> 1,199.0 tok/s** (TTFT 133.5 s -> 81.9 s), 4,215-token prompt **1,067.5 -> 1,138.8
+  tok/s**, identical greedy outputs and DFlash acceptance with pipeline on and off; graph+chunk512
+  decode keeps its 97.25 tok/s and identical output. 524,288 capacity still fits with the pipeline
+  (3.06 GiB runtime, 637 MiB slack). The pipeline is not taken with witnesses of any
+  checkpoint capture, MTP, vision, GDN state, LoRA/steering, lossy prefill or pacing cap.
+- **cuBLAS A/B knob.** `NINFER_GGML_Q4K_CUBLAS=0` keeps GGML Q4_K prefill on the own GEMM route and
+  drops its workspace reservation: at 98,199 tokens the rotated int8 cuBLAS route is worth
+  734.8 vs 520.9 tok/s (+41%), 1,067.5 vs 680.3 at 4,215 tokens.
+
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- A sliding-window KV ring (every
-  layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
+- Sliding-window KV ring reuse across pause snapshots, prefix sharing and grafts (the ring is
+  refused there; `--no-prefix-reuse`, one lane and no checkpoint captures are required).
 - Video. The reference samples and compresses frames in its own way; a request with a video is refused and
   told to send frames as images.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

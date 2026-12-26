@@ -694,7 +694,9 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
             .kv_storage  = options.kv_cache,
             .kv_layers   = options.kv_layers,
             .state_slots = options.max_concurrency +
-                           options.context_cache.device_state_slots.value_or(0U)};
+                           options.context_cache.device_state_slots.value_or(0U),
+            .sliding_ring = options.kv_sliding_ring,
+            .ring_chunk   = std::min(options.prefill_chunk, options.max_context)};
         options.stage_layers = models::qwen3_5::default_stage_layers(
             reader, models::load_options(options), sizing, free_bytes);
     }

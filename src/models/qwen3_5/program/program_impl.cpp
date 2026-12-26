@@ -271,7 +271,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       dflash_host(is_masked_draft_backend(plan.speculative_backend)
                       ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::DFlashDecodeIngress) +
                                                              sizeof(qwen3_5::DFlashDecodeEgress) +
-                                                             sizeof(qwen3_5::DFlashPrefillIngress))
+                                                             2 * sizeof(qwen3_5::DFlashPrefillIngress))
                       : std::nullopt),
       context_source_ready_(device_in), context_completion_(device_in),
       context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
@@ -594,6 +594,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             static_cast<unsigned char*>(dflash_host->data()) +
             sizeof(qwen3_5::DFlashDecodeIngress) + sizeof(qwen3_5::DFlashDecodeEgress));
         *dflash_prefill_host_ingress = {};
+        dflash_prefill_host_ingress_alt = dflash_prefill_host_ingress + 1;
+        *dflash_prefill_host_ingress_alt = {};
+        prefill_ingress_copied_.reserve(2);
+        prefill_ingress_copied_.emplace_back(device_in);
+        prefill_ingress_copied_.emplace_back(device_in);
     }
     CUDA_CHECK(cudaMemsetAsync(io.rope_delta.data, 0, io.rope_delta.bytes(), device.stream));
     if (io.draft_context_rows.data != nullptr) {

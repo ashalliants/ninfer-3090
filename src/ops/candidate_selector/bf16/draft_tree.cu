@@ -99,7 +99,7 @@ __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTree
     const std::int32_t* path = a.path + batch * a.width;
     const int base           = a.base_positions[batch];
     const std::int32_t* table =
-        a.tables + static_cast<std::int64_t>(a.table_rows[batch]) * a.table_stride;
+        a.tables[layer] + static_cast<std::int64_t>(a.table_rows[batch]) * a.table_strides[layer];
     auto* keys   = a.keys[layer];
     auto* values = a.values[layer];
     for (int i = 1; i < a.width; ++i) {

@@ -30,11 +30,13 @@ inline constexpr int kKvCompactMaximumLayers = 64;
 struct KvCompactTreeArgs {
     __nv_bfloat16* keys[kKvCompactMaximumLayers];
     __nv_bfloat16* values[kKvCompactMaximumLayers];
-    const std::int32_t* tables;
+    // One block table per layer: the paged pool's row for a paged layer, the sliding ring's
+    // constant table for a ring layer. Each has its own stride (its logical page count).
+    const std::int32_t* tables[kKvCompactMaximumLayers];
     const std::int32_t* table_rows;
     const std::int32_t* base_positions;
     const std::int32_t* path;
-    int table_stride;
+    int table_strides[kKvCompactMaximumLayers];
     int width;
 };
 
