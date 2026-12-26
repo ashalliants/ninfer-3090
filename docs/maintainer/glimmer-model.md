@@ -495,17 +495,54 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   penalty and 3-stage pipeline for NT=1 at >=8 stages. On this pair the reduce kernel's calls drop
   534 -> 62 (3.35 -> 2.61 ms) and tile time is unchanged (~539 ms total, weight-bandwidth bound:
   1993 launches, ~78% of decode kernel time).
-- **Not applicable to upstream Glimmer's drafter:** local `55f8cfde9`'s int8 tensor-core Q4
-  projections live in `ops/dspark/dspark_fp32.cu`, but Glimmer's DFlash2 drafter runs through
-  `qwen3_5/execution/draft.cpp` and standard linear ops (the decode profile has no
-  `dense_projection_*` kernels; only 37 extra small-T calls beyond the target's 2,080). Likewise
-  local `68d508832`'s flattened grouped small-T launch needs `0215d2eee`'s group API for separate
-  gate/up and QKV projections, while upstream already fuses gate+up into one weight and QKV into
-  one `ggml_attn_input_split`. Local `4f2ae4c92`'s D128 rk4v4 FA2 kernel was not directly portable
-  (that commit is the rk4v4 Lloyd-Max-key cache; upstream D128 supports BF16 and k8i4 only, and
-  `prompt_i8_fa2` is D256-only), so the k8i4 D128 FA2 kernel above was written new for this tree.
-  Local `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline:
-  append kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
+- **D128 rk4v4 KV cache and prefetched grouped decode attention (adapted from local
+  `18723de6d`/`640f24d8f`/`373ce5979`).** `rk4v4` now registers for the `[128,32,2]` D128 profile:
+  keys are normalized-H128-rotated Lloyd-Max 4-bit G64 indices (`kv_cache_lloyd4_encode_group`),
+  values raw packed signed INT4 G32, 280 B/token/layer vs k8i4's 408. The D128 append kernel stores
+  one warp per (token, KV head); the BF16 grouped/tiled readers rotate Q with the same symmetric
+  orthonormal H128 (so no output rotation and the scale is unchanged), and a grouped decode tile
+  prefetches the next 64-key page's raw codes/scales with `cp.async` while the current tile runs
+  MMA/softmax, then dequantises in shared memory. 524,288-token capacity starts at **2.74 GiB
+  runtime / 949.6 MiB free** vs k8i4's 3.06 GiB / 617.6 MiB. `glimmer_causal` adds exact-plane +
+  FP64-oracle rk4v4 cases (decode, verify, masked batch, grouped/tiled prompt, cached, window).
+  Decode tradeoff on 2 x RTX 3060: per-round cost is ~5% higher than k8i4 (Lloyd4 key expand + Q
+  rotation), so raw tok/s depends on draft acceptance — clean 100K/1024 rk4v4 52.3 tok/s vs k8i4
+  49.2 (263 vs 295 rounds), 250K 42.8 vs 44.9 (266 vs 268); prefill also falls (100K 1,322.9 vs
+  1,483.6 tok/s) because rk4v4 uses the BF16 tiled prompt route rather than the k8i4 FA2 kernel.
+  It is an optional capacity/format experiment, not the default decode speed path.
+- **Grouped Q4_K small-T launches and FP32 head route (local `0215d2eee`, `68d508832`,
+  `489f65cc1`).** `ggml_q4k_small_t.cu` templates its tile/reduce output on BF16 or FP32
+  (`ggml_q4k_small_t_launch_fp32`), adds `ggml_q4k_small_t_group_launch` sharing one Q8_1
+  activation quantisation across same-K/T Q4_K weights (flat grid of per-entry row tiles/splits,
+  shared split sums, sequential fallback when tile configs differ), and `projection_fp32` gains
+  Q4_K/K=6656 support plus its workspace overload and capacity query. Tests: `--small-t-group`
+  bit-exact vs individual small-T calls; `projection_fp32` Q4_K small-T path (8704x6656,
+  T 1..17) within the FP64 bound. Upstream `qwen3_5` already fuses QKV and gate/up into single
+  parents, so the grouped launch has no decode call site there yet; the FP32 head route is
+  available for FP32-logits users (qwen3_5's BF16 logits path already uses the small-T Q4_K head).
+- **Fused Q4_K small-T SwiGLU (drafter MLP + target FFN decode).** `q4k_small_t_swiglu_kernel`
+  computes the matching gate and up row tiles of the `[2*I, k]` parent together at T 2..16: one
+  CTA stages each gate/up weight pair and shares every staged activation tile with both halves,
+  and the reduce rounds gate and up to BF16 before writing `silu(gate)*up`, bit-identical to
+  linear + silu_mul. Routed from `ggml_swiglu` for registered shapes taking the unsplit small-T
+  plan (Muse Glimmer `39936x6656` at verify widths 8/16, including the DFlash2 drafter MLP).
+  `--small-t-swiglu` checks bit-exactness at T=2/8/16; live nsys decode shows the fused kernel
+  active (503 calls, 232 ms) and separate `silu_and_mul` down to 23 calls (0.48 ms). Microbench
+  gate/up T8 0.457 vs 0.463 ms (0.988x), T16 0.483 vs0.480 (1.006x): weight-bandwidth bound, so
+  long-decode tok/s is unchanged within run variance (clean 250K 44.9 vs44.8; 100K 49.2 vs50.8
+  across acceptance/adaptive-window variance).
+- **DFlash2 drafter kernel audit (local `55f8cfde9`/`bddb57607`/`6f94a6f40`).** Upstream
+  `qwen3_5` already carries the architecture-equivalent decode kernels for Glimmer's drafter:
+  Q8 `q8_dflash2_attn_input_small_t_launch` and `q8_dflash2_linear_swiglu_small_t_launch`
+  (tensor-core sliced-K, exact 1..16/1..40 widths), GGML Q4_K small-T int8 tensor-core projections
+  for the drafter's output/MLP weights (shared with target), and the sliding-window attention
+  kernel over its 2,048-token BF16 context rings. Local's `ops/dspark` Q4 projections, 16-column
+  shared tile and split-count balance target its separate local drafter implementation and are
+  not applicable; the remaining drafter-usable win was the fused small-T SwiGLU above (drafter
+  MLP gate/up). Local `4f2ae4c92`'s D128 rk4v4 FA2 kernel was not directly portable (upstream
+  supports k8i4/BF16 D128 and its FA2 prompt kernel was written new as above). Local
+  `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline: append
+  kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
   1,336.0 tok/s while altering the drafter context, so it was reverted and is not worth porting.
 
 ## Not supported yet

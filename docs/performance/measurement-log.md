@@ -202,6 +202,23 @@ tok/s**; decode 256 tokens 74-77 tok/s long / 74.1 tok/s short depending on adap
 `silu_and_mul` 1.92 s GPU removed by the fused cuBLAS SwiGLU epilogue. See
 [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
 
+**2026-12-26, D128 rk4v4 cache, grouped/FP32 small-T routes, fused small-T SwiGLU** (2 x RTX 3060
+12 GB, tuned, split 21,31, chunk 4,096, eager, 524,288; clean fresh-server 1,024-token decodes):
+`--kv-dtype rk4v4` registers for `[128,32,2]` (280 B/token/layer, normalized-H128 rotated Lloyd4
+G64 keys + raw packed int4 G32 values, grouped decode prefetch; 2.74 GiB runtime / 949.6 MiB
+free) and passes exact-plane/oracle cases; clean 100,014-token 1,322.9 tok/s prefill / 52.3 tok/s
+decode (263 rounds), 249,999-token 869.8 / 42.8 (266 rounds), versus k8i4 100,014 1,483.6 / 49.2
+(295 rounds) and 249,999 1,049.3 / 44.9 (268 rounds): rk4v4 spends ~5% more per decode round
+(Lloyd4 dequant + Q rotation) and its prompt route is BF16 tiled rather than k8i4 FA2, so it is an
+optional capacity/format tradeoff, not a default speed win. `q4k_small_t_swiglu_kernel` fuses
+Q4_K gate/up + SwiGLU for T 2..16 bit-identically (`--small-t-swiglu` PASS, T2/8/16); live 4k/64
+nsys decode shows 503 calls in 232 ms and separate `silu_and_mul` down from 503 to 23 calls; gate/up
+microbench T8 0.457 vs 0.463 ms (0.988x), T16 0.483 vs 0.480 (1.006x), overall decode unchanged
+within variance (250K 44.9 vs 44.8). Grouped small-T launch `--small-t-group` PASS and FP32 Q4_K
+head `projection_fp32` PASS (T 1..17 within FP64 bound). `glimmer_causal` includes rk4v4 contracts
+and oracle cases; DFlash2 drafter already uses upstream Q8/Q4 tensor-core small-T kernels.
+See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
