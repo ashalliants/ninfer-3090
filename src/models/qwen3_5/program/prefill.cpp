@@ -26,13 +26,21 @@
 namespace ninfer::models::qwen3_5::execution {
 namespace {
 
-DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
+DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state, std::uint32_t prefill_slot = 0,
+                                           std::uint32_t initial_captured_mask = 0) {
     if (!state.execution.io.dflash_prefill || state.dflash_prefill_host_ingress == nullptr) {
         throw std::logic_error("DFlash prefill controls are unavailable");
     }
     return dflash_feature_sink(
-        state, [&state](const Tensor& features, const Tensor& positions, bool rewrite_checkpoint) {
+        state,
+        [&state](const Tensor& features, const Tensor& positions, bool rewrite_checkpoint) {
             auto& frame = *state.execution.io.dflash_prefill;
+            // A deferred append's pinned ingress slot may still be read by an earlier chunk's
+            // host-to-device copy; wait for that copy before overwriting it.
+            if (state.dflash_prefill_ingress_copied != nullptr &&
+                !state.dflash_prefill_ingress_copied->ready()) {
+                state.dflash_prefill_ingress_copied->synchronize();
+            }
             // Target execution and draft append use the same chunk bindings. Decode may have
             // used another compact row, or a checkpoint may have forked the destination slot.
             *state.dflash_prefill_host_ingress = {
@@ -43,12 +51,16 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
             CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, state.dflash_prefill_host_ingress,
                                        sizeof(qwen3_5::DFlashPrefillIngress),
                                        cudaMemcpyHostToDevice, state.execution.device.stream));
+            if (state.dflash_prefill_ingress_copied != nullptr) {
+                state.dflash_prefill_ingress_copied->record(state.execution.device.stream);
+            }
             const auto exact = static_cast<std::uint32_t>(features.ne[1]);
             dflash_append_context(state, features, positions, frame.append_count,
                                   frame.state_destination_slot, frame.full_kv_table_row,
                                   {exact, exact});
             (void)rewrite_checkpoint;
-        });
+        },
+        prefill_slot, initial_captured_mask);
 }
 
 } // namespace
@@ -101,6 +113,69 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     }
     return card.prefill_chunk(prompt, state.text_kv_base, nominal_length, finalize_at_end,
                               rope_positions);
+}
+
+// Forward half of one chunk of a pipelined multi-stage prefill (see PrefillPipelineRecord).
+PrefillChunkResult prefill_text_chunk_pipelined(PrefillContext& state, std::span<const TokenId> ids,
+                                                std::uint32_t nominal_length,
+                                                bool returns_residual, std::uint32_t sink_slot,
+                                                PrefillPipelineRecord& record,
+                                                std::span<const std::int32_t> rope_positions = {}) {
+    TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache);
+    configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                        state.state_destination_slot, state.mtp_proposal_extent);
+    card.set_prefill_gpu_timer(nullptr);
+    card.set_logprobs(nullptr);
+    card.set_rope_delta(state.rope_delta);
+    card.set_rewrite_checkpoint_hidden_output(nullptr);
+    card.set_prefill_split_frontier(-1);
+    card.set_prefill_state_split(-1, 0, {});
+    card.set_layer_ready(state.layer_ready);
+    card.set_prefill_slice(nullptr);
+    record.sink_slot        = sink_slot;
+    record.returns_residual = returns_residual;
+    const std::span<const int> prompt(ids.data(), ids.size());
+    if (state.dflash != nullptr) {
+        DFlashFeatureSink sink = make_dflash_prefill_sink(state, sink_slot, 0);
+        return card.prefill_chunk_pipelined(prompt, state.text_kv_base, nominal_length, sink,
+                                            record, rope_positions);
+    }
+    return card.prefill_chunk_pipelined(prompt, state.text_kv_base, nominal_length, record,
+                                        rope_positions);
+}
+
+// Finish half of one chunk of a pipelined multi-stage prefill: rank-0 feature relays and the
+// DFlash context append (plus, for the chunk that ends the prompt, the residual return, the final
+// norm, the sampled first token and a device synchronisation).
+PrefillChunkResult prefill_text_chunk_pipeline_finish(PrefillContext& state,
+                                                      PrefillPipelineRecord& record,
+                                                      bool finalize_at_end,
+                                                      std::span<const std::int32_t> rope_positions = {}) {
+    TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
+                     state.text_kv, state.execution.linear_attention, state.execution.io,
+                     state.execution.prefill_hidden, state.execution.prefill_chunk,
+                     state.text_kv_base, state.mtp_kv, &state.text_cache, state.mtp_cache);
+    configure_text_card(card, state.execution, state.sampling, state.state_source_slot,
+                        state.state_destination_slot, state.mtp_proposal_extent);
+    card.set_prefill_gpu_timer(finalize_at_end ? state.prefill_gpu_timer : nullptr);
+    card.set_logprobs(finalize_at_end ? state.logprobs : nullptr);
+    card.set_rope_delta(state.rope_delta);
+    card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
+    card.set_prefill_split_frontier(-1);
+    card.set_prefill_state_split(-1, 0, {});
+    card.set_layer_ready({});
+    card.set_prefill_slice(nullptr);
+    (void)rope_positions;
+    if (record.dflash) {
+        DFlashFeatureSink sink =
+            make_dflash_prefill_sink(state, record.sink_slot, record.captured_mask);
+        sink.active_tokens = static_cast<std::int32_t>(record.tokens);
+        return card.finish_prefill_pipeline(sink, record, finalize_at_end);
+    }
+    return card.finish_prefill_pipeline(record, finalize_at_end);
 }
 
 runtime::ExecutionTiming prefill_text_batch(std::span<PrefillBatchRequest> members) {
@@ -630,6 +705,91 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     return timing.finish();
 }
 
+qwen3_5::DFlashPrefillIngress* ProgramImpl::prefill_ingress_host(std::uint32_t slot) const noexcept {
+    if (slot == 0) { return dflash_prefill_host_ingress; }
+    if (slot == 1) { return dflash_prefill_host_ingress_alt; }
+    return nullptr;
+}
+
+bool ProgramImpl::prefill_pipeline_eligible(const RequestControl& request,
+                                            const execution::PrefillContext& state,
+                                            std::uint32_t nominal, std::uint32_t max_tokens,
+                                            std::uint32_t layer_slices) const noexcept {
+    try {
+        // NINFER_PREFILL_PIPELINE=0 turns the staged prefill pipeline off (A/B and debugging).
+        static const bool pipeline_enabled = [] {
+            const char* value = std::getenv("NINFER_PREFILL_PIPELINE");
+            return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+        }();
+        if (!pipeline_enabled) { return false; }
+        if (max_tokens != 0 || layer_slices != 0 || max_concurrency != 1) { return false; }
+        if (!request.prefill || request.capture_pending || request.lossy) { return false; }
+        if (parameters.text.rank_count != 2 || !parameters.text.split_execution() ||
+            state.execution.stages == nullptr || state.execution.stages->forward.empty() ||
+            state.execution.stages->forward.front().slots() != 2) {
+            return false;
+        }
+        if (has_linear_attention() || speculative_backend == SpeculativeBackend::Mtp ||
+            parameters.steering != nullptr || state.execution.lora.any() ||
+            !landing_restores_.empty()) {
+            return false;
+        }
+        if (request.next_capture < request.capture_groups.size()) { return false; }
+        const auto& staged = *request.prefill;
+        if (staged.vision || staged.prepare_mtp || staged.mtp_bridge != MtpBridgeMode::None ||
+            !staged.regular_text_positions || staged.slice.index != 0 ||
+            !staged.prompt.identity.rewrite_execution_frontiers.empty()) {
+            return false;
+        }
+        if (request.base && request.base->logprobs_top_k.value_or(0) != 0) { return false; }
+        if (state.execution.io.mtp.has_value()) { return false; }
+        return nominal != 0 && staged.prompt_tokens != 0 && staged.cursor < staged.prompt_tokens;
+    } catch (...) { return false; }
+}
+
+execution::PrefillContext ProgramImpl::prefill_pipeline_flush_context(
+    std::uint32_t lane, const PrefillPipelinePending& pending) {
+    auto& sequence                = sequences[lane];
+    auto& request                 = requests[lane];
+    StateImageSelectors selectors = state_selectors(sequence);
+    execution::PrefillContext state = prefill_context(sequence, request, selectors, nullptr);
+    state.text_kv_base                = pending.text_kv_base;
+    state.state_source_slot           = pending.state_source_slot;
+    state.state_destination_slot      = pending.state_destination_slot;
+    state.dflash_kv_table_row         = pending.dflash_kv_table_row;
+    state.dflash_prefill_host_ingress = prefill_ingress_host(pending.ingress_slot);
+    state.dflash_prefill_ingress_copied =
+        pending.ingress_slot < prefill_ingress_copied_.size()
+            ? &prefill_ingress_copied_[pending.ingress_slot]
+            : nullptr;
+    state.rewrite_checkpoint_hidden = nullptr;
+    state.state_split_frontier      = -1;
+    state.state_split_slot          = 0;
+    state.state_split_boundaries    = {};
+    state.layer_ready               = {};
+    state.logprobs                  = nullptr;
+    state.prefill_gpu_timer         = nullptr;
+    return state;
+}
+
+void ProgramImpl::flush_prefill_pipeline(std::uint32_t lane) {
+    if (!prefill_pipeline_.active) { return; }
+    if (prefill_pipeline_.lane != lane) {
+        throw std::logic_error("prefill pipeline pending chunk belongs to another lane");
+    }
+    PrefillPipelinePending pending = prefill_pipeline_;
+    execution::PrefillContext state = prefill_pipeline_flush_context(lane, pending);
+    (void)execution::prefill_text_chunk_pipeline_finish(state, pending.record, false);
+    prefill_pipeline_.active = false;
+}
+
+void ProgramImpl::drain_prefill_pipeline(std::uint32_t lane) {
+    (void)lane;
+    if (!prefill_pipeline_.active) { return; }
+    flush_prefill_pipeline(prefill_pipeline_.lane);
+    device.synchronize();
+}
+
 runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                                         RequestControl& request,
                                                         runtime::ExecutionTiming* failed_timing,
@@ -643,6 +803,9 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
     RequestControl::Prefill& staged = *request.prefill;
     if (request.capture_pending) {
         throw std::logic_error("prefill cannot advance while a capture is pending");
+    }
+    if (prefill_pipeline_.active && prefill_pipeline_.lane != sequence.lane) {
+        drain_prefill_pipeline(prefill_pipeline_.lane);
     }
     const runtime::BeginSummary summary{.prompt_tokens        = staged.prompt_tokens,
                                         .reused_prompt_tokens = staged.base,
@@ -825,25 +988,72 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 }
                 execution::PrefillChunkResult result;
                 timing.pause();
-                if (staged.vision) {
-                    if (!workspace_plan.vision) {
-                        throw std::logic_error("active Vision prefill lost its workspace plan");
+                const bool pipeline_candidate =
+                    !staged.vision && !split_frontier.has_value() && !merged_capture &&
+                    !sliced_call &&
+                    prefill_pipeline_eligible(request, schedule_state, remaining, max_tokens,
+                                              layer_slices);
+                bool pipelined_chunk = false;
+                if (pipeline_candidate) {
+                    const std::uint32_t sink_slot = static_cast<std::uint32_t>(
+                        schedule_state.execution.stages->next_slot & 1U);
+                    execution::PrefillPipelineRecord record;
+                    const auto prompt_ids =
+                        std::span<const TokenId>(staged.prompt.token_ids);
+                    auto forward = execution::prefill_text_chunk_pipelined(
+                        schedule_state, prompt_ids, remaining, final_candidate, sink_slot, record);
+                    if ((record.slot & 1U) != record.sink_slot) {
+                        throw std::logic_error(
+                            "pipelined prefill link slot does not match its feature sink");
                     }
-                    mark_workspace_usage(workspace_plan.vision->capacity_bytes);
-                    result = execution::prefill_multimodal_chunk(schedule_state, staged.prompt,
-                                                                 *staged.vision, remaining,
-                                                                 split_frontier, final_candidate);
+                    if (prefill_pipeline_.active) { flush_prefill_pipeline(sequence.lane); }
+                    if (final_candidate) {
+                        schedule_state.dflash_prefill_host_ingress =
+                            prefill_ingress_host(record.sink_slot);
+                        schedule_state.dflash_prefill_ingress_copied =
+                            record.sink_slot < prefill_ingress_copied_.size()
+                                ? &prefill_ingress_copied_[record.sink_slot]
+                                : nullptr;
+                        result = execution::prefill_text_chunk_pipeline_finish(schedule_state,
+                                                                              record, true);
+                    } else {
+                        auto& pending                  = prefill_pipeline_;
+                        pending.active                 = true;
+                        pending.lane                   = sequence.lane;
+                        pending.record                 = record;
+                        pending.state_source_slot      = schedule_state.state_source_slot;
+                        pending.state_destination_slot = schedule_state.state_destination_slot;
+                        pending.dflash_kv_table_row    = schedule_state.dflash_kv_table_row;
+                        pending.text_kv_base           = schedule_state.text_kv_base;
+                        pending.ingress_slot           = record.sink_slot;
+                        result                         = std::move(forward);
+                        pipelined_chunk                = true;
+                    }
                 } else {
-                    // Axis 0 of the prompt's positions; empty when slot + rope_delta gives them.
-                    const auto rope_positions =
-                        staged.regular_text_positions
-                            ? std::span<const std::int32_t>{}
-                            : std::span<const std::int32_t>(staged.prompt.positions.data(),
-                                                            staged.prompt.token_ids.size());
-                    result = execution::prefill_text_chunk(
-                        schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
-                        remaining, split_frontier, final_candidate,
-                        sliced_call ? &staged.slice : nullptr, rope_positions);
+                    if (prefill_pipeline_.active) {
+                        drain_prefill_pipeline(prefill_pipeline_.lane);
+                    }
+                    if (staged.vision) {
+                        if (!workspace_plan.vision) {
+                            throw std::logic_error("active Vision prefill lost its workspace plan");
+                        }
+                        mark_workspace_usage(workspace_plan.vision->capacity_bytes);
+                        result = execution::prefill_multimodal_chunk(schedule_state, staged.prompt,
+                                                                     *staged.vision, remaining,
+                                                                     split_frontier,
+                                                                     final_candidate);
+                    } else {
+                        // Axis 0 of the prompt's positions; empty when slot + rope_delta gives them.
+                        const auto rope_positions =
+                            staged.regular_text_positions
+                                ? std::span<const std::int32_t>{}
+                                : std::span<const std::int32_t>(staged.prompt.positions.data(),
+                                                                staged.prompt.token_ids.size());
+                        result = execution::prefill_text_chunk(
+                            schedule_state, std::span<const TokenId>(staged.prompt.token_ids),
+                            remaining, split_frontier, final_candidate,
+                            sliced_call ? &staged.slice : nullptr, rope_positions);
+                    }
                 }
                 timing.include(result.timing);
                 timing.resume_post();
@@ -872,7 +1082,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 commit_prefill_chunk(
                     sequence, request, result.processed_tokens,
                     prefill_hidden.slice(1, static_cast<std::int32_t>(result.processed_tokens) - 1,
-                                         1));
+                                         1),
+                    !pipelined_chunk);
                 if (merged_capture) {
                     if (staged.cursor <= *capture_frontier) {
                         throw std::logic_error("merged capture call stopped before its frontier");
@@ -1003,6 +1214,7 @@ execution::PrefillContext ProgramImpl::prefill_context(SequenceState& sequence,
         staged.initial_mtp_extent,
         0,
         dflash_prefill_host_ingress,
+        nullptr,
         sequence.rope_delta};
     schedule_state.prefill_gpu_timer = &prefill_gpu_timer_;
     schedule_state.execution.steering = steering_rows(sequence);
@@ -1010,7 +1222,8 @@ execution::PrefillContext ProgramImpl::prefill_context(SequenceState& sequence,
 }
 
 void ProgramImpl::commit_prefill_chunk(SequenceState& sequence, RequestControl& request,
-                                       std::uint32_t processed_tokens, const Tensor& last_hidden) {
+                                       std::uint32_t processed_tokens, const Tensor& last_hidden,
+                                       bool write_tail) {
     RequestControl::Prefill& staged = *request.prefill;
     staged.cursor += processed_tokens;
     sequence.text_kv_valid = staged.cursor;
@@ -1023,8 +1236,14 @@ void ProgramImpl::commit_prefill_chunk(SequenceState& sequence, RequestControl& 
     // Prompt transitions are canonical immediately. If this was the first write after an
     // immutable source, close the Fork before potentially freezing a new rewrite.
     settle_state_fork(sequence);
-    copy_tail(sequence, last_hidden);
-    sequence.tail_hidden_valid = true;
+    if (write_tail) {
+        copy_tail(sequence, last_hidden);
+        sequence.tail_hidden_valid = true;
+    } else {
+        // A pipelined chunk's final norm runs in its later finish half; only the chunk ending
+        // the prompt has a tail hidden to keep.
+        sequence.tail_hidden_valid = false;
+    }
 }
 
 runtime::PrefillStepResult ProgramImpl::complete_prefill(
@@ -1124,6 +1343,7 @@ PrefillBatchProgress ProgramImpl::advance_prefill_batch(std::span<const Sequence
         prefill_hidden.data == nullptr || round_host == std::nullopt) {
         throw std::invalid_argument("batched prefill membership is invalid");
     }
+    if (prefill_pipeline_.active) { drain_prefill_pipeline(prefill_pipeline_.lane); }
     const std::size_t count = handles.size();
     std::array<std::uint32_t, kMaximumConcurrency> lanes{};
     std::uint64_t total = 0;

@@ -15,10 +15,17 @@ struct DFlashPersistentState {
     std::optional<qwen3_5::PagedKVCache> full;
     Tensor prefill_features;
     Tensor prefill_positions;
+    // Second slots for the overlapped multi-stage prefill pipeline.
+    Tensor prefill_features_alt;
+    Tensor prefill_positions_alt;
     Tensor pending_features;
 
     DFlashPersistentState(DeviceSpan backing, const DFlashPersistentLayout& layout,
                           CyclicKVCache& local_state);
+
+    // The feature/position buffers of prefill sink slot `slot` (0 or 1).
+    [[nodiscard]] Tensor prefill_feature_slot(std::uint32_t slot) const;
+    [[nodiscard]] Tensor prefill_position_slot(std::uint32_t slot) const;
 
     [[nodiscard]] CyclicKVCacheLayerView local_layer(std::uint32_t layer) const;
     [[nodiscard]] PagedKVBatchLayerView full_batch_layer(std::uint32_t layer) const;

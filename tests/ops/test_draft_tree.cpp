@@ -435,6 +435,121 @@ int run_kv_compact_case(std::uint64_t seed) {
     return failures;
 }
 
+int run_kv_compact_quantized_case(std::uint64_t seed, KvCacheStorage storage) {
+    const bool k8i4 = storage == KvCacheStorage::Int8KeyInt4Value;
+    const std::string label = std::string("kv_cache_compact_tree ") + (k8i4 ? "k8i4" : "rk4v4") +
+                              " seed=" + std::to_string(seed);
+    constexpr int kHkv = 2, kPage = kPagedKVPageSize, layers = 3, batch = 2, width = 16;
+    constexpr int kKeyLead = 128, kValueLead = 64, kKeyScaleLead = 2, kValueScaleLead = 4;
+    const int kKeyBytes = k8i4 ? 128 : 64;
+    constexpr int logical_pages = 4, physical_pages = batch * logical_pages;
+    Random random(seed);
+    std::vector<int> tables(batch * logical_pages);
+    std::iota(tables.begin(), tables.end(), 0);
+    for (int i = physical_pages - 1; i > 0; --i) std::swap(tables[i], tables[random.below(i + 1)]);
+    std::vector<int> bases = {kPage - 5, 2 * kPage - 9};
+    std::vector<int> table_rows = {1, 0};
+    std::vector<int> path;
+    for (int b = 0; b < batch; ++b) {
+        const auto p = increasing_path(random, width);
+        path.insert(path.end(), p.begin(), p.end());
+    }
+    const auto words = [&](int lead) {
+        return static_cast<std::size_t>(physical_pages) * kHkv * kPage * lead;
+    };
+    const std::size_t k_words = words(kKeyBytes) / 2, v_words = words(kValueLead) / 2;
+    const std::size_t ks_words = words(kKeyScaleLead), vs_words = words(kValueScaleLead);
+    std::vector<std::vector<std::uint16_t>> kc(layers), vc(layers), ks(layers), vs(layers);
+    std::vector<std::vector<std::uint16_t>> want_kc(layers), want_vc(layers), want_ks(layers), want_vs(layers);
+    std::vector<DeviceBuffer> d_kc, d_vc, d_ks, d_vs;
+    for (int l = 0; l < layers; ++l) {
+        kc[l].resize(k_words);
+        vc[l].resize(v_words);
+        ks[l].resize(ks_words);
+        vs[l].resize(vs_words);
+        for (auto& x : kc[l]) x = static_cast<std::uint16_t>(random.next());
+        for (auto& x : vc[l]) x = static_cast<std::uint16_t>(random.next());
+        for (auto& x : ks[l]) x = static_cast<std::uint16_t>(random.next());
+        for (auto& x : vs[l]) x = static_cast<std::uint16_t>(random.next());
+        want_kc[l] = kc[l];
+        want_vc[l] = vc[l];
+        want_ks[l] = ks[l];
+        want_vs[l] = vs[l];
+        d_kc.push_back(to_device(kc[l]));
+        d_vc.push_back(to_device(vc[l]));
+        d_ks.push_back(to_device(ks[l]));
+        d_vs.push_back(to_device(vs[l]));
+    }
+    const auto index_element = [&](int row, int position, int head, int lead, int elem) {
+        const int page = tables[table_rows[row] * logical_pages + position / kPage];
+        return ((static_cast<std::size_t>(page) * kHkv + head) * kPage + position % kPage) * lead +
+               elem;
+    };
+    for (int l = 0; l < layers; ++l)
+        for (int b = 0; b < batch; ++b)
+            for (int i = 1; i < width; ++i) {
+                const int from = path[b * width + i];
+                if (from == i) continue;
+                for (int h = 0; h < kHkv; ++h) {
+                    for (int w = 0; w < kKeyBytes / 2; ++w) {
+                        const auto s = index_element(b, bases[b] + from, h, kKeyBytes, w * 2) / 2;
+                        const auto t = index_element(b, bases[b] + i, h, kKeyBytes, w * 2) / 2;
+                        want_kc[l][t] = want_kc[l][s];
+                    }
+                    for (int w = 0; w < kValueLead / 2; ++w) {
+                        const auto s = index_element(b, bases[b] + from, h, kValueLead, w * 2) / 2;
+                        const auto t = index_element(b, bases[b] + i, h, kValueLead, w * 2) / 2;
+                        want_vc[l][t] = want_vc[l][s];
+                    }
+                    for (int e = 0; e < kKeyScaleLead; ++e) {
+                        const auto s = index_element(b, bases[b] + from, h, kKeyScaleLead, e);
+                        const auto t = index_element(b, bases[b] + i, h, kKeyScaleLead, e);
+                        want_ks[l][t] = want_ks[l][s];
+                    }
+                    for (int e = 0; e < kValueScaleLead; ++e) {
+                        const auto s = index_element(b, bases[b] + from, h, kValueScaleLead, e);
+                        const auto t = index_element(b, bases[b] + i, h, kValueScaleLead, e);
+                        want_vs[l][t] = want_vs[l][s];
+                    }
+                }
+            }
+    auto d_tables = to_device(tables);
+    auto d_path = to_device(path);
+    auto d_bases = to_device(bases);
+    auto d_table_rows = to_device(table_rows);
+    std::vector<PagedKVBatchLayerView> views(layers);
+    for (int l = 0; l < layers; ++l) {
+        views[l].k_pages = Tensor(d_kc[l].p, k8i4 ? DType::I8 : DType::U8,
+                                  {kKeyBytes, kPage, kHkv, physical_pages});
+        views[l].v_pages = Tensor(d_vc[l].p, DType::U8, {kValueLead, kPage, kHkv, physical_pages});
+        views[l].k_scale_pages = Tensor(d_ks[l].p, DType::FP16,
+                                        {kKeyScaleLead, kPage, kHkv, physical_pages});
+        views[l].v_scale_pages = Tensor(d_vs[l].p, DType::FP16,
+                                        {kValueScaleLead, kPage, kHkv, physical_pages});
+        views[l].block_tables = Tensor(d_tables.p, DType::I32, {logical_pages, batch});
+        views[l].head_dim     = kKeyLead;
+        views[l].num_kv_heads = kHkv;
+        views[l].storage      = storage;
+    }
+    ops::kv_cache_compact_tree(views, Tensor(d_path.p, DType::I32, {width, batch}),
+                               Tensor(d_bases.p, DType::I32, {batch}),
+                               Tensor(d_table_rows.p, DType::I32, {batch}), nullptr);
+    cuda_synchronize();
+    int failures = 0;
+    for (int l = 0; l < layers; ++l) {
+        failures += verify_exact("kv compact quantized keys",
+                                 from_device<std::uint16_t>(d_kc[l], k_words), want_kc[l]);
+        failures += verify_exact("kv compact quantized values",
+                                 from_device<std::uint16_t>(d_vc[l], v_words), want_vc[l]);
+        failures += verify_exact("kv compact quantized key scales",
+                                 from_device<std::uint16_t>(d_ks[l], ks_words), want_ks[l]);
+        failures += verify_exact("kv compact quantized value scales",
+                                 from_device<std::uint16_t>(d_vs[l], vs_words), want_vs[l]);
+    }
+    std::cout << (failures ? "FAIL " : "PASS ") << label << '\n';
+    return failures;
+}
+
 // ---- tree-masked causal attention ------------------------------------------------------------
 
 int run_attention_case(std::uint32_t window, std::vector<int> contexts, std::uint64_t seed) {
@@ -582,6 +697,83 @@ int run_attention_case(std::uint32_t window, std::vector<int> contexts, std::uin
     return failures;
 }
 
+int run_quantized_tree_chain_case(KvCacheStorage storage) {
+    constexpr int kD = 128, kHq = 32, kHkv = 2, kPage = kPagedKVPageSize, width = 16;
+    const bool k8i4 = storage == KvCacheStorage::Int8KeyInt4Value;
+    const std::string label = std::string("causal_softmax_attention quantized tree chain ") +
+                              (k8i4 ? "k8i4" : "rk4v4");
+    Random random(k8i4 ? 0x71u : 0x72u);
+    const float scale = 3.87f / std::sqrt(128.0f);
+    const auto q = bf16_values(random, static_cast<std::size_t>(kD) * kHq * width, -1.5f, 1.5f);
+    const auto k = bf16_values(random, static_cast<std::size_t>(kD) * kHkv * width, -1.5f, 1.5f);
+    const auto v = bf16_values(random, static_cast<std::size_t>(kD) * kHkv * width, -1.0f, 1.0f);
+    auto d_q = to_device_bf16(q);
+    auto d_k = to_device_bf16(k);
+    auto d_v = to_device_bf16(v);
+    std::vector<int> positions(width), rows = {0}, tables = {0};
+    std::iota(positions.begin(), positions.end(), 0);
+    std::vector<long long> chain_masks(width, 0);
+    for (int j = 0; j < width; ++j) chain_masks[j] = static_cast<long long>((1ull << (j + 1)) - 1ull);
+    auto d_positions = to_device(positions);
+    auto d_rows = to_device(rows);
+    auto d_tables = to_device(tables);
+    auto d_masks = to_device(chain_masks);
+    const ops::CausalAttentionExecutionEnvelope envelope{1, width};
+    const ops::AttentionHeadGeometry geometry{kD, kHq, kHkv};
+    int device = 0, sms = 0;
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
+    cuda_check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "SM count");
+    const std::size_t workspace_bytes = std::max<std::size_t>(
+        ops::causal_softmax_attention_workspace_capacity_bytes(
+            geometry, storage, ops::CausalAttentionWindow{0}, envelope, 1, width, width,
+            {nullptr, sms}),
+        256);
+    const int key_bytes = k8i4 ? 128 : 64, value_bytes = 64;
+    const std::size_t k_code_bytes = static_cast<std::size_t>(key_bytes) * kPage * kHkv;
+    const std::size_t v_code_bytes = static_cast<std::size_t>(value_bytes) * kPage * kHkv;
+    const std::size_t k_scale_bytes = 2ull * kPage * kHkv * 2;
+    const std::size_t v_scale_bytes = 4ull * kPage * kHkv * 2;
+    std::vector<double> outputs[2];
+    for (int run = 0; run < 2; ++run) {
+        DeviceBuffer d_kc(k_code_bytes), d_vc(v_code_bytes), d_ks(k_scale_bytes), d_vs(v_scale_bytes);
+        DeviceBuffer ws(workspace_bytes);
+        WorkspaceArena workspace(DeviceSpan{ws.p, ws.bytes});
+        DeviceBuffer d_out(static_cast<std::size_t>(kD) * kHq * width * 2);
+        PagedKVBatchLayerView cache{};
+        cache.k_pages = Tensor(d_kc.p, k8i4 ? DType::I8 : DType::U8,
+                               {key_bytes, kPage, kHkv, 1});
+        cache.v_pages = Tensor(d_vc.p, DType::U8, {value_bytes, kPage, kHkv, 1});
+        cache.k_scale_pages = Tensor(d_ks.p, DType::FP16, {2, kPage, kHkv, 1});
+        cache.v_scale_pages = Tensor(d_vs.p, DType::FP16, {4, kPage, kHkv, 1});
+        cache.block_tables = Tensor(d_tables.p, DType::I32, {1, 1});
+        cache.head_dim     = kD;
+        cache.num_kv_heads = kHkv;
+        cache.storage      = storage;
+        const bool tree    = run == 0;
+        Tensor out(d_out.p, DType::BF16, {kD, kHq, width, 1});
+        ops::causal_softmax_attention(
+            Tensor(d_q.p, DType::BF16, {kD, kHq, width, 1}),
+            Tensor(d_k.p, DType::BF16, {kD, kHkv, width, 1}),
+            Tensor(d_v.p, DType::BF16, {kD, kHkv, width, 1}),
+            Tensor(d_positions.p, DType::I32, {width, 1}), Tensor{},
+            Tensor(d_rows.p, DType::I32, {1}), geometry, scale, ops::CausalAttentionWindow{0},
+            ops::CausalAttentionTree{tree ? Tensor(d_masks.p, DType::I64, {width, 1}) : Tensor{}},
+            cache, envelope, workspace, out, {nullptr, sms});
+        cuda_synchronize();
+        outputs[run] = from_device_bf16(d_out, static_cast<std::size_t>(kD) * kHq * width);
+    }
+    double error = 0, norm = 0;
+    for (std::size_t i = 0; i < outputs[0].size(); ++i) {
+        const double diff = outputs[0][i] - outputs[1][i];
+        error += diff * diff;
+        norm += outputs[1][i] * outputs[1][i];
+    }
+    const double relative = std::sqrt(error / std::max(norm, 1e-30));
+    const int failures = relative < 1.0e-3 ? 0 : fail(label, "relative L2 " + std::to_string(relative));
+    std::cout << (failures ? "FAIL " : "PASS ") << label << " relative L2 " << relative << '\n';
+    return failures;
+}
+
 int run_all() {
     int failures = 0;
     for (std::uint64_t seed = 1; seed <= 4; ++seed) {
@@ -596,10 +788,14 @@ int run_all() {
     failures += run_compact_case(3, 201, true);
     failures += run_kv_compact_case(1);
     failures += run_kv_compact_case(2);
+    failures += run_kv_compact_quantized_case(1, KvCacheStorage::Int8KeyInt4Value);
+    failures += run_kv_compact_quantized_case(2, KvCacheStorage::RotatedLloyd4KeyInt4Value);
     failures += run_attention_case(0, {300}, 1);
     failures += run_attention_case(64, {300}, 2);
     failures += run_attention_case(64, {30, 200}, 3);
     failures += run_attention_case(2048, {2100, 5}, 4);
+    failures += run_quantized_tree_chain_case(KvCacheStorage::Int8KeyInt4Value);
+    failures += run_quantized_tree_chain_case(KvCacheStorage::RotatedLloyd4KeyInt4Value);
     return failures;
 }
 

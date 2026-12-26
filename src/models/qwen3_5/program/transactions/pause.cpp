@@ -216,6 +216,7 @@ bool ProgramImpl::start_pause(SequenceHandle handle, bool save_snapshot,
         if (!pause_normalization_fits(lane)) { return false; }
     }
     timing.begin_wait();
+    drain_prefill_pipeline(lane);
     device.synchronize();
     timing.end_wait();
     control.capture_reservation.reset();

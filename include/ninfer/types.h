@@ -188,8 +188,8 @@ struct SpeculativeOptions {
     // drafter's candidate lattice, as many nodes as the chain had drafts, instead of the one path the selector
     // walked, and accepts the longest branch the target agrees with. The verify width and cost stay the same;
     // more drafts survive. Sampled, penalised and constrained requests and n-gram copy rounds keep the chain.
-    // Auto turns it on where it is supported (Muse Glimmer, DFlash2, the BF16 KV cache, one device); On refuses
-    // to start elsewhere; Off keeps the chain everywhere.
+    // Auto turns it on where it is supported (Muse Glimmer, DFlash2, the BF16 or D128 k8i4/rk4v4 KV
+    // cache, including pipeline stages); On refuses to start elsewhere; Off keeps the chain everywhere.
     enum class DraftTree : std::uint8_t { Auto, On, Off };
     DraftTree draft_tree = DraftTree::Auto;
     // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts
@@ -972,6 +972,11 @@ struct EngineOptions {
     // Empty: every layer stores kv_cache. Qwen3.5-family models only; it must name every
     // full-attention layer and mix at least two formats.
     std::vector<KvCacheStorage> kv_layers;
+    // Sliding-window KV ring (--sliding-ring): sliding-window attention layers keep their KV in a
+    // cyclic ring of their window plus one prefill chunk instead of growing through the paged
+    // cache. Opt-in; Muse Glimmer only, one lane, without prefix reuse, prompt grafts or suspend
+    // (no ring state travels through the checkpoints).
+    bool kv_sliding_ring = false;
     // Value centring of the 4-bit KV value planes (rk8v4, rk4v4 layers; Qwen3.5-family models):
     // each attention layer's calibrated value mean is subtracted before the values are stored and
     // added back to the attention output. Exact in real arithmetic; it shrinks the int4 rounding

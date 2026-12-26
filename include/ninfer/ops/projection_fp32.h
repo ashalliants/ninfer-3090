@@ -5,6 +5,7 @@
 // q8_g32_fp16/q4_g64_fp16 heads and its BF16 vocabulary-head tall and tensor-core mappings are not
 // ported), and the contract follows op-development §3.
 
+#include "core/arena.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 
@@ -100,6 +101,14 @@ void projection_fp32_inputs(std::span<const Tensor* const> inputs, std::span<con
  * Workspace: none. Execution: stream-ordered; graph capturable.
  */
 void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
+// The Q4_K small-T route (T 2..64, registered shapes) reads each weight once and writes FP32
+// directly; takes its activation cast and split sums from `workspace`. Other formats/widths take
+// the same route as the overload above.
+void projection_fp32(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace,
+                     cudaStream_t stream);
+// Workspace the workspace-taking overload may allocate (0 when it falls back to the decode route).
+[[nodiscard]] std::size_t projection_fp32_workspace_capacity_bytes(const Weight& weight,
+                                                                   std::int32_t columns);
 
 /// A BF16 weight [K, N] re-encoded with Q8_0's values (an opt-in, lossy dense form): per 32 consecutive values of
 /// a row an FP16 scale d and int8 codes q, stored split: values int8 [N, K] (row n's K codes contiguous, 16-byte

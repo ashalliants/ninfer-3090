@@ -119,7 +119,7 @@ struct PagedKVStorageLayout {
         }
         break;
     case KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        if (d256) {
+        if (d256 || head_dim == 128) {
             return {storage, head_dim, kv_lloyd4_g64_vector(head_dim), kv_int4_g32_vector(head_dim)};
         }
         break;

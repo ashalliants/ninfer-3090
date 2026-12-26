@@ -1,11 +1,98 @@
 #pragma once
 
 #include "ops/common/smem_limit.h"
+#include "ops/kv_cache/hadamard_d128.cuh"
+#include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/epilogue.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/softmax.cuh"
 #include "ops/softmax_attention/dense/causal_cache/bf16/split_policy.h"
 
+#include <type_traits>
+
 namespace ninfer::ops::detail {
+
+// rk4v4 grouped decode stores the raw packed K/V codes and scales of one key tile in a staging
+// buffer that the next tile is prefetched into while the current tile runs its MMA/softmax
+// work. Per key: K codes 64 B, V codes 64 B, K scores 2 halves (4 B), V scales 4 halves (8 B).
+template <class G, class S>
+struct alignas(16) Bf16KvGroupedQuantizedStorage : Bf16KvGroupedStorage<G, S> {
+    static constexpr int kKeyBytes = G::kHeadDim / 2;
+    static constexpr int kValueBytes = G::kHeadDim / 2;
+    static constexpr int kKeyScaleBytes = (G::kHeadDim / 64) * 2;
+    static constexpr int kValueScaleBytes = (G::kHeadDim / 32) * 2;
+    static constexpr int kPrefetchBytes =
+        S::kKeyRows * (kKeyBytes + kValueBytes + kKeyScaleBytes + kValueScaleBytes);
+    alignas(16) unsigned char prefetch[kPrefetchBytes];
+};
+
+template <class G, class S, bool Windowed>
+__device__ __forceinline__ void bf16_kv_prefetch_grouped_rk4v4(
+    unsigned char* raw, const std::int8_t* k_codes, const std::int8_t* v_codes,
+    const __half* k_scales, const __half* v_scales, int page, int head, int begin, int end,
+    int lower, int tid) {
+    constexpr int D = G::kHeadDim, N = S::kKeyRows, Threads = S::kThreads;
+    auto* rk = reinterpret_cast<std::int8_t*>(raw);
+    auto* rv = rk + N * (D / 2);
+    auto* rks = reinterpret_cast<__half*>(rv + N * (D / 2));
+    auto* rvs = rks + N * (D / 64);
+    constexpr int ChunksPerRow = (D / 2) / 16;
+#pragma unroll 1
+    for (int i = tid; i < N * ChunksPerRow; i += Threads) {
+        const int row = i / ChunksPerRow;
+        const int ch  = i % ChunksPerRow;
+        const int key = begin + row;
+        const int bytes = (key < end && (!Windowed || key >= lower)) ? 16 : 0;
+        const int slot  = key & kPagedKVPageMask;
+        const auto kbase = paged_kv_element_offset<D / 2, G::KVHeads>(page, head, slot, 0);
+        const auto vbase = paged_kv_element_offset<D / 2, G::KVHeads>(page, head, slot, 0);
+        cp_async_zfill<16>(rk + row * (D / 2) + ch * 16, k_codes + kbase + ch * 16, bytes);
+        cp_async_zfill<16>(rv + row * (D / 2) + ch * 16, v_codes + vbase + ch * 16, bytes);
+    }
+#pragma unroll 1
+    for (int i = tid; i < N; i += Threads) {
+        const int key = begin + i;
+        const bool ok = key < end && (!Windowed || key >= lower);
+        const int slot  = key & kPagedKVPageMask;
+        const auto kbase = paged_kv_element_offset<D / 64, G::KVHeads>(page, head, slot, 0);
+        const auto vbase = paged_kv_element_offset<D / 32, G::KVHeads>(page, head, slot, 0);
+        cp_async_zfill<4>(rks + i * (D / 64), k_scales + kbase, ok ? 4 : 0);
+        cp_async_zfill<8>(rvs + i * (D / 32), v_scales + vbase, ok ? 8 : 0);
+    }
+}
+
+template <class G, class S, bool Windowed>
+__device__ __forceinline__ void bf16_kv_dequant_grouped_rk4v4(
+    __nv_bfloat16* k_s, __nv_bfloat16* v_s, const unsigned char* raw, int begin, int end,
+    int lower, int tid) {
+    constexpr int D = G::kHeadDim, N = S::kKeyRows, Threads = S::kThreads;
+    const auto* rk = reinterpret_cast<const std::int8_t*>(raw);
+    const auto* rv = rk + N * (D / 2);
+    const auto* rks = reinterpret_cast<const __half*>(rv + N * (D / 2));
+    const auto* rvs = rks + N * (D / 64);
+    constexpr int ChunksPerRow = D / 16;
+#pragma unroll 1
+    for (int i = tid; i < N * ChunksPerRow; i += Threads) {
+        const int row = i / ChunksPerRow;
+        const int d   = (i % ChunksPerRow) * 16;
+        const int key = begin + row;
+        auto* kd0     = k_s + row * D + causal_swizzle(row, d);
+        auto* kd1     = k_s + row * D + causal_swizzle(row, d + 8);
+        auto* vd0     = v_s + row * D + causal_swizzle(row, d);
+        auto* vd1     = v_s + row * D + causal_swizzle(row, d + 8);
+        if (key >= end || (Windowed && key < lower)) {
+            store_vec(reinterpret_cast<int4*>(kd0), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(kd1), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(vd0), make_int4(0, 0, 0, 0));
+            store_vec(reinterpret_cast<int4*>(vd1), make_int4(0, 0, 0, 0));
+            continue;
+        }
+        const float ks = __half2float(rks[row * (D / 64) + d / 64]);
+        const float vs = __half2float(rvs[row * (D / 32) + d / 32]);
+        rloy4_kv_dequant16(kd0, kd1, rk + row * (D / 2) + d / 2, ks);
+        i4_kv_dequant16(vd0, vd1, rv + row * (D / 2) + d / 2, vs);
+    }
+}
+
 
 // Rows outside [lower, end) are staged as zero: no query of the tile sees them, and a zero row
 // cannot carry a non-finite cache value into the P*V product (lower is 0 unless Windowed).
@@ -118,7 +205,9 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     constexpr int D = G::kHeadDim, M = S::kQueryRows, N = S::kKeyRows;
     constexpr int NK = N / S::kWarpsKV, QKNt = NK / 8, QKKs = D / 16;
     constexpr int PVNt = D / 8, PVKs = NK / 16;
-    using Storage = Bf16KvGroupedStorage<G, S>;
+    using Storage = std::conditional_t<Quantized == kQuantizedRk4V4Code,
+                                       Bf16KvGroupedQuantizedStorage<G, S>,
+                                       Bf16KvGroupedStorage<G, S>>;
     static_assert(sizeof(Storage) <= kMaxDynamicSharedBytes);
     Storage* storage;
     if constexpr (sizeof(Storage) <= 48 * 1024) {
@@ -220,6 +309,24 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     cp_commit();
     cp_wait<0>();
     __syncthreads();
+    if constexpr (kv_rotates_keys(Quantized)) {
+        constexpr int QWarps = S::kThreads / 32;
+        for (int row = warp; row < M; row += QWarps) {
+            float values[4];
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int d = lane + 32 * r;
+                values[r]   = __bfloat162float(k_s[row * D + causal_swizzle(row, d)]);
+            }
+            normalized_hadamard_d128_strided_inplace(values, lane);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int d = lane + 32 * r;
+                k_s[row * D + causal_swizzle(row, d)] = __float2bfloat16(values[r]);
+            }
+        }
+        __syncthreads();
+    }
     unsigned q_frag[QKKs][4];
     const int a_row = warp_q * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
 #pragma unroll
@@ -245,29 +352,69 @@ __launch_bounds__(S::kLaunchBoundThreads, S::kMinBlocks) __global__
     [[maybe_unused]] const int qlow[2] = {qpos[0] - partition.sliding_window + 1,
                                           qpos[1] - partition.sliding_window + 1};
     int page_window = -Storage::kPageWindow;
+    bool prefetch_started = false;
     for (int k0 = begin; k0 < end; k0 += N) {
-        const int logical_page = k0 >> kPagedKVPageShift;
-        if (logical_page >= page_window + Storage::kPageWindow) {
-            page_window = logical_page;
-            const int page_count =
-                min(Storage::kPageWindow, div_up(end, kPagedKVPageSize) - page_window);
-            for (int i = tid; i < page_count; i += S::kThreads)
-                storage->pages[i] = table[page_window + i];
+        bool loaded_prefetch = false;
+        if constexpr (Quantized == kQuantizedRk4V4Code) {
+            auto* raw = storage->prefetch;
+            const auto load_pages = [&](int key_start) {
+                const int logical_page = key_start >> kPagedKVPageShift;
+                if (logical_page >= page_window + Storage::kPageWindow) {
+                    page_window = logical_page;
+                    const int page_count =
+                        min(Storage::kPageWindow, div_up(end, kPagedKVPageSize) - page_window);
+                    for (int i = tid; i < page_count; i += S::kThreads)
+                        storage->pages[i] = table[page_window + i];
+                    __syncthreads();
+                }
+                return logical_page - page_window;
+            };
+            if (!prefetch_started) {
+                const int lp = load_pages(k0);
+                bf16_kv_prefetch_grouped_rk4v4<G, S, Windowed>(
+                    raw, cache_k_i8, cache_v_i8, cache_k_scales, cache_v_scales,
+                    storage->pages[lp], head, k0, end, lower, tid);
+                cp_commit();
+                prefetch_started = true;
+            }
+            cp_wait<0>();
+            __syncthreads();
+            bf16_kv_dequant_grouped_rk4v4<G, S, Windowed>(k_s, v_s, raw, k0, end, lower, tid);
+            __syncthreads();
+            const int next = k0 + N;
+            if (next < end) {
+                const int lp = load_pages(next);
+                bf16_kv_prefetch_grouped_rk4v4<G, S, Windowed>(
+                    raw, cache_k_i8, cache_v_i8, cache_k_scales, cache_v_scales,
+                    storage->pages[lp], head, next, end, lower, tid);
+                cp_commit();
+            }
+            loaded_prefetch = true;
+        }
+        if (!loaded_prefetch) {
+            const int logical_page = k0 >> kPagedKVPageShift;
+            if (logical_page >= page_window + Storage::kPageWindow) {
+                page_window = logical_page;
+                const int page_count =
+                    min(Storage::kPageWindow, div_up(end, kPagedKVPageSize) - page_window);
+                for (int i = tid; i < page_count; i += S::kThreads)
+                    storage->pages[i] = table[page_window + i];
+                __syncthreads();
+            }
+            if constexpr (Quantized) {
+                bf16_kv_load_grouped_tile_i8<G, S, kv_key_bits(Quantized), kv_value_bits(Quantized),
+                                             Windowed>(
+                    k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales, cache_v_scales,
+                    storage->pages[logical_page - page_window], head, k0, end, lower, tid);
+            } else {
+                bf16_kv_load_grouped_tile<G, S, Windowed>(k_s, v_s, cache_k, cache_v, input,
+                                                          storage->pages[logical_page - page_window],
+                                                          head, k0, end, lower, first, tid);
+            }
+            cp_commit();
+            cp_wait<0>();
             __syncthreads();
         }
-        if constexpr (Quantized) {
-            bf16_kv_load_grouped_tile_i8<G, S, kv_key_bits(Quantized), kv_value_bits(Quantized),
-                                         Windowed>(
-                k_s, v_s, cache_k_i8, cache_v_i8, cache_k_scales, cache_v_scales,
-                storage->pages[logical_page - page_window], head, k0, end, lower, tid);
-        } else {
-            bf16_kv_load_grouped_tile<G, S, Windowed>(k_s, v_s, cache_k, cache_v, input,
-                                                      storage->pages[logical_page - page_window],
-                                                      head, k0, end, lower, first, tid);
-        }
-        cp_commit();
-        cp_wait<0>();
-        __syncthreads();
         float score[QKNt][4] = {};
         // Q and O already occupy 192 registers per lane at D=256. Keep one
         // K fragment live at a time; double buffering all N fragments spills.

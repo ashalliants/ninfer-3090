@@ -103,10 +103,19 @@ The user-facing list of checked combinations and startup refusals is in
 - **Prompt grafts work with a split.** A `direct_kv`/`softprompt_kv` graft's K/V is appended on the
   rank that owns each attention layer (staged in that rank's workspace, read through that rank's
   block-table copy) and its Gated DeltaNet state is uploaded into every StateImage shard.
-- **Prefill does not overlap stages.** A prefill chunk runs through the stages in turn and the
-  engine synchronizes after each chunk, so at any moment one stage is busy. Overlapping stages needs
-  micro-chunks inside a chunk (later stages start on micro-chunk 0 while stage 0 runs micro-chunk 1);
-  that changes the chunk shapes the kernels see, and its benefit can only be measured on real cards.
+- **Prefill overlaps only through the opt-in staged prefill pipeline.** With one lane, two stages,
+  text-only prefill, no MTP/vision/GDN/lossy/LoRA/steering/checkpoint work, `advance_prefill` splits
+  each chunk into a forward half (stage 0 and every later stage, ending with the last stage's feature
+  transfer and, for the final chunk, its residual) and a finish half (rank-0 feature relays, DFlash
+  context append, and for the final chunk the residual return, final norm and sampled token). The
+  finish half of chunk k is enqueued after the forward half of chunk k+1, so stage 0 of the next
+  chunk runs while the last stage finishes the current one; the DFlash prefill feature and position
+  buffers have two slots for this (about +260 MiB at chunk 4,096), and the link ring's two slots
+  bound the pipeline depth. `NINFER_PREFILL_PIPELINE=0` turns it off. On 2 x RTX 3060 12 GB at
+  262,144 context, a 98,199-token prompt prefills at 1,199 tok/s instead of 734.8 (+63%; chunk 4,096,
+  k8i4, split 21,31, identical sampled output and identical DFlash acceptance), and a 4,215-token
+  prompt at 1,138.8 instead of 1,067.5. The older statement that prefill never overlaps stages still
+  holds without the pipeline (multi-lane, vision, MTP, GDN models, or checkpoints).
 - **Same-device links use device memory the plan does not count.** With ranks sharing a physical
   device a link slot is a `cudaMalloc` on that device (two slots per link; a DFlash feature link
   carries every feature layer of its stage at full prefill-chunk width), outside the sequence plan.

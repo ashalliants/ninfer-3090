@@ -413,6 +413,97 @@ __launch_bounds__(256) __global__
     }
 }
 
+// rk4v4 append (D128/H32/Kv2 only): one warp per (token, KV head). Keys are normalized-H128
+// rotated, encoded as Lloyd-Max G64 indices packed two per byte; values are raw (not rotated)
+// packed signed-INT4 G32 codes. The Y = H128 K basis is undone in the attention readers by
+// rotating Q with the same H128 (H128 is symmetric and orthonormal), so the score scale stays
+// the decoder's.
+template <typename Geometry, typename Metadata, bool MultiBatch = false>
+__launch_bounds__(256) __global__
+    void kv_cache_append_full_rk4v4_d128_kernel(const __nv_bfloat16* __restrict__ k,
+                                                const __nv_bfloat16* __restrict__ v,
+                                                const std::int32_t* __restrict__ positions,
+                                                Metadata metadata, std::uint8_t* __restrict__ cache_k,
+                                                std::uint8_t* __restrict__ cache_v,
+                                                __half* __restrict__ scale_k,
+                                                __half* __restrict__ scale_v, std::int32_t width) {
+    static_assert(Geometry::kHeadDim == 128 && Geometry::KVHeads == 2,
+                  "rk4v4 append is registered only for the D128/Kv2 geometry");
+    if constexpr (MultiBatch) {
+        const int batch = blockIdx.z;
+        metadata.table_rows += batch;
+        if (metadata.valid_columns) metadata.valid_columns += batch;
+        const auto offset =
+            static_cast<std::int64_t>(batch) * width * Geometry::kHeadDim * Geometry::KVHeads;
+        k += offset;
+        v += offset;
+        positions += batch * width;
+    }
+    constexpr int D             = Geometry::kHeadDim;
+    constexpr unsigned FullMask = 0xffffffffU;
+    const int tokens            = metadata.valid_tokens(width);
+    const int warp              = static_cast<int>(threadIdx.x) >> 5;
+    const int lane              = static_cast<int>(threadIdx.x) & 31;
+    const int unit              = static_cast<int>(blockIdx.x) * 8 + warp;
+    const int units             = tokens * Geometry::KVHeads;
+    if (unit >= units) return;
+    const int kv_head  = unit % Geometry::KVHeads;
+    const int token    = unit / Geometry::KVHeads;
+    const int position = positions[token];
+    const std::int32_t* block_table = metadata.block_table();
+    int page = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
+    page     = __shfl_sync(FullMask, page, 0);
+    const int slot = position & kPagedKVPageMask;
+    const __nv_bfloat16* k_base = k + D * (kv_head + Geometry::KVHeads * token);
+    const __nv_bfloat16* v_base = v + D * (kv_head + Geometry::KVHeads * token);
+
+    float kv[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) kv[r] = __bfloat162float(k_base[lane + 32 * r]);
+    normalized_hadamard_d128_strided_inplace(kv, lane);
+#pragma unroll
+    for (int group = 0; group < 2; ++group) {
+        const auto encoded = kv_cache_lloyd4_encode_group(kv[2 * group], kv[2 * group + 1]);
+        const int partner0 = __shfl_down_sync(FullMask, encoded.index0, 1);
+        const int partner1 = __shfl_down_sync(FullMask, encoded.index1, 1);
+        if ((lane & 1) == 0) {
+            const int packed0 = group * 32 + (lane >> 1);
+            cache_k[paged_kv_element_offset<D / 2, Geometry::KVHeads>(page, kv_head, slot,
+                                                                         packed0)] =
+                static_cast<std::uint8_t>((encoded.index0 & 0xF) | ((partner0 & 0xF) << 4));
+            cache_k[paged_kv_element_offset<D / 2, Geometry::KVHeads>(page, kv_head, slot,
+                                                                         packed0 + 16)] =
+                static_cast<std::uint8_t>((encoded.index1 & 0xF) | ((partner1 & 0xF) << 4));
+        }
+        if (lane == 0) {
+            scale_k[paged_kv_element_offset<D / 64, Geometry::KVHeads>(page, kv_head, slot,
+                                                                         group)] = encoded.scale;
+        }
+    }
+
+#pragma unroll
+    for (int group = 0; group < 4; ++group) {
+        const float value = __bfloat162float(v_base[lane + 32 * group]);
+        float amax        = fabsf(value);
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(FullMask, amax, off));
+        const auto q = kv_cache_int4_quant_params(amax);
+        const std::int8_t code = kv_cache_int4_quant_code(value, q.inverse_scale);
+        const int partner      = __shfl_down_sync(FullMask, static_cast<int>(code), 1);
+        if ((lane & 1) == 0) {
+            const int packed_dim = group * 16 + (lane >> 1);
+            cache_v[paged_kv_element_offset<D / 2, Geometry::KVHeads>(page, kv_head, slot,
+                                                                         packed_dim)] =
+                kv_cache_int4_pack(code, static_cast<std::int8_t>(partner));
+        }
+        if (lane == 0) {
+            scale_v[paged_kv_element_offset<D / 32, Geometry::KVHeads>(page, kv_head, slot,
+                                                                         group)] = q.scale;
+        }
+    }
+}
+
 inline constexpr int kKVCacheAppendPrefixHeadDim = 128;
 inline constexpr int kKVCacheAppendPrefixHeads   = 8;
 inline constexpr int kKVCacheAppendPrefixPage    = 64;

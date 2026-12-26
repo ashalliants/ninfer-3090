@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/weight_view.h"
+#include "ops/common/math.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
 
@@ -190,9 +191,10 @@ constexpr int kRotatedThreads = 1024;
 constexpr int kRotatedWords   = 3;
 constexpr int kRotatedMaxK    = kRotatedThreads * 8 * kRotatedWords;
 
-// The absmax of every thread's `local` across a kRotatedThreads block, returned to all of them.
+// The absmax of every thread's `local` across a Threads-thread block, returned to all of them.
+template <int Threads>
 __device__ __forceinline__ float rotated_block_absmax(float local) {
-    __shared__ float s_max[kRotatedThreads / 32];
+    __shared__ float s_max[Threads / 32];
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1) {
         local = fmaxf(local, __shfl_xor_sync(0xffffffffu, local, offset));
@@ -201,7 +203,7 @@ __device__ __forceinline__ float rotated_block_absmax(float local) {
     __syncthreads();
     float peak = 0.0F;
 #pragma unroll
-    for (int w = 0; w < kRotatedThreads / 32; ++w) { peak = fmaxf(peak, s_max[w]); }
+    for (int w = 0; w < Threads / 32; ++w) { peak = fmaxf(peak, s_max[w]); }
     return peak;
 }
 
@@ -232,19 +234,22 @@ __device__ __forceinline__ void q4k_values8(const std::uint8_t* __restrict__ row
 
 // One block per row: the row's values rotated block by block (fwht256_warp, a warp per Q4_K block),
 // their exact absmax (a Q4_K block's affine offsets leave no cheap bound from its scales), then the
-// int8 codes under absmax / 127. The rotated values stay in registers between the two.
-__global__ void __launch_bounds__(kRotatedThreads)
-    dequantise_q4k_row_to_int8(const std::uint8_t* __restrict__ blocks, int k,
-                               std::int8_t* __restrict__ out, float* __restrict__ row_scale) {
+// int8 codes under absmax / 127. The rotated values stay in registers between the two. Threads and
+// Words are sized per input width so narrower rows use a smaller block (higher blocks/SM) instead
+// of one 1024-thread block with most warps idle.
+template <int Threads, int Words, int MinBlocks = 1>
+__global__ void __launch_bounds__(Threads, MinBlocks) dequantise_q4k_row_to_int8(
+    const std::uint8_t* __restrict__ blocks, int k, std::int8_t* __restrict__ out,
+    float* __restrict__ row_scale) {
     const int row         = blockIdx.x;
     const std::uint8_t* r = blocks + static_cast<std::size_t>(row) * (k / 256) * 144;
     std::int8_t* o_row    = out + static_cast<std::size_t>(row) * k;
     const int words       = k / 8; // a multiple of 32, so a word's warp is whole
-    float v[kRotatedWords][8];
+    float v[Words][8];
     float local = 0.0F;
 #pragma unroll
-    for (int i = 0; i < kRotatedWords; ++i) {
-        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+    for (int i = 0; i < Words; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + Threads * i;
         if (w < words) {
             q4k_values8(r, w, v[i]);
             fwht256_warp(v[i]);
@@ -252,13 +257,13 @@ __global__ void __launch_bounds__(kRotatedThreads)
             for (int e = 0; e < 8; ++e) local = fmaxf(local, fabsf(v[i][e]));
         }
     }
-    const float peak  = rotated_block_absmax(local);
+    const float peak  = rotated_block_absmax<Threads>(local);
     const float scale = peak > 0.0F ? peak / 127.0F : 1.0F;
     if (threadIdx.x == 0) { row_scale[row] = scale; }
     const float inv = 1.0F / scale;
 #pragma unroll
-    for (int i = 0; i < kRotatedWords; ++i) {
-        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+    for (int i = 0; i < Words; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + Threads * i;
         if (w < words) {
             std::int8_t bytes[8];
 #pragma unroll
@@ -576,19 +581,19 @@ __global__ void quantise_tokens_to_int8(const __nv_bfloat16* __restrict__ x, int
 // The rotated route's activations: one block per token, each 256-value block rotated as the
 // weight's are (so the product is unchanged), then int8 under the token's absmax / 127. No channel
 // equalisation: the rotation spreads the outliers it exists for, and measured better without it.
-__global__ void __launch_bounds__(kRotatedThreads)
-    quantise_tokens_to_int8_rotated(const __nv_bfloat16* __restrict__ x, int k,
-                                    std::int8_t* __restrict__ out,
-                                    float* __restrict__ token_scale) {
+template <int Threads, int Words, int MinBlocks = 1>
+__global__ void __launch_bounds__(Threads, MinBlocks) quantise_tokens_to_int8_rotated(
+    const __nv_bfloat16* __restrict__ x, int k, std::int8_t* __restrict__ out,
+    float* __restrict__ token_scale) {
     const int token            = blockIdx.x;
     const __nv_bfloat16* x_col = x + static_cast<std::size_t>(token) * k;
     std::int8_t* o_col         = out + static_cast<std::size_t>(token) * k;
     const int words            = k / 8;
-    float v[kRotatedWords][8];
+    float v[Words][8];
     float local = 0.0F;
 #pragma unroll
-    for (int i = 0; i < kRotatedWords; ++i) {
-        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+    for (int i = 0; i < Words; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + Threads * i;
         if (w < words) {
             const uint4 raw = *reinterpret_cast<const uint4*>(x_col + 8 * w);
             const auto* h   = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -603,12 +608,12 @@ __global__ void __launch_bounds__(kRotatedThreads)
             for (int e = 0; e < 8; ++e) local = fmaxf(local, fabsf(v[i][e]));
         }
     }
-    const float peak = rotated_block_absmax(local);
+    const float peak = rotated_block_absmax<Threads>(local);
     if (threadIdx.x == 0) { token_scale[token] = peak > 0.0F ? peak / 127.0F : 1.0F; }
     const float inv = peak > 0.0F ? 127.0F / peak : 0.0F;
 #pragma unroll
-    for (int i = 0; i < kRotatedWords; ++i) {
-        const int w = static_cast<int>(threadIdx.x) + kRotatedThreads * i;
+    for (int i = 0; i < Words; ++i) {
+        const int w = static_cast<int>(threadIdx.x) + Threads * i;
         if (w < words) {
             std::int8_t bytes[8];
 #pragma unroll
@@ -621,59 +626,190 @@ __global__ void __launch_bounds__(kRotatedThreads)
     }
 }
 
+template <int Threads, int Words, int MinBlocks = 1>
+void launch_quantise_tokens_rotated(const __nv_bfloat16* x, int k, std::int8_t* out,
+                                    float* token_scale, int tokens, cudaStream_t stream) {
+    quantise_tokens_to_int8_rotated<Threads, Words, MinBlocks>
+        <<<tokens, Threads, 0, stream>>>(x, k, out, token_scale);
+}
+
+void dispatch_quantise_tokens_rotated(const __nv_bfloat16* x, int k, std::int8_t* out,
+                                      float* token_scale, int tokens, cudaStream_t stream) {
+    if (k <= 2048) {
+        launch_quantise_tokens_rotated<256, 1>(x, k, out, token_scale, tokens, stream);
+    } else if (k <= 4096) {
+        launch_quantise_tokens_rotated<512, 1>(x, k, out, token_scale, tokens, stream);
+    } else if (k <= 8192) {
+        launch_quantise_tokens_rotated<512, 2>(x, k, out, token_scale, tokens, stream);
+    } else if (k <= 16384) {
+        launch_quantise_tokens_rotated<1024, 2>(x, k, out, token_scale, tokens, stream);
+    } else {
+        launch_quantise_tokens_rotated<512, 5, 2>(x, k, out, token_scale, tokens, stream);
+    }
+}
+
 __device__ __forceinline__ float silu(float v) { return v / (1.0F + __expf(-v)); }
 
 // C is [n, t] column-major with ld = n (int32 from the int8 route, FP32 from the FP16 one); gate row
-// i pairs with up row i + out_rows.
+// i pairs with up row i + out_rows. Grid is (row groups, tokens): each thread handles four
+// consecutive gate rows, loading accumulators and scales as vectors when aligned.
 template <class Accumulator>
 __global__ void swiglu_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                                 const float* __restrict__ token_scale, int n, int out_rows,
                                 int tokens, int token_base, __nv_bfloat16* __restrict__ out,
                                 int out_ld) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= out_rows * tokens) { return; }
-    const int row   = index % out_rows;
-    const int token = index / out_rows;
-    const float ts  = token_scale[token_base + token];
-    const float gate =
-        static_cast<float>(c[static_cast<std::size_t>(token) * n + row]) * row_scale[row] * ts;
-    const float up = static_cast<float>(c[static_cast<std::size_t>(token) * n + row + out_rows]) *
-                     row_scale[row + out_rows] * ts;
-    out[static_cast<std::size_t>(token_base + token) * out_ld + row] =
-        __float2bfloat16(silu(gate) * up);
+    const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+    if (row0 >= out_rows) { return; }
+    for (int token = static_cast<int>(blockIdx.y); token < tokens;
+         token += static_cast<int>(gridDim.y)) {
+        const int count    = min(4, out_rows - row0);
+        const float ts     = token_scale[token_base + token];
+        const Accumulator* gate_row = c + static_cast<std::size_t>(token) * n + row0;
+        const Accumulator* up_row   = gate_row + out_rows;
+        const float* gate_rs        = row_scale + row0;
+        const float* up_rs          = gate_rs + out_rows;
+        __nv_bfloat16* out_row =
+            out + static_cast<std::size_t>(token_base + token) * out_ld + row0;
+        const bool aligned = count == 4 && (out_rows & 3) == 0 && (n & 3) == 0 &&
+                             (out_ld & 3) == 0 && (row0 & 3) == 0;
+        if (aligned) {
+            const float4 gr = *reinterpret_cast<const float4*>(gate_rs);
+            const float4 ur = *reinterpret_cast<const float4*>(up_rs);
+            const uint2 packed = [&] {
+                if constexpr (std::is_same_v<Accumulator, int>) {
+                    const int4 gv = *reinterpret_cast<const int4*>(gate_row);
+                    const int4 uv = *reinterpret_cast<const int4*>(up_row);
+                    const float g0 = static_cast<float>(gv.x) * gr.x * ts;
+                    const float g1 = static_cast<float>(gv.y) * gr.y * ts;
+                    const float g2 = static_cast<float>(gv.z) * gr.z * ts;
+                    const float g3 = static_cast<float>(gv.w) * gr.w * ts;
+                    const float u0 = static_cast<float>(uv.x) * ur.x * ts;
+                    const float u1 = static_cast<float>(uv.y) * ur.y * ts;
+                    const float u2 = static_cast<float>(uv.z) * ur.z * ts;
+                    const float u3 = static_cast<float>(uv.w) * ur.w * ts;
+                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
+                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
+                } else {
+                    const float4 gv = *reinterpret_cast<const float4*>(gate_row);
+                    const float4 uv = *reinterpret_cast<const float4*>(up_row);
+                    const float g0 = gv.x * gr.x * ts;
+                    const float g1 = gv.y * gr.y * ts;
+                    const float g2 = gv.z * gr.z * ts;
+                    const float g3 = gv.w * gr.w * ts;
+                    const float u0 = uv.x * ur.x * ts;
+                    const float u1 = uv.y * ur.y * ts;
+                    const float u2 = uv.z * ur.z * ts;
+                    const float u3 = uv.w * ur.w * ts;
+                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
+                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
+                }
+            }();
+            *reinterpret_cast<uint2*>(out_row) = packed;
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            const float gate = static_cast<float>(gate_row[i]) * gate_rs[i] * ts;
+            const float up   = static_cast<float>(up_row[i]) * up_rs[i] * ts;
+            out_row[i]       = __float2bfloat16(silu(gate) * up);
+        }
+    }
 }
 
 // dst[r, t] = C[row_begin + r, t] rescaled. One destination of a split parent.
+// Grid is (row groups, tokens): each thread handles four consecutive rows, avoiding the per-element
+// integer div/mod of the flat layout and loading the int32/FP32 accumulators and row scales as
+// vectors when aligned.
 template <class Accumulator>
 __global__ void store_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                                const float* __restrict__ token_scale, int n, int row_begin,
                                int rows, int tokens, int token_base, int leading, int dst_begin,
                                __nv_bfloat16* __restrict__ out) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= rows * tokens) { return; }
-    const int row   = index % rows;
-    const int token = index / rows;
-    const float value =
-        static_cast<float>(c[static_cast<std::size_t>(token) * n + row_begin + row]) *
-        row_scale[row_begin + row] * token_scale[token_base + token];
-    // The GDN input projection packs two parents' outputs into one tensor, so a destination is a
-    // row range of something wider rather than a tensor of its own.
-    out[static_cast<std::size_t>(token_base + token) * leading + dst_begin + row] =
-        __float2bfloat16(value);
+    const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+    if (row0 >= rows) { return; }
+    for (int token = static_cast<int>(blockIdx.y); token < tokens;
+         token += static_cast<int>(gridDim.y)) {
+        const int base      = row_begin + row0;
+        const int count     = min(4, rows - row0);
+        const float ts      = token_scale[token_base + token];
+        const Accumulator* c_row = c + static_cast<std::size_t>(token) * n + base;
+        const float* rs          = row_scale + base;
+        __nv_bfloat16* out_row =
+            out + static_cast<std::size_t>(token_base + token) * leading + dst_begin + row0;
+        const bool aligned = count == 4 && (base & 3) == 0 && (n & 3) == 0 &&
+                             ((dst_begin + row0) & 3) == 0 && (leading & 3) == 0;
+        if (aligned) {
+            const float4 rv = *reinterpret_cast<const float4*>(rs);
+            if constexpr (std::is_same_v<Accumulator, int>) {
+                const int4 cv = *reinterpret_cast<const int4*>(c_row);
+                const uint2 packed =
+                    make_uint2(pack_bf16x2(static_cast<float>(cv.x) * rv.x * ts,
+                                           static_cast<float>(cv.y) * rv.y * ts),
+                               pack_bf16x2(static_cast<float>(cv.z) * rv.z * ts,
+                                           static_cast<float>(cv.w) * rv.w * ts));
+                *reinterpret_cast<uint2*>(out_row) = packed;
+            } else {
+                const float4 cv = *reinterpret_cast<const float4*>(c_row);
+                const uint2 packed =
+                    make_uint2(pack_bf16x2(cv.x * rv.x * ts, cv.y * rv.y * ts),
+                               pack_bf16x2(cv.z * rv.z * ts, cv.w * rv.w * ts));
+                *reinterpret_cast<uint2*>(out_row) = packed;
+            }
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            out_row[i] = __float2bfloat16(static_cast<float>(c_row[i]) * rs[i] * ts);
+        }
+    }
 }
 
 template <class Accumulator>
 __global__ void add_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                              const float* __restrict__ token_scale, int n, int tokens,
                              int token_base, __nv_bfloat16* __restrict__ residual, int out_ld) {
-    const int index = blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= n * tokens) { return; }
-    const int row    = index % n;
-    const int token  = index / n;
-    const float value = static_cast<float>(c[static_cast<std::size_t>(token) * n + row]) *
-                        row_scale[row] * token_scale[token_base + token];
-    __nv_bfloat16* slot = residual + static_cast<std::size_t>(token_base + token) * out_ld + row;
-    *slot               = __float2bfloat16(__bfloat162float(*slot) + value);
+    const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                      static_cast<int>(threadIdx.x)) *
+                     4;
+    if (row0 >= n) { return; }
+    for (int token = static_cast<int>(blockIdx.y); token < tokens;
+         token += static_cast<int>(gridDim.y)) {
+        const int count     = min(4, n - row0);
+        const float ts      = token_scale[token_base + token];
+        const Accumulator* c_row = c + static_cast<std::size_t>(token) * n + row0;
+        const float* rs          = row_scale + row0;
+        __nv_bfloat16* slot =
+            residual + static_cast<std::size_t>(token_base + token) * out_ld + row0;
+        const bool aligned = count == 4 && (n & 3) == 0 && (out_ld & 3) == 0 && (row0 & 3) == 0;
+        if (aligned) {
+            const float4 rv = *reinterpret_cast<const float4*>(rs);
+            const __nv_bfloat162* slot2 = reinterpret_cast<const __nv_bfloat162*>(slot);
+            const float2 r01            = __bfloat1622float2(slot2[0]);
+            const float2 r23            = __bfloat1622float2(slot2[1]);
+            const uint2 packed          = [&] {
+                if constexpr (std::is_same_v<Accumulator, int>) {
+                    const int4 cv = *reinterpret_cast<const int4*>(c_row);
+                    return make_uint2(pack_bf16x2(r01.x + static_cast<float>(cv.x) * rv.x * ts,
+                                                  r01.y + static_cast<float>(cv.y) * rv.y * ts),
+                                      pack_bf16x2(r23.x + static_cast<float>(cv.z) * rv.z * ts,
+                                                  r23.y + static_cast<float>(cv.w) * rv.w * ts));
+                } else {
+                    const float4 cv = *reinterpret_cast<const float4*>(c_row);
+                    return make_uint2(
+                        pack_bf16x2(r01.x + cv.x * rv.x * ts, r01.y + cv.y * rv.y * ts),
+                        pack_bf16x2(r23.x + cv.z * rv.z * ts, r23.y + cv.w * rv.w * ts));
+                }
+            }();
+            *reinterpret_cast<uint2*>(slot) = packed;
+            continue;
+        }
+        for (int i = 0; i < count; ++i) {
+            const float value = static_cast<float>(c_row[i]) * rs[i] * ts;
+            slot[i] = __float2bfloat16(__bfloat162float(slot[i]) + value);
+        }
+    }
 }
 
 } // namespace
@@ -740,9 +876,9 @@ void prepare_activations(const Tensor& x, std::int32_t tokens, std::int32_t k, b
         return;
     }
     if (rotated) {
-        quantise_tokens_to_int8_rotated<<<tokens, kRotatedThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data), k, static_cast<std::int8_t*>(s.x),
-            s.token_scale);
+        dispatch_quantise_tokens_rotated(static_cast<const __nv_bfloat16*>(x.data), k,
+                                         static_cast<std::int8_t*>(s.x), s.token_scale, tokens,
+                                         stream);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -810,8 +946,21 @@ void materialise_weight(const Weight& weight, const Scratch& s, cudaStream_t str
     } else {
         auto* w8 = static_cast<std::int8_t*>(s.w);
         if (weight.qtype == QType::GGML_Q4_K) {
-            dequantise_q4k_row_to_int8<<<n, kRotatedThreads, 0, stream>>>(codes, k, w8,
-                                                                          s.row_scale);
+            const auto launch_q4k = [&]<int Threads, int Words, int MinBlocks = 1>() {
+                dequantise_q4k_row_to_int8<Threads, Words, MinBlocks>
+                    <<<n, Threads, 0, stream>>>(codes, k, w8, s.row_scale);
+            };
+            if (k <= 2048) {
+                launch_q4k.template operator()<256, 1>();
+            } else if (k <= 4096) {
+                launch_q4k.template operator()<512, 1>();
+            } else if (k <= 8192) {
+                launch_q4k.template operator()<512, 2>();
+            } else if (k <= 16384) {
+                launch_q4k.template operator()<1024, 2>();
+            } else {
+                launch_q4k.template operator()<512, 5, 2>();
+            }
         } else if (weight.qtype == QType::Q5_G64_FP16) {
             dequantise_row_to_int8<true><<<n, kThreads, 0, stream>>>(
                 codes, high, scales, groups, s.channel_scale, s.group_peak, w8, s.row_scale);
@@ -957,9 +1106,8 @@ void w4_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out
     for (std::int32_t base = 0; base < tokens; base += step) {
         const std::int32_t tile = std::min(step, tokens - base);
         gemm_tile(blas, s, n, k, base, tile);
-        const int total  = out_rows * tile;
-        const int blocks = (total + 255) / 256;
-        swiglu_epilogue<<<blocks, 256, 0, stream>>>(
+        const dim3 grid((out_rows + 1023) / 1024, std::min(tile, 65535));
+        swiglu_epilogue<<<grid, 256, 0, stream>>>(
             s.c32, s.row_scale, s.token_scale, n, out_rows, tile, base,
             static_cast<__nv_bfloat16*>(out.data), out_rows);
         CUDA_CHECK(cudaGetLastError());
@@ -984,10 +1132,9 @@ void w4_cublas_add_launch(const Tensor& x, const Weight& weight, Tensor& residua
     for (std::int32_t base = 0; base < tokens; base += step) {
         const std::int32_t tile = std::min(step, tokens - base);
         gemm_tile(blas, s, n, k, base, tile);
-        const int total  = n * tile;
-        const int blocks = (total + 255) / 256;
-        add_epilogue<<<blocks, 256, 0, stream>>>(s.c32, s.row_scale, s.token_scale, n, tile, base,
-                                                 static_cast<__nv_bfloat16*>(residual.data), n);
+        const dim3 grid((n + 1023) / 1024, std::min(tile, 65535));
+        add_epilogue<<<grid, 256, 0, stream>>>(s.c32, s.row_scale, s.token_scale, n, tile, base,
+                                               static_cast<__nv_bfloat16*>(residual.data), n);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -1068,10 +1215,9 @@ void w4_cublas_projection_launch(const Tensor& x, const CublasProjection* parent
             const std::int32_t tile = std::min(step, tokens - base);
             gemm_tile(blas, s, n, k, base, tile);
             for (int d = 0; d < parent.destination_count; ++d) {
-                const auto& dst  = parent.destinations[d];
-                const int total  = dst.rows * tile;
-                const int blocks = (total + 255) / 256;
-                store_epilogue<<<blocks, 256, 0, stream>>>(
+                const auto& dst = parent.destinations[d];
+                const dim3 grid((dst.rows + 1023) / 1024, std::min(tile, 65535));
+                store_epilogue<<<grid, 256, 0, stream>>>(
                     s.c32, s.row_scale, s.token_scale, n, dst.row_begin, dst.rows, tile, base,
                     dst.leading, dst.begin, static_cast<__nv_bfloat16*>(dst.data));
             }

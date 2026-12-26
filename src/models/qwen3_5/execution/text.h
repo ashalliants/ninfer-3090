@@ -63,12 +63,26 @@ struct PrefillSliceState {
     std::uint64_t gpu_ns = 0;
 };
 
+// One chunk of a pipelined multi-stage prefill: its forward work (stage 0 and every later stage,
+// ending with the last stage's feature transfer and, for the chunk that ends the prompt, its
+// residual) is enqueued without rank 0's return/feature post work; finish_prefill_pipeline enqueues
+// that post work later, so stage 0 of the next chunk can overlap the current chunk's last stage.
+struct PrefillPipelineRecord {
+    std::uint32_t slot          = 0; // StageLink slot the chunk's transfers use
+    std::uint32_t sink_slot     = 0; // DFlash prefill sink slot (0 or 1)
+    std::uint32_t tokens        = 0; // chunk width
+    std::uint32_t text_base     = 0; // chunk's first KV slot
+    std::uint32_t captured_mask = 0; // DFlash tap layers captured by the forward half
+    bool returns_residual       = false; // last stage sends the residual back to rank 0
+    bool dflash                 = false;
+};
+
 struct DFlashFeatureSink {
     static constexpr bool enabled = true;
     using PrefillConsumer         = std::function<void(const Tensor&, const Tensor&, bool)>;
 
-    Tensor* features                  = nullptr;
-    Tensor* positions                 = nullptr;
+    Tensor features;
+    Tensor positions;
     Tensor* batch_features            = nullptr;
     const Tensor* batch_lanes         = nullptr;
     const Tensor* batch_valid_columns = nullptr;
@@ -82,6 +96,11 @@ struct DFlashFeatureSink {
     void begin(const Tensor& value);
     void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
     void capture_positions(const Tensor& source, cudaStream_t stream);
+    // Stages the chunk positions into the sink without checking the layer mask yet: the staged
+    // prefill pipeline does this in its forward half, before the later stages' taps are captured.
+    void stage_positions(const Tensor& source, cudaStream_t stream);
+    // Asserts every tap layer was captured (the check capture_positions also makes).
+    void verify_captured() const;
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
 };
 
@@ -225,6 +244,23 @@ public:
                                                    std::uint32_t nominal_length,
                                                    VisionPrefillSession& vision,
                                                    bool finalize_at_end, DFlashFeatureSink& sink);
+    // Staged prefill pipeline: enqueue this chunk's forward work (embedding, all stages, taps and
+    // the last stage's feature transfer and optional residual send) without rank 0's return/feature
+    // post work, then complete it later with finish_prefill_pipeline.
+    [[nodiscard]] PrefillChunkResult
+    prefill_chunk_pipelined(std::span<const int> full_ids, std::uint32_t begin,
+                            std::uint32_t nominal_length, PrefillPipelineRecord& record,
+                            std::span<const std::int32_t> rope_positions = {});
+    [[nodiscard]] PrefillChunkResult
+    prefill_chunk_pipelined(std::span<const int> full_ids, std::uint32_t begin,
+                            std::uint32_t nominal_length, DFlashFeatureSink& sink,
+                            PrefillPipelineRecord& record,
+                            std::span<const std::int32_t> rope_positions = {});
+    [[nodiscard]] PrefillChunkResult finish_prefill_pipeline(PrefillPipelineRecord& record,
+                                                             bool finalize_at_end);
+    [[nodiscard]] PrefillChunkResult finish_prefill_pipeline(DFlashFeatureSink& sink,
+                                                             PrefillPipelineRecord& record,
+                                                             bool finalize_at_end);
     // One lossy-prefill scout chunk over prompt.token_ids[begin, begin + len) (at most the prefill
     // chunk; the result says how many ran). Runs layers [0, filter_layer) as an ordinary text
     // prefill does: their KV is written to the sequence's own pages at slots begin.., their GDN
@@ -400,8 +436,16 @@ private:
                           std::uint32_t first = UINT32_MAX, std::uint32_t last = UINT32_MAX);
     // The whole layer stack across pipeline stages, ending with the residual back on rank 0. A
     // feature tap receives every layer it names, wherever that layer ran.
+    // `defer_tail` leaves the rank-0 return and feature post work for finish_staged_tail;
+    // `return_residual` says whether the last stage sends the residual back (`slot_out` receives
+    // the StageLink slot the pass used).
     template <class Tap>
-    void run_staged(Tensor& x, Phase phase, Tap& tap);
+    void run_staged(Tensor& x, Phase phase, Tap& tap, bool defer_tail = false,
+                    bool return_residual = true, std::uint32_t* slot_out = nullptr);
+    // The post half of a staged pass enqueued with defer_tail: the optional residual return and
+    // the later stages' feature blocks, captured into `tap`.
+    template <class Tap>
+    void finish_staged_tail(Tensor* residual, Tap& tap, std::uint32_t slot, bool return_residual);
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -465,7 +509,12 @@ private:
     template <class Tap>
     [[nodiscard]] PrefillChunkResult
     prefill_impl(std::span<const int> ids, const TextPrefill* text_prefill,
-                 const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end);
+                 const MultimodalPrefill* multimodal, Tap& tap, bool finalize_at_end,
+                 PrefillPipelineRecord* pipeline = nullptr);
+    template <class Tap>
+    [[nodiscard]] PrefillChunkResult finish_prefill_pipeline_impl(Tap& tap,
+                                                                  PrefillPipelineRecord& record,
+                                                                  bool finalize_at_end);
     DeviceContext& ctx_;
     const Parameters& parameters_;
     const TextConfig& config_;

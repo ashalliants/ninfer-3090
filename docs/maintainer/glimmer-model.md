@@ -78,6 +78,21 @@ work as they do for Qwen.
   6,144-token context, where both fit.
 - Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
   context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
+- **Tuned BF16 vision shapes (2026-12-25).** The tower's linears are BF16 matrices at hidden 1536,
+  MLP 8960, merger 4096x6144, 4096x4096 and projector 6656x4096; they had no shape table and ran
+  the generic 32x64 BF16 cp.async tile, at ~10 TFLOP/s on one RTX 3060 (90% of encode). New tables
+  in `shapes/glimmer_vision.cu` dispatch the Qwen3.5-vision-style TMA tiles (converted to cp.async
+  MMA on sm_8x): small grids <= 128 tokens keep the generic sliced-K route, 129..256 uses 64x32,
+  257..512 64x64, 513..1024 64x128 (3 stages), and wider grids 128x128 / 3 stages / 1 block per SM.
+  `NINFER_VISION_BF16` selects the large-grid tier for A/B (`a` 64x128 2 stages 2 blocks/SM;
+  default `b` 128x128 3 stages; `c` 64x128 3 stages; `g` generic fallback). On 2 x RTX 3060 12 GB
+  (k8i4, overlay) an 896x504 image (2,304 patches, 735 prompt tokens) takes an **957 -> 382 ms**
+  nsys vision phase (`bf16_a16_mma` 855 -> 278 ms); request prompt time 1,845 -> 1,266 ms, total
+  1.87 -> 1.29 s. The H2D staging copies (3,558 MB, 283.6 ms, ~12.6 GB/s) now overlap the 382 ms
+  compute, so the encode is near the PCIe floor; the remaining non-GEMM time is attention 32 ms,
+  add_bias 24 ms, gelu 13 ms, layernorm/rope/residual ~22 ms, merger and gaps. Greedy output is
+  byte-identical between the tuned and generic routes on 896x504 and on an odd-grid 713x513 image
+  (609 prompt tokens); `tools/vision_smoke.py --random-sizes` passes.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).
 
@@ -106,7 +121,8 @@ To add the tower to an artifact, see [weight conversion](../weight-conversion.md
   takes 6656.
 
 The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
-Tree verification requires BF16. The published Glimmer figures below use BF16.
+The D128 k8i4/rk4v4 caches also support DFlash2 tree verification (2026-12-26). The published
+Glimmer figures below use BF16.
 
 `k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
 which spreads a row's outliers over its groups of 32. The attention output is rotated back once: in
@@ -394,11 +410,162 @@ prefix cache on the real model, ordinary and under DFlash2 with n-gram copies. A
 prefill's chunk boundary, so a conversation's next turn may part from its cold answer at a near-tie: the
 base model did at token 34 (0.125 nats), identically with and without an adapter loaded.
 
+## Staged prefill pipeline and sliding-window KV ring (branch port/sliding-ring)
+
+- **Sliding-window KV ring (`--sliding-ring`).** The 39 sliding layers keep a per-row cyclic ring
+  of `min(capacity, sliding_window - 1 + min(prefill_chunk, capacity))` tokens instead of full-context
+  planes; the 13 full-attention layers use the main paged pool. The ring is constant-cost in
+  capacity, so on 2 x RTX 3060 12 GB k8i4 it fits 524,288 tokens at chunk 4,096 (21,31 split,
+  524,288 capacity, 3.06 GiB runtime with the pipeline's second DFlash feature slot, 637 MiB
+  slack) where the full-context KV
+  fits only ~38,912 (chunk 4,096) to ~225,280 (chunk 512, graphs off). Gated to one lane,
+  text-only Glimmer with `--no-prefix-reuse`, no context store, prompt grafts or suspend; the
+  initial slice refuses prefix reuse, pause snapshots and grafts because ring planes live outside
+  the logical-page backup. `--sliding-ring` is opt-in; the KV storage for sliding layers is
+  two/four ring planes appended to the paged layout plus one I32 ring block table per rank.
+- **Staged prefill pipeline.** With two pipeline stages and one lane (see
+  `pipeline-parallel-plan.md`), a chunk's forward half is enqueued without rank 0's return/feature
+  post work, and that post work is enqueued after the next chunk's forward half, so both GPUs compute
+  during prefill instead of alternating. DFlash prefill features/positions gain a second slot
+  (+~260 MiB at chunk 4,096). `NINFER_PREFILL_PIPELINE=0` disables it. Measured on 2 x RTX 3060 12 GB
+  (tuned, k8i4, `--no-cuda-graph`, split 21,31, greedy 256 tokens): 98,199-token prompt prefill
+  **734.8 -> 1,199.0 tok/s** (TTFT 133.5 s -> 81.9 s), 4,215-token prompt **1,067.5 -> 1,138.8
+  tok/s**, identical greedy outputs and DFlash acceptance with pipeline on and off; graph+chunk512
+  decode keeps its 97.25 tok/s and identical output. 524,288 capacity still fits with the pipeline
+  (3.06 GiB runtime, 637 MiB slack). The pipeline is not taken with witnesses of any
+  checkpoint capture, MTP, vision, GDN state, LoRA/steering, lossy prefill or pacing cap.
+- **cuBLAS A/B knob.** `NINFER_GGML_Q4K_CUBLAS=0` keeps GGML Q4_K prefill on the own GEMM route and
+  drops its workspace reservation: at 98,199 tokens the rotated int8 cuBLAS route is worth
+  734.8 vs 520.9 tok/s (+41%), 1,067.5 vs 680.3 at 4,215 tokens.
+- **cuBLAS Q4_K prefill tuning (ported from local `cefacade8` + epilogue work).** The rotated-int8
+  dequantiser and token quantiser are templated on Threads/Words/MinBlocks with five width
+  dispatches (256x1 for K<=2048 up to 512x5 MinBlocks=2 above 16384); `store_epilogue`,
+  `swiglu_epilogue` and `add_epilogue` take a (row-group, token) grid with four-row vector
+  loads/stores instead of per-element div/mod; `kGgmlQ4kCublasMinTokens` drops 768 -> 256 so
+  257..767-token trailing chunks stay on cuBLAS.
+- **Fused GGML Q4_K SwiGLU prefill (adapted from local `7c5b9ed35`).** The registered GGML gate/up
+  parent [39936, 6656] used the separate path (Linear writing the full 2-row gate_up plane, then
+  `silu_and_mul`), even though the rotated int8 cuBLAS route already has the FP32 `swiglu_epilogue`.
+  `ggml_swiglu` now takes that route under the same `ggml_q4k_cublas_route` gate (256 columns,
+  shape/workspace, `NINFER_GGML_Q4K_CUBLAS=0` honours the fallback), writing only the half-width
+  product and dropping `silu_and_mul` (1.92 s GPU summed across the 98K profile). On 2 x RTX 3060
+  (tuned k8i4, split 21,31, chunk 4,096, eager): 98,199 tokens 1,306.6 -> **1,336.0-1,339.7 tok/s**
+  (75.16 -> 73.30 s prompt, -1.9 s), 4,215 tokens 1,203.7 -> **1,246.7 tok/s** (3.50 -> 3.38 s),
+  greedy text differs slightly because SiLU now reads the FP32 GEMM accumulators instead of the
+  BF16 gate/up plane (local's oracle measured 0.019-0.029 relative L2 against the separate path,
+  inside its 0.04 allowance); the short-prompt greedy output and DFlash acceptance repeat exactly
+  across runs of the same binary.
+- **D128 k8i4 FA2 prompt attention (W > 256).** `prompt_k8i4_d128.cuh/.cu` adds the k8i4 counterpart
+  of the D256 INT8-family FA2 prompt kernel for the `[128,32,2]` profile. It keeps Q plain and
+  quantizes it to INT8 per G64, reads k8i4's unrotated INT8 K codes over G64 scales, runs QK on
+  `m16n8k32.s8` INT8 Tensor Cores, decodes the packed INT4 G32 V codes in registers for FP16 PV
+  Tensor Cores, and undoes the value plane's normalized H128 in FP32 across each output row before
+  the BF16 store. One 256-thread CTA owns 128 query rows of one head (eight warps, 16 rows each),
+  double-buffers one 64-key page (8 KiB K + 4 KiB packed V + scales) with `cp.async`, and needs
+  42,496 B shared memory, no split workspace and no separate rotation pass (append = 2 nodes,
+  cached = 1; launch shape route `Prompt | bit21`). Windowed layers take a compile-time window mask
+  and skip key pages wholly before the warp's window; the route is selected only for width > 256,
+  matching the BF16 grouped/tiled boundary, and keeps the existing grouped/merge BF16 path for
+  W <= 256 (decode/verify unaffected). On 2 x RTX 3060 at 98,199 tokens the kernel takes
+  **33.75 s** over 1,248 calls (236 regs/thread, 8 warps/SM) versus **45.24 s** for the old
+  `bf16_kv_tiled_mma_kernel` (-25.4%, -11.5 s GPU summed); e4096_2131_c524k prefill moves
+  **1,336.0-1,339.7 -> 1,473.3 tok/s** (73.3 -> 66.7 s prompt; nsys run 65.8 s = 1,492.2 tok/s),
+  9,099 tokens **1,476.8 -> 1,538.0 tok/s**, short 4,215 **1,246.7 -> 1,255.9 tok/s** (attention
+  is a small share of that prompt's prefill). The 9,099-token greedy check keeps
+  `fad01bfe8db82da7`; 256-token outputs shift where INT8 Q and FP16 PV round differently, and all
+  `glimmer_causal` k8i4 oracle cases (global/windowed, append/cached, masked, width 257/300/512)
+  pass the 1.2e-2 relative-L2 / BF16 gross gate.
+- **GQA-shared k8i4 tiled prompt attention (retained for builds without the D128 FA2 route).** On sm8x widths above 256 the D128 k8i4 FA2 route above replaces this tiled launch; the HeadGroup=2 tiled instantiation remains for the non-sm8x BF16/k8i4 route. The tiled route for the `[128,32,2]` k8i4 cache uses a
+  128-query-row, 8-warp schedule with a `HeadGroup` template: two query heads share each CTA
+  (64 tokens per head, 64 KiB smem, same 8 active warps/SM as two Tiled64 blocks), so each
+  dequantised KV tile is staged once for two heads and CTA count halves. The `k8i4` dequantisers
+  now pack `bf16x2` words directly (no local BF16 arrays). Outputs were bit-identical to the old
+  tiled kernel in the 98,199- and 9,099-token greedy checks. Combined with the cuBLAS tuning,
+  staged-pipeline prefill on 2 x RTX 3060 moves 1,199.0 -> 1,311.3 tok/s at 98,199 tokens
+  (74.9 s prompt), 1,138.8 -> 1,209.7 at 4,215, and 1,365.0 -> 1,476.8 at 9,099.
+- **Wider grouped verify tiles (ported from local Grouped80..128).** Grouped decode/verify now
+  dispatches `rows=width*group` 80/96/112 and <=256 to 80/96/112/128-query-row schedules
+  (MinBlocks=1, KeyRows 32/64, 20-32 KiB smem union, split budget one SM wave instead of two).
+  At 98,199 tokens the grouped attention kernel drops 86.96 -> 74.29 ms (-14.6%) over the same 468
+  launches and long decode 611 -> 596 ms (64 tokens, 103.1 -> 105.7 tok/s; drafts 86/54
+  unchanged). Reordering the FP reductions changes greedy text occasionally beyond 24 tokens
+  (the 9,099-token smoke stays `fad01bfe8db82da7`). The 128-query-row k8i4 schedule is
+  `[128,32,2]`-only; other geometries keep Grouped64.
+- **Small-T Q4_K SM-aware split plan (ported from local `bda03bb82`).** `tile_plan` now builds a
+  wave-makespan cost from the device's actual SM count (28 on RTX 3060) with a 7-stage reduce
+  penalty and 3-stage pipeline for NT=1 at >=8 stages. On this pair the reduce kernel's calls drop
+  534 -> 62 (3.35 -> 2.61 ms) and tile time is unchanged (~539 ms total, weight-bandwidth bound:
+  1993 launches, ~78% of decode kernel time).
+- **D128 rk4v4 KV cache and prefetched grouped decode attention (adapted from local
+  `18723de6d`/`640f24d8f`/`373ce5979`).** `rk4v4` now registers for the `[128,32,2]` D128 profile:
+  keys are normalized-H128-rotated Lloyd-Max 4-bit G64 indices (`kv_cache_lloyd4_encode_group`),
+  values raw packed signed INT4 G32, 280 B/token/layer vs k8i4's 408. The D128 append kernel stores
+  one warp per (token, KV head); the BF16 grouped/tiled readers rotate Q with the same symmetric
+  orthonormal H128 (so no output rotation and the scale is unchanged), and a grouped decode tile
+  prefetches the next 64-key page's raw codes/scales with `cp.async` while the current tile runs
+  MMA/softmax, then dequantises in shared memory. 524,288-token capacity starts at **2.74 GiB
+  runtime / 949.6 MiB free** vs k8i4's 3.06 GiB / 617.6 MiB. `glimmer_causal` adds exact-plane +
+  FP64-oracle rk4v4 cases (decode, verify, masked batch, grouped/tiled prompt, cached, window).
+  Decode tradeoff on 2 x RTX 3060: per-round cost is ~5% higher than k8i4 (Lloyd4 key expand + Q
+  rotation), so raw tok/s depends on draft acceptance — clean 100K/1024 rk4v4 52.3 tok/s vs k8i4
+  49.2 (263 vs 295 rounds), 250K 42.8 vs 44.9 (266 vs 268); prefill also falls (100K 1,322.9 vs
+  1,483.6 tok/s) because rk4v4 uses the BF16 tiled prompt route rather than the k8i4 FA2 kernel.
+  It is an optional capacity/format experiment, not the default decode speed path.
+- **Grouped Q4_K small-T launches and FP32 head route (local `0215d2eee`, `68d508832`,
+  `489f65cc1`).** `ggml_q4k_small_t.cu` templates its tile/reduce output on BF16 or FP32
+  (`ggml_q4k_small_t_launch_fp32`), adds `ggml_q4k_small_t_group_launch` sharing one Q8_1
+  activation quantisation across same-K/T Q4_K weights (flat grid of per-entry row tiles/splits,
+  shared split sums, sequential fallback when tile configs differ), and `projection_fp32` gains
+  Q4_K/K=6656 support plus its workspace overload and capacity query. Tests: `--small-t-group`
+  bit-exact vs individual small-T calls; `projection_fp32` Q4_K small-T path (8704x6656,
+  T 1..17) within the FP64 bound. Upstream `qwen3_5` already fuses QKV and gate/up into single
+  parents, so the grouped launch has no decode call site there yet; the FP32 head route is
+  available for FP32-logits users (qwen3_5's BF16 logits path already uses the small-T Q4_K head).
+- **Fused Q4_K small-T SwiGLU (drafter MLP + target FFN decode).** `q4k_small_t_swiglu_kernel`
+  computes the matching gate and up row tiles of the `[2*I, k]` parent together at T 2..16: one
+  CTA stages each gate/up weight pair and shares every staged activation tile with both halves,
+  and the reduce rounds gate and up to BF16 before writing `silu(gate)*up`, bit-identical to
+  linear + silu_mul. Routed from `ggml_swiglu` for registered shapes taking the unsplit small-T
+  plan (Muse Glimmer `39936x6656` at verify widths 8/16, including the DFlash2 drafter MLP).
+  `--small-t-swiglu` checks bit-exactness at T=2/8/16; live nsys decode shows the fused kernel
+  active (503 calls, 232 ms) and separate `silu_and_mul` down to 23 calls (0.48 ms). Microbench
+  gate/up T8 0.457 vs 0.463 ms (0.988x), T16 0.483 vs0.480 (1.006x): weight-bandwidth bound, so
+  long-decode tok/s is unchanged within run variance (clean 250K 44.9 vs44.8; 100K 49.2 vs50.8
+  across acceptance/adaptive-window variance).
+- **DFlash2 drafter kernel audit (local `55f8cfde9`/`bddb57607`/`6f94a6f40`).** Upstream
+  `qwen3_5` already carries the architecture-equivalent decode kernels for Glimmer's drafter:
+  Q8 `q8_dflash2_attn_input_small_t_launch` and `q8_dflash2_linear_swiglu_small_t_launch`
+  (tensor-core sliced-K, exact 1..16/1..40 widths), GGML Q4_K small-T int8 tensor-core projections
+  for the drafter's output/MLP weights (shared with target), and the sliding-window attention
+  kernel over its 2,048-token BF16 context rings. Local's `ops/dspark` Q4 projections, 16-column
+  shared tile and split-count balance target its separate local drafter implementation and are
+  not applicable; the remaining drafter-usable win was the fused small-T SwiGLU above (drafter
+  MLP gate/up). Local `4f2ae4c92`'s D128 rk4v4 FA2 kernel was not directly portable (upstream
+  supports k8i4/BF16 D128 and its FA2 prompt kernel was written new as above). Local
+  `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline: append
+  kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
+  1,336.0 tok/s while altering the drafter context, so it was reverted and is not worth porting.
+- **DFlash2 tree verification on k8i4/rk4v4 KV (2026-12-26).** The D128 quantized caches now take
+  the same ancestor-mask tree route the BF16 cache had: `causal_softmax_attention` admits tree
+  masks for `Int8KeyInt4Value` and `RotatedLloyd4KeyInt4Value` `[128,32,2]`, the quantized
+  append+cached path passes the masks to the grouped kernel (tiled still refuses), startup enables
+  `auto`/`on` for those caches, and `kv_cache_compact_tree` moves k8i4/rk4v4 code and FP16 scale
+  planes together (16-byte code chunks, 32-bit scale chunks) as well as BF16 rows.
+  `ninfer_draft_tree_test` adds exact quantized compaction cases and exact quantized tree-vs-chain
+  attention equivalence; `glimmer_causal` keeps passing. On 2 x RTX 3060 (tuned, split 21,31,
+  4,096 chunk, eager, 524,288): 4,149-token/64 decode tree vs chain 170.5 vs 119.4 tok/s with
+  identical greedy SHA `9fee6fa876723d76` (rk4v4: 170.0 vs 118.8, same SHA); clean 100,014-token/1,024
+  decode tree (auto) **58.9 tok/s** (`769/2,253` drafts, 194 K7 rounds, 84.46 s) vs chain 49.2
+  (`702/2,430`, 295 rounds, 88.46 s), deterministic repeat 58.7; 249,999-token/1,024 tree 44.8
+  (`739/2,309`, 241 rounds) vs chain 44.9 (`719/2,397`, 268 rounds), neutral at 250K. 100K tree text
+  differs from chain at near ties as documented for the BF16 tree (`d53d06f24b3144b3` vs
+  `99fec8e9a6e5176e`); prompt prefill is unchanged (1,491.7 vs 1,478.8 tok/s).
+
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- A sliding-window KV ring (every
-  layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
+- Sliding-window KV ring reuse across pause snapshots, prefix sharing and grafts (the ring is
+  refused there; `--no-prefix-reuse`, one lane and no checkpoint captures are required).
 - Video. The reference samples and compresses frames in its own way; a request with a video is refused and
   told to send frames as images.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

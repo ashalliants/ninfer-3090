@@ -646,6 +646,10 @@ void ProgramImpl::prepare_graphs() {
                                    dflash->prefill_features.bytes(), device.stream));
         CUDA_CHECK(cudaMemsetAsync(dflash->prefill_positions.data, 0,
                                    dflash->prefill_positions.bytes(), device.stream));
+        CUDA_CHECK(cudaMemsetAsync(dflash->prefill_features_alt.data, 0,
+                                   dflash->prefill_features_alt.bytes(), device.stream));
+        CUDA_CHECK(cudaMemsetAsync(dflash->prefill_positions_alt.data, 0,
+                                   dflash->prefill_positions_alt.bytes(), device.stream));
         CUDA_CHECK(cudaMemsetAsync(dflash->pending_features.data, 0,
                                    dflash->pending_features.bytes(), device.stream));
     }

@@ -181,6 +181,56 @@ slower with vision on: the same three 1,024-token answers decoded at 162-197 tok
 Vision takes no context at one lane and 1,024 tokens of the shared pool at two and four (41,984 and 38,912 tokens
 left); without drafting it takes 1,024 of 134,144. The tower's matrices run on the untuned BF16 route, so encode time has not been optimised.
 
+**2026-12-25, tuned BF16 vision shape tables** (`shapes/glimmer_vision.cu`, 2 x RTX 3060 12 GB, overlay k8i4,
+896x504 image / 2,304 patches / 735 prompt tokens, nsys): vision phase 957 -> 382 ms, `bf16_a16_mma` 855 ->
+278 ms; the 3,558 MB H2D staging copies (283.6 ms) now overlap the compute; request prompt 1,845 -> 1,266 ms,
+total 1.87 -> 1.29 s. Greedy outputs byte-identical to the generic route on 896x504 and odd-grid 713x513.
+See [Glimmer vision tower](../maintainer/glimmer-model.md#vision-tower).
+
+**2026-12-25, k8i4 D128 FA2 prompt attention** (2 x RTX 3060 12 GB, tuned k8i4, split 21,31, chunk
+4,096, eager, 524,288 capacity 3.06 GiB runtime / 617.6 MiB free): 98,199-token prefill
+**1,336.0-1,339.7 -> 1,473.3 tok/s** (73.3 -> 66.7 s prompt; nsys run 65.8 s / 1,492.2 tok/s),
+9,099-token **1,476.8 -> 1,538.0 tok/s** (5.92 s), 4,215-token **1,246.7 -> 1,255.9 tok/s**;
+`prompt_k8i4_d128_kernel` 33.75 s over 1,248 calls vs `bf16_kv_tiled_mma_kernel` 45.24 s (-25.4%).
+9,099 greedy output stays `fad01bfe8db82da7`; 256-token outputs shift with INT8 Q / FP16 PV rounding.
+See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
+**2026-12-25, upstream v0.28.1 merged + fused GGML SwiGLU prefill** (2 x RTX 3060 12 GB, tuned k8i4,
+split 21,31, chunk 4,096, eager, 524,288 capacity 3.06 GiB runtime / 617.6 MiB free): 98,199-token
+prefill **1,306.6 -> 1,336.0-1,339.7 tok/s** (75.2 -> 73.3 s), 4,215-token **1,203.7 -> 1,246.7
+tok/s**; decode 256 tokens 74-77 tok/s long / 74.1 tok/s short depending on adaptive draft window;
+`silu_and_mul` 1.92 s GPU removed by the fused cuBLAS SwiGLU epilogue. See
+[Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
+**2026-12-26, D128 rk4v4 cache, grouped/FP32 small-T routes, fused small-T SwiGLU** (2 x RTX 3060
+12 GB, tuned, split 21,31, chunk 4,096, eager, 524,288; clean fresh-server 1,024-token decodes):
+`--kv-dtype rk4v4` registers for `[128,32,2]` (280 B/token/layer, normalized-H128 rotated Lloyd4
+G64 keys + raw packed int4 G32 values, grouped decode prefetch; 2.74 GiB runtime / 949.6 MiB
+free) and passes exact-plane/oracle cases; clean 100,014-token 1,322.9 tok/s prefill / 52.3 tok/s
+decode (263 rounds), 249,999-token 869.8 / 42.8 (266 rounds), versus k8i4 100,014 1,483.6 / 49.2
+(295 rounds) and 249,999 1,049.3 / 44.9 (268 rounds): rk4v4 spends ~5% more per decode round
+(Lloyd4 dequant + Q rotation) and its prompt route is BF16 tiled rather than k8i4 FA2, so it is an
+optional capacity/format tradeoff, not a default speed win. `q4k_small_t_swiglu_kernel` fuses
+Q4_K gate/up + SwiGLU for T 2..16 bit-identically (`--small-t-swiglu` PASS, T2/8/16); live 4k/64
+nsys decode shows 503 calls in 232 ms and separate `silu_and_mul` down from 503 to 23 calls; gate/up
+microbench T8 0.457 vs 0.463 ms (0.988x), T16 0.483 vs 0.480 (1.006x), overall decode unchanged
+within variance (250K 44.9 vs 44.8). Grouped small-T launch `--small-t-group` PASS and FP32 Q4_K
+head `projection_fp32` PASS (T 1..17 within FP64 bound). `glimmer_causal` includes rk4v4 contracts
+and oracle cases; DFlash2 drafter already uses upstream Q8/Q4 tensor-core small-T kernels.
+See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
+**2026-12-26, DFlash2 tree verification on k8i4/rk4v4** (2 x RTX 3060 12 GB, tuned k8i4, split
+21,31, chunk 4,096, eager, 524,288): `--draft-tree auto`/`on` now works on D128 quantized caches
+(masks pass through the quantized append+cached grouped path; compaction moves code and FP16 scale
+planes). Clean 100,014-token/1,024 decode: chain 49.2 tok/s (`702/2,430`, 295 K7 rounds, 88.46 s)
+-> tree **58.9 tok/s** (`769/2,253`, 194 rounds, 84.46 s; repeated 58.7), prefill 1,478.8 ->
+1,491.7 tok/s; 249,999-token/1,024 tree 44.8 (`739/2,309`, 241 rounds) vs chain 44.9
+(`719/2,397`, 268), neutral. 4,149-token/64 greedy SHA `9fee6fa876723d76` matches chain vs tree
+(170.5 vs 119.4 tok/s; rk4v4 170.0 vs 118.8, same SHA); 100K tree text differs at near ties
+(`d53d06f24b3144b3` vs `99fec8e9a6e5176e`). `ninfer_draft_tree_test` PASS (quantized compaction
+exact; quantized tree-vs-chain attention relative L2 0), `ninfer_softmax_attention_glimmer_test`
+PASS. See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at

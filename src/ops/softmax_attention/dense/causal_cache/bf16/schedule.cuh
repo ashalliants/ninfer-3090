@@ -8,11 +8,12 @@ namespace ninfer::ops::detail {
 // Query rows pack token/head pairs. KV warps cooperate on disjoint key columns.
 template <int QueryRows, int KeyRows = 32, int KVWarps = 1, int MinBlocks = 2, int FixedWidth = 0>
 struct Bf16KvGroupedMmaSchedule {
-    static_assert(QueryRows == 16 || QueryRows == 32 || QueryRows == 64);
+    static_assert(QueryRows == 16 || QueryRows == 32 || QueryRows == 64 || QueryRows == 80 ||
+                  QueryRows == 96 || QueryRows == 112 || QueryRows == 128);
     static_assert(KeyRows == 32 || KeyRows == 64);
     static_assert(KVWarps == 1 || KVWarps == 2 || KVWarps == 4);
     static_assert(KeyRows % (16 * KVWarps) == 0);
-    static_assert(QueryRows <= 2 * KeyRows);
+    static_assert(QueryRows <= 4 * KeyRows);
     static_assert(FixedWidth == 0 || FixedWidth == 1);
     static constexpr int kFixedWidth = FixedWidth;
     static constexpr int kQueryRows  = QueryRows;
@@ -53,8 +54,12 @@ template <class G, class S>
 struct alignas(16) Bf16KvGroupedStorage {
     static constexpr int kStateRows = S::kWarpsKV > 1 ? S::kWarpsKV* S::kQueryRows : 1;
 
+    // Q staging uses up to kQueryRows rows before K/V overwrite the same union; K/V use two
+    // kKeyRows blocks. Size the union for the larger of the two phases.
+    static constexpr int kQkvRows =
+        S::kQueryRows > 2 * S::kKeyRows ? S::kQueryRows : 2 * S::kKeyRows;
     union {
-        std::uint16_t qkv[2 * S::kKeyRows * G::kHeadDim];
+        std::uint16_t qkv[kQkvRows * G::kHeadDim];
         float reduction[S::kWarpsKV > 1 ? kStateRows* G::kHeadDim : 1];
     };
 

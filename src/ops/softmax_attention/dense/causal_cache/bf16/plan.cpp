@@ -32,9 +32,15 @@ Bf16KvCausalPlan make_bf16_kv_causal_plan(int heads, int width, int batch,
         return {instance, partition, heads, width, batch, envelope};
     }
     const int rows                  = width * group;
-    const auto instance             = width == 1   ? Bf16KvInstance::GroupedDecode
-                                      : rows <= 32 ? Bf16KvInstance::Grouped32
-                                                   : Bf16KvInstance::Grouped64;
+    const bool wide_d128 = heads == 32 && kv_heads == 2 && bf16_kv_head_dim(heads) == 128;
+    const auto instance =
+        width == 1   ? Bf16KvInstance::GroupedDecode
+        : rows <= 32 ? Bf16KvInstance::Grouped32
+        : wide_d128 && rows == 80  ? Bf16KvInstance::Grouped80
+        : wide_d128 && rows == 96  ? Bf16KvInstance::Grouped96
+        : wide_d128 && rows == 112 ? Bf16KvInstance::Grouped112
+        : wide_d128 && rows <= 256 ? Bf16KvInstance::Grouped128
+                                   : Bf16KvInstance::Grouped64;
     const auto description          = bf16_kv_instance_description(instance);
     const int tiles                 = ceil_div(rows, description.query_rows);
     const int independent_tiles     = batch * kv_heads * tiles;
@@ -43,10 +49,14 @@ Bf16KvCausalPlan make_bf16_kv_causal_plan(int heads, int width, int batch,
     const std::int64_t sms          = multiprocessor_count;
     // Small queries permit up to six CTAs per SM, with a half-SM-count split budget per
     // independent query tile. Wider prefill targets two CTAs per SM to limit partial traffic.
+    // The wider D128 tiles run one CTA per SM (register-bound), so two CTAs per SM is two
+    // full waves rather than one co-resident wave; one SM's worth of splits avoids doubling
+    // the per-CTA Q staging, partial epilogue and merge traffic.
+    const int split_budget = description.query_rows >= 80 ? static_cast<int>(sms) : 2 * sms;
     const auto long_ctas = width <= 128 / group && (many_memory_tiles || multiple_query_tiles)
                                ? std::clamp((sms / 2) * independent_tiles, 2 * sms, 6 * sms)
-                               : 2 * sms;
-    Bf16KvPartition partition{1, causal_partition_target(2 * sms, independent_tiles),
+                               : split_budget;
+    Bf16KvPartition partition{1, causal_partition_target(split_budget, independent_tiles),
                               causal_partition_target(long_ctas, independent_tiles),
                               description.key_rows, sliding_window};
     // The envelope bounds the largest live row. Other batch rows may be shorter. A sliding

@@ -26,15 +26,25 @@ struct DraftTreeCompactArgs {
 };
 
 inline constexpr int kKvCompactMaximumLayers = 64;
+inline constexpr int kKvCompactStorageBf16     = 0;
+inline constexpr int kKvCompactStorageK8I4     = 1;
+inline constexpr int kKvCompactStorageRk4V4    = 2;
 
 struct KvCompactTreeArgs {
-    __nv_bfloat16* keys[kKvCompactMaximumLayers];
-    __nv_bfloat16* values[kKvCompactMaximumLayers];
-    const std::int32_t* tables;
+    // BF16 layers store [128,2] BF16 rows; k8i4/rk4v4 layers store the packed code and scale
+    // planes of paged_kv_storage_layout (K code, V code, K scale, V scale).
+    void* k_planes[kKvCompactMaximumLayers]       = {};
+    void* v_planes[kKvCompactMaximumLayers]       = {};
+    void* k_scale_planes[kKvCompactMaximumLayers] = {};
+    void* v_scale_planes[kKvCompactMaximumLayers] = {};
+    std::uint8_t storages[kKvCompactMaximumLayers] = {};
+    // One block table per layer: the paged pool's row for a paged layer, the sliding ring's
+    // constant table for a ring layer. Each has its own stride (its logical page count).
+    const std::int32_t* tables[kKvCompactMaximumLayers] = {};
     const std::int32_t* table_rows;
     const std::int32_t* base_positions;
     const std::int32_t* path;
-    int table_stride;
+    int table_strides[kKvCompactMaximumLayers] = {};
     int width;
 };
 

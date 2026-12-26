@@ -91,9 +91,14 @@ bool ggml_q4k_cublas_shape(std::int32_t n, std::int32_t k) {
     return kCardProfile.ggml_q4k_tensor_cores && ggml_q4k_gemm_supported(n, k, kGgmlQ4kSmallTMaxTokens + 1);
 }
 
-bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
-    return t >= kGgmlQ4kCublasMinTokens && ggml_q4k_cublas_shape(w.n, w.k) &&
-           w4_cublas_prefill_supported(w, t);
+// NINFER_GGML_Q4K_CUBLAS=0 keeps the own Q4_K prefill GEMM at every width, for a same-binary A/B
+// (off: the route's workspace is not charged either). Read once.
+bool ggml_q4k_cublas_enabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("NINFER_GGML_Q4K_CUBLAS");
+        return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
 }
 
 void ggml_q4k_cublas_launch(const Tensor& x, const Weight& w, Tensor& out, bool residual,
@@ -185,6 +190,11 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 
 } // namespace
 
+bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
+    return ggml_q4k_cublas_enabled() && t >= kGgmlQ4kCublasMinTokens &&
+           ggml_q4k_cublas_shape(w.n, w.k) && w4_cublas_prefill_supported(w, t);
+}
+
 void ggml_require_registered(QType format, std::int32_t n, std::int32_t k, bool linear_add,
                              bool a8_admitted) {
     if (!ggml_linear_registered(format, n, k, linear_add)) {
@@ -227,7 +237,7 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
         return std::max(small_t, ggml_decode_staging_bytes(format, k, max_tokens));
     }
     // The cuBLAS route's materialised weight, activations and output tile at the widest call.
-    if (format == QType::GGML_Q4_K && ggml_q4k_cublas_shape(n, k) &&
+    if (ggml_q4k_cublas_enabled() && format == QType::GGML_Q4_K && ggml_q4k_cublas_shape(n, k) &&
         max_tokens >= kGgmlQ4kCublasMinTokens) {
         small_t =
             std::max(small_t, w4_cublas_prefill_workspace_capacity_bytes(

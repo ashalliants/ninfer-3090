@@ -91,24 +91,87 @@ __global__ __launch_bounds__(256) void draft_tree_compact_kernel(DraftTreeCompac
     }
 }
 
-// One CTA per (layer, row); thread t copies 16 bytes of K and of V for KV head t / 16.
+// One CTA per (layer, row). BF16 layers copy 16 bytes of K and V per (head, 8-element chunk).
+// k8i4/rk4v4 layers copy the packed code planes in 16-byte chunks (threads 0..15 K, 16..23 V)
+// and the FP16 scale planes in 32-bit chunks (threads 24..25 K, 26..29 V). Each lane walks its
+// own plane/chunk over all moved columns in ascending order; the path is increasing with
+// path[i] >= i, so no lane overwrites a row it has not read yet.
 __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTreeArgs a) {
     constexpr int D = 128, Heads = 2;
     const int layer = blockIdx.x, batch = blockIdx.y, t = threadIdx.x;
-    const int head = t / (D / 8), d = t % (D / 8) * 8;
     const std::int32_t* path = a.path + batch * a.width;
     const int base           = a.base_positions[batch];
     const std::int32_t* table =
-        a.tables + static_cast<std::int64_t>(a.table_rows[batch]) * a.table_stride;
-    auto* keys   = a.keys[layer];
-    auto* values = a.values[layer];
-    for (int i = 1; i < a.width; ++i) {
-        const int from = path[i];
-        if (from == i) continue;
-        const auto source = paged_kv_element_offset<D, Heads>(table, head, base + from, d);
-        const auto target = paged_kv_element_offset<D, Heads>(table, head, base + i, d);
-        *reinterpret_cast<int4*>(keys + target)   = *reinterpret_cast<const int4*>(keys + source);
-        *reinterpret_cast<int4*>(values + target) = *reinterpret_cast<const int4*>(values + source);
+        a.tables[layer] + static_cast<std::int64_t>(a.table_rows[batch]) * a.table_strides[layer];
+    if (a.storages[layer] == kKvCompactStorageBf16) {
+        const int head = t / (D / 8), d = t % (D / 8) * 8;
+        auto* keys   = static_cast<__nv_bfloat16*>(a.k_planes[layer]);
+        auto* values = static_cast<__nv_bfloat16*>(a.v_planes[layer]);
+        for (int i = 1; i < a.width; ++i) {
+            const int from = path[i];
+            if (from == i) continue;
+            const auto source = paged_kv_element_offset<D, Heads>(table, head, base + from, d);
+            const auto target = paged_kv_element_offset<D, Heads>(table, head, base + i, d);
+            *reinterpret_cast<int4*>(keys + target) =
+                *reinterpret_cast<const int4*>(keys + source);
+            *reinterpret_cast<int4*>(values + target) =
+                *reinterpret_cast<const int4*>(values + source);
+        }
+        return;
+    }
+    const bool rk4v4 = a.storages[layer] == kKvCompactStorageRk4V4;
+    auto copy_code_chunks = [&](void* raw, int first_thread, int chunks_per_head, int leading) {
+        const int lane = t - first_thread;
+        if (lane < 0 || lane >= 2 * chunks_per_head) { return; }
+        const int head = lane / chunks_per_head, chunk = lane % chunks_per_head;
+        auto* plane    = static_cast<std::uint8_t*>(raw);
+        for (int i = 1; i < a.width; ++i) {
+            const int from = path[i];
+            if (from == i) continue;
+            const std::int64_t source =
+                leading == 128
+                    ? paged_kv_element_offset<128, Heads>(table, head, base + from, chunk * 16)
+                    : paged_kv_element_offset<64, Heads>(table, head, base + from, chunk * 16);
+            const std::int64_t target =
+                leading == 128
+                    ? paged_kv_element_offset<128, Heads>(table, head, base + i, chunk * 16)
+                    : paged_kv_element_offset<64, Heads>(table, head, base + i, chunk * 16);
+            *reinterpret_cast<uint4*>(plane + target) =
+                *reinterpret_cast<const uint4*>(plane + source);
+        }
+    };
+    // K codes: 128 B/head k8i4 (8 chunks x 2 heads), 64 B/head rk4v4 (4 chunks x 2 heads).
+    copy_code_chunks(a.k_planes[layer], 0, rk4v4 ? 4 : 8, rk4v4 ? 64 : 128);
+    // V codes are raw packed int4, 64 B/head, in both formats.
+    copy_code_chunks(a.v_planes[layer], 16, 4, 64);
+    const int head = t - 24;
+    if (head >= 0 && head < Heads) {
+        auto* scales = static_cast<__half*>(a.k_scale_planes[layer]);
+        for (int i = 1; i < a.width; ++i) {
+            const int from = path[i];
+            if (from == i) continue;
+            const auto source =
+                paged_kv_element_offset<2, Heads>(table, head, base + from, 0);
+            const auto target = paged_kv_element_offset<2, Heads>(table, head, base + i, 0);
+            *reinterpret_cast<std::uint32_t*>(scales + target) =
+                *reinterpret_cast<const std::uint32_t*>(scales + source);
+        }
+    } else {
+        const int scale_lane = t - 26;
+        if (scale_lane >= 0 && scale_lane < 2 * Heads) {
+            const int value_head = scale_lane / 2, chunk = scale_lane % 2;
+            auto* scales = static_cast<__half*>(a.v_scale_planes[layer]);
+            for (int i = 1; i < a.width; ++i) {
+                const int from = path[i];
+                if (from == i) continue;
+                const auto source =
+                    paged_kv_element_offset<4, Heads>(table, value_head, base + from, chunk * 2);
+                const auto target =
+                    paged_kv_element_offset<4, Heads>(table, value_head, base + i, chunk * 2);
+                *reinterpret_cast<std::uint32_t*>(scales + target) =
+                    *reinterpret_cast<const std::uint32_t*>(scales + source);
+            }
+        }
     }
 }
 

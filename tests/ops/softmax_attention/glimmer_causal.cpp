@@ -5,7 +5,8 @@
 // Every case prints one PASS/FAIL line naming its entry, window, widths, contexts and route, so a
 // failure says which route and which boundary broke. What the cases pin:
 //   - prompt chunks on the grouped route (W <= 256) and the tiled route (W > 256), including
-//     chunks that cross the window boundary and contexts well beyond the window;
+//     chunks that cross the window boundary and contexts well beyond the window; k8i4 W > 256
+//     runs the D128 k8i4 FA2 prompt kernel (in-kernel inverse Hadamard, unsplit);
 //   - decode (W = 1) below, at and far above the window, and beyond the 32768-key split threshold;
 //   - batched verify, B = 2..8 and W up to 16, with masked valid_columns (empty rows included);
 //   - the read-only entry, and graph capture/replay for verify widths;
@@ -737,10 +738,6 @@ int run_contract_checks() {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             kGeometry, KvCacheStorage::Int8Group64, envelope, 1, 1, 16, execution());
     });
-    failures += expect_refusal("rk4v4 storage on the [128,32,2] profile (launch shape)", [&] {
-        (void)ops::causal_softmax_attention_launch_shape(
-            kGeometry, KvCacheStorage::RotatedLloyd4KeyInt4Value, envelope, 1, 1, execution());
-    });
     failures += expect_refusal("a window beyond the key domain", [&] {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             kGeometry, KvCacheStorage::BFloat16,
@@ -904,6 +901,136 @@ void quantize_k8i4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std
     }
 }
 
+// The normalized Sylvester H128 in the rk4v4 append's butterfly order (span 1..64, then the
+// single scale). Each arithmetic step is an explicit non-contracted round, matching the device
+// kernel's __fadd_rn/__fmul_rn sequence.
+inline float rk4_add(float a, float b) {
+    volatile float r = a + b;
+    return r;
+}
+inline float rk4_sub(float a, float b) {
+    volatile float r = a - b;
+    return r;
+}
+inline float rk4_mul(float a, float b) {
+    volatile float r = a * b;
+    return r;
+}
+inline float rk4_div(float a, float b) {
+    volatile float r = a / b;
+    return r;
+}
+inline float rk4_sqrt(float a) {
+    volatile float r = std::sqrt(a);
+    return r;
+}
+
+void hadamard_d128_rk4_host(float* x) {
+    for (int span = 1; span <= 64; span <<= 1) {
+        for (int d = 0; d < kD; ++d) {
+            if (d & span) continue;
+            const float low = x[d], high = x[d + span];
+            x[d]            = rk4_add(low, high);
+            x[d + span]     = rk4_sub(low, high);
+        }
+    }
+    for (int d = 0; d < kD; ++d) x[d] = rk4_mul(x[d], 0.08838834764831844f);
+}
+
+int lloyd4_magnitude_host(float z) {
+    const float a = fabsf(z);
+    int m         = 0;
+    m += a >= 0.25825f;
+    m += a >= 0.52245f;
+    m += a >= 0.79960f;
+    m += a >= 1.09930f;
+    m += a >= 1.43715f;
+    m += a >= 1.84355f;
+    m += a >= 2.40080f;
+    return m;
+}
+
+int lloyd4_code_host(int index) {
+    constexpr int codes[8] = {6, 18, 31, 44, 58, 75, 96, 127};
+    return (index & 8) != 0 ? -codes[index & 7] : codes[index & 7];
+}
+
+// Host mirror of kv_cache_append_full_rk4v4_d128_kernel's quantization of one (position, head)
+// row: normalized-H128 rotated Lloyd4 G64 keys and raw packed signed INT4 G32 values.
+void quantize_rk4v4_row(const std::uint16_t* krow, const std::uint16_t* vrow, std::uint8_t* k_codes,
+                        std::uint16_t* k_scales, std::uint8_t* v_codes, std::uint16_t* v_scales) {
+    float rotated[kD];
+    for (int d = 0; d < kD; ++d) rotated[d] = bf16_to_f32(krow[d]);
+    hadamard_d128_rk4_host(rotated);
+    for (int g = 0; g < 2; ++g) {
+        float lane_x0[32], lane_x1[32], sum_sq_l[32];
+        for (int l = 0; l < 32; ++l) {
+            lane_x0[l]  = rotated[64 * g + l];
+            lane_x1[l]  = rotated[64 * g + 32 + l];
+            sum_sq_l[l] = rk4_add(rk4_mul(lane_x0[l], lane_x0[l]),
+                                  rk4_mul(lane_x1[l], lane_x1[l]));
+        }
+        auto warp_sum = [](float (&vals)[32]) {
+            for (int off = 16; off >= 1; off >>= 1) {
+                float next[32];
+                for (int l = 0; l < 32; ++l) next[l] = rk4_add(vals[l], vals[l ^ off]);
+                for (int l = 0; l < 32; ++l) vals[l] = next[l];
+            }
+            return vals[0];
+        };
+        const float sum_sq = warp_sum(sum_sq_l);
+        const float rms    = rk4_sqrt(rk4_mul(sum_sq, 1.0f / 64.0f));
+        const float inv_rms = rms > 0.0f ? rk4_div(1.0f, rms) : 0.0f;
+        int index0[32], index1[32];
+        float code0[32], code1[32], xc_l[32], cc_l[32];
+        for (int l = 0; l < 32; ++l) {
+            const int z0 = lloyd4_magnitude_host(rk4_mul(lane_x0[l], inv_rms));
+            const int z1 = lloyd4_magnitude_host(rk4_mul(lane_x1[l], inv_rms));
+            index0[l] = (lane_x0[l] < 0.0f ? 8 : 0) | z0;
+            index1[l] = (lane_x1[l] < 0.0f ? 8 : 0) | z1;
+            code0[l]  = static_cast<float>(lloyd4_code_host(index0[l]));
+            code1[l]  = static_cast<float>(lloyd4_code_host(index1[l]));
+            xc_l[l] = rk4_add(rk4_mul(lane_x0[l], code0[l]), rk4_mul(lane_x1[l], code1[l]));
+            cc_l[l] = rk4_add(rk4_mul(code0[l], code0[l]), rk4_mul(code1[l], code1[l]));
+        }
+        const float xc = warp_sum(xc_l);
+        const float cc = warp_sum(cc_l);
+        k_scales[g]    = f32_to_f16(rms > 0.0f ? rk4_div(xc, cc) : 0.0f);
+        for (int l = 0; l < 32; ++l) {
+            const int packed0 = g * 32 + (l >> 1);
+            const int packed1 = packed0 + 16;
+            if ((l & 1) == 0) {
+                k_codes[packed0] = static_cast<std::uint8_t>((index0[l] & 0xF) |
+                                                             ((index0[l + 1] & 0xF) << 4));
+                k_codes[packed1] = static_cast<std::uint8_t>((index1[l] & 0xF) |
+                                                             ((index1[l + 1] & 0xF) << 4));
+            }
+        }
+    }
+    for (int g = 0; g < 4; ++g) {
+        float values[32], amax = 0.0f;
+        for (int l = 0; l < 32; ++l) {
+            values[l] = bf16_to_f32(vrow[32 * g + l]);
+            amax      = fmaxf(amax, fabsf(values[l]));
+        }
+        const std::uint16_t scale = f32_to_f16(amax > 0.0f ? amax / 7.0f : 0.0f);
+        const float represented   = f16_to_f32(scale);
+        const float inv           = represented > 0.0f ? 1.0f / represented : 0.0f;
+        v_scales[g]               = scale;
+        for (int l = 0; l < 32; l += 2) {
+            auto code_of = [&](float v) {
+                if (inv == 0.0f) return 0;
+                int c = static_cast<int>(nearbyintf(v * inv));
+                return std::max(-7, std::min(7, c));
+            };
+            const int c0 = code_of(values[l]);
+            const int c1 = code_of(values[l + 1]);
+            v_codes[g * 16 + l / 2] =
+                static_cast<std::uint8_t>((c0 & 0xF) | ((c1 & 0xF) << 4));
+        }
+    }
+}
+
 struct K8i4Case {
     std::string name;
     std::uint32_t window;
@@ -914,10 +1041,12 @@ struct K8i4Case {
     std::uint64_t seed = 1;
     bool near_tie = false;
     std::uint32_t reserved = 0;
+    KvCacheStorage storage = KvCacheStorage::Int8KeyInt4Value;
 };
 
 int run_k8i4_case(const K8i4Case& c) {
-    const std::string label      = "k8i4 " + c.name +
+    const bool rk4 = c.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    const std::string label      = (rk4 ? "rk4v4 " : "k8i4 ") + c.name +
                               " window=" + (c.window ? std::to_string(c.window) : std::string("global")) +
                               " W=" + std::to_string(c.width) + (c.width > 256 ? " (tiled)" : " (grouped)") +
                               (c.entry == Entry::Cached ? " cached" : "");
@@ -965,16 +1094,17 @@ int run_k8i4_case(const K8i4Case& c) {
     }
     const std::int32_t physical = paging.physical;
     // Planes, poisoned so any out-of-window read dequantizes to a huge finite error.
-    const std::size_t k_plane   = static_cast<std::size_t>(physical) * kHkv * kPage * kD;
+    const std::size_t k_row_bytes = static_cast<std::size_t>(rk4 ? kD / 2 : kD);
+    const std::size_t k_plane   = static_cast<std::size_t>(physical) * kHkv * kPage * k_row_bytes;
     const std::size_t ks_plane  = static_cast<std::size_t>(physical) * kHkv * kPage * (kD / 64);
     const std::size_t v_plane   = static_cast<std::size_t>(physical) * kHkv * kPage * (kD / 2);
     const std::size_t vs_plane  = static_cast<std::size_t>(physical) * kHkv * kPage * (kD / 32);
-    std::vector<std::int8_t> exp_k(k_plane, 127);
+    std::vector<std::uint8_t> exp_k(k_plane, rk4 ? 0x7fu : 127u);
     std::vector<std::uint16_t> exp_ks(ks_plane, 0x7bff);
     std::vector<std::uint8_t> exp_v(v_plane, 0xff);
     std::vector<std::uint16_t> exp_vs(vs_plane, 0x7bff);
     const auto k_off  = [&](std::int32_t page, std::int32_t head, std::int32_t pos) {
-        return ((static_cast<std::size_t>(page) * kHkv + head) * kPage + (pos % kPage)) * kD;
+        return ((static_cast<std::size_t>(page) * kHkv + head) * kPage + (pos % kPage)) * k_row_bytes;
     };
     const auto ks_off = [&](std::int32_t page, std::int32_t head, std::int32_t pos) {
         return ((static_cast<std::size_t>(page) * kHkv + head) * kPage + (pos % kPage)) * (kD / 64);
@@ -988,10 +1118,18 @@ int run_k8i4_case(const K8i4Case& c) {
     const auto put_row = [&](std::int32_t table_row, std::int32_t pos, const std::uint16_t* krow,
                              const std::uint16_t* vrow) {
         const std::int32_t page = paging.page(table_row, pos / kPage);
-        for (std::int32_t h = 0; h < kHkv; ++h)
-            quantize_k8i4_row(krow + h * kD, vrow + h * kD, &exp_k[k_off(page, h, pos)],
-                              &exp_ks[ks_off(page, h, pos)], &exp_v[v_off(page, h, pos)],
-                              &exp_vs[vs_off(page, h, pos)]);
+        for (std::int32_t h = 0; h < kHkv; ++h) {
+            if (rk4) {
+                quantize_rk4v4_row(krow + h * kD, vrow + h * kD, &exp_k[k_off(page, h, pos)],
+                                   &exp_ks[ks_off(page, h, pos)], &exp_v[v_off(page, h, pos)],
+                                   &exp_vs[vs_off(page, h, pos)]);
+            } else {
+                quantize_k8i4_row(krow + h * kD, vrow + h * kD,
+                                  reinterpret_cast<std::int8_t*>(&exp_k[k_off(page, h, pos)]),
+                                  &exp_ks[ks_off(page, h, pos)], &exp_v[v_off(page, h, pos)],
+                                  &exp_vs[vs_off(page, h, pos)]);
+            }
+        }
     };
     // Live Q/K/V values.
     const std::size_t q_column = static_cast<std::size_t>(kD) * kHq, kv_column = static_cast<std::size_t>(kD) * kHkv;
@@ -1026,16 +1164,31 @@ int run_k8i4_case(const K8i4Case& c) {
     }
     // Two keys with distinct FP16 scales but identical BF16-rounded elements.
     // Their opposing values expose loss of the score difference in the output.
-    if (c.near_tie) {
+    if (c.near_tie && !rk4) {
         std::fill(q.begin(), q.end(), f32_to_bf16(1.0f));
         const int page = paging.page(0, 0);
         for (int pos = 0; pos < 2; ++pos) {
             for (int h = 0; h < kHkv; ++h) {
-                std::fill_n(&exp_k[k_off(page, h, pos)], kD, 64);
+                std::fill_n(&exp_k[k_off(page, h, pos)], kD, 64u);
                 std::fill_n(&exp_ks[ks_off(page, h, pos)], 2,
                             f32_to_f16((1.0f + pos * (3.0f / 1024)) / 64));
                 std::fill_n(&exp_v[v_off(page, h, pos)], kD / 2, pos ? 0x11 : 0xff);
                 std::fill_n(&exp_vs[vs_off(page, h, pos)], 4, f32_to_f16(1.0f));
+            }
+        }
+    }
+    // rk4v4 rotates Q with the same normalized H128 as K in the attention kernel; mirror it here.
+    std::vector<float> q_ref;
+    if (rk4) {
+        q_ref.resize(q.size());
+        std::vector<float> row(kD);
+        for (std::size_t col = 0; col < columns; ++col) {
+            for (int h = 0; h < kHq; ++h) {
+                const std::size_t base = col * q_column + static_cast<std::size_t>(h) * kD;
+                for (int d = 0; d < kD; ++d) row[d] = bf16_to_f32(q[base + d]);
+                hadamard_d128_rk4_host(row.data());
+                for (int d = 0; d < kD; ++d)
+                    q_ref[base + d] = bf16_to_f32(f32_to_bf16(row[d]));
             }
         }
     }
@@ -1051,8 +1204,14 @@ int run_k8i4_case(const K8i4Case& c) {
         ref.assign(sample.size() * q_column, 0.0);
         const auto kval = [&](int d, int head, int key) -> double {
             const std::int32_t page = paging.page(row.table_row, key / kPage);
-            return static_cast<double>(exp_k[k_off(page, head, key) + d]) *
-                   static_cast<double>(f16_to_f32(exp_ks[ks_off(page, head, key) + d / 64]));
+            const float scale = f16_to_f32(exp_ks[ks_off(page, head, key) + d / 64]);
+            if (rk4) {
+                const std::uint8_t byte = exp_k[k_off(page, head, key) + d / 2];
+                const int nib = (d & 1) ? (byte >> 4) : (byte & 0xF);
+                return static_cast<double>(lloyd4_code_host(nib)) * static_cast<double>(scale);
+            }
+            const int code = static_cast<int>(static_cast<std::int8_t>(exp_k[k_off(page, head, key) + d]));
+            return static_cast<double>(code) * static_cast<double>(scale);
         };
         const auto vval = [&](int d, int head, int key) -> double {
             const std::int32_t page = paging.page(row.table_row, key / kPage);
@@ -1066,6 +1225,7 @@ int run_k8i4_case(const K8i4Case& c) {
             static_cast<double>(kScale),
             [&](int d, int head, int i) {
                 const std::size_t column = static_cast<std::size_t>(b) * width + sample[static_cast<std::size_t>(i)];
+                if (rk4) return static_cast<double>(q_ref[column * q_column + static_cast<std::size_t>(head) * kD + d]);
                 return static_cast<double>(bf16_to_f32(q[column * q_column + head * kD + d]));
             },
             kval, vval,
@@ -1077,8 +1237,10 @@ int run_k8i4_case(const K8i4Case& c) {
                 ref[static_cast<std::size_t>(i) * q_column + head * kD + d] = value;
             },
             oracle_worker_count());
-        // The planes hold rotated values, so the attention over them is the rotated output.
-        for (std::size_t head = 0; head < ref.size(); head += kD) hadamard_d128(&ref[head]);
+        // k8i4 values are stored rotated; rk4v4 values are raw and Q/K carry the rotation.
+        if (!rk4) {
+            for (std::size_t head = 0; head < ref.size(); head += kD) hadamard_d128(&ref[head]);
+        }
     }
     std::vector<std::int32_t> valid(static_cast<std::size_t>(batch)), rows(static_cast<std::size_t>(batch));
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -1093,7 +1255,7 @@ int run_k8i4_case(const K8i4Case& c) {
     // planes by comparing against exp_* after the call (exp_* already holds the live quantization).
     GuardedDeviceBuffer dout = upload(std::vector<std::uint16_t>(q_column * columns, kCanary));
     const std::size_t workspace_bytes = ops::causal_softmax_attention_workspace_capacity_bytes(
-        kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{c.window}, envelope,
+        kGeometry, c.storage, ops::CausalAttentionWindow{c.window}, envelope,
         batch, width, width, execution());
     GuardedDeviceBuffer workspace_buffer(std::max<std::size_t>(workspace_bytes, 256));
     WorkspaceArena workspace(DeviceSpan{workspace_buffer.data(), workspace_buffer.bytes()});
@@ -1105,14 +1267,15 @@ int run_k8i4_case(const K8i4Case& c) {
     Tensor trows(drows.data(), DType::I32, {batch});
     Tensor tout(dout.data(), DType::BF16, {kD, kHq, width, batch});
     PagedKVBatchLayerView cache{};
-    cache.k_pages       = Tensor(dck.data(), DType::I8, {kD, kPage, kHkv, physical});
+    cache.k_pages       = Tensor(dck.data(), rk4 ? DType::U8 : DType::I8,
+                                 {rk4 ? kD / 2 : kD, kPage, kHkv, physical});
     cache.v_pages       = Tensor(dcv.data(), DType::U8, {kD / 2, kPage, kHkv, physical});
     cache.k_scale_pages = Tensor(dcks.data(), DType::FP16, {kD / 64, kPage, kHkv, physical});
     cache.v_scale_pages = Tensor(dcvs.data(), DType::FP16, {kD / 32, kPage, kHkv, physical});
     cache.block_tables  = Tensor(dtables.data(), DType::I32, {paging.logical_pages, table_rows});
     cache.head_dim      = kD;
     cache.num_kv_heads  = kHkv;
-    cache.storage       = KvCacheStorage::Int8KeyInt4Value;
+    cache.storage       = c.storage;
     const ops::CausalAttentionWindow window{c.window};
     if (c.entry == Entry::Append) {
         ops::causal_softmax_attention(tq, tk, tv, tpositions, c.masked ? tvalid : Tensor{}, trows,
@@ -1129,7 +1292,7 @@ int run_k8i4_case(const K8i4Case& c) {
                                       DType::I32, {paging.logical_pages});
         single.head_dim      = kD;
         single.num_kv_heads  = kHkv;
-        single.storage       = KvCacheStorage::Int8KeyInt4Value;
+        single.storage       = c.storage;
         Tensor q3(dq.data(), DType::BF16, {kD, kHq, width});
         Tensor p1(dpositions.data(), DType::I32, {width});
         Tensor out3(dout.data(), DType::BF16, {kD, kHq, width});
@@ -1223,7 +1386,7 @@ int run_k8i4_case(const K8i4Case& c) {
         }
         return 0;
     };
-    failures += plane_equal("cache K codes", download<std::int8_t>(dck, exp_k.size()), exp_k);
+    failures += plane_equal("cache K codes", download<std::uint8_t>(dck, exp_k.size()), exp_k);
     failures += plane_equal("cache K scales", download<std::uint16_t>(dcks, exp_ks.size()), exp_ks);
     failures += plane_equal("cache V codes", download<std::uint8_t>(dcv, exp_v.size()), exp_v);
     failures += plane_equal("cache V scales", download<std::uint16_t>(dcvs, exp_vs.size()), exp_vs);
@@ -1248,7 +1411,9 @@ int run_k8i4_list(const std::vector<K8i4Case>& cases) {
             std::cerr << "k8i4 " << c.name << ": threw: " << error.what() << '\n';
             f = 1;
         }
-        std::cout << (f ? "FAIL " : "PASS ") << "k8i4 " << c.name << '\n';
+        std::cout << (f ? "FAIL " : "PASS ")
+                  << (c.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value ? "rk4v4 " : "k8i4 ")
+                  << c.name << '\n';
         failures += f != 0;
     }
     return failures;
@@ -1311,40 +1476,68 @@ int run_k8i4_cases() {
         {"uneven splits", 0, 1, {{8190, 1, 1}}, true, Append, 115},
         {"decode global @300", 0, 1, {{300, 1, 0}}, false, Append, 101},
         {"prompt global W37 @100 (grouped)", 0, 37, {{100, 37, 0}}, false, Append, 102},
-        {"prompt global W300 @2000 (tiled)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 @2000 (fa2)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 masked @2000 (fa2)", 0, 300, {{2000, 137, 1}}, true, Append, 140},
+        {"cached prompt global W512 @0 (fa2)", 0, 512, {{0, 512, 0}}, false, Cached, 141},
+        {"prompt window64 W300 @5000 crossing (fa2)", 64, 300, {{5000, 300, 0}}, false, Append, 142},
         {"decode window64 @5000", 64, 1, {{5000, 1, 0}}, false, Append, 104},
         {"prompt window64 W200 @5000 crossing (grouped)", 64, 200, {{5000, 200, 0}}, false, Append, 105},
-        {"prompt window2048 W300 @5000 (tiled)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
+        {"prompt window2048 W300 @5000 (fa2)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
         {"cached verify window64 W8 @1900", 64, 8, {{1900, 8, 0}}, false, Cached, 107},
-        {"cached prompt global W257 @1000 (tiled)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
+        {"cached prompt global W257 @1000 (fa2)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
         {"verify masked B2 W8 window2048",
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
+        {"decode @0", 0, 1, {{0, 1, 0}}, true, Append, 301, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"verify W8 window64 @1900", 64, 8, {{1900, 8, 0}}, false, Cached, 302, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"verify masked B2 W8 window2048", 2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true,
+         Append, 303, false, 0, KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"prompt W37 @100", 0, 37, {{100, 37, 0}}, false, Append, 304, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"prompt W300 @2000", 0, 300, {{2000, 300, 0}}, false, Append, 305, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"cached W512 @0", 0, 512, {{0, 512, 0}}, false, Cached, 306, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
+        {"window W300 @5000", 2048, 300, {{5000, 300, 0}}, false, Append, 307, false, 0,
+         KvCacheStorage::RotatedLloyd4KeyInt4Value},
     };
     failures += run_k8i4_list(cases);
-    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
-    // BF16 route with bit 21 set (append + tiled + rotation back, or append +
-    // grouped + merge: 3 nodes either way).
+    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; W <= 256 is the
+    // BF16 route with bit 21 set (append + grouped + rotation/merge: 3 nodes), W > 256 is the
+    // D128 k8i4 FA2 prompt route (Prompt low route bits | bit 21, append + prompt: 2 nodes,
+    // in-kernel inverse Hadamard and no split workspace). rk4v4 uses the BF16 grouped/tiled
+    // routes with bit 21: 3 nodes through grouped+merge at W <= 256, 2 nodes append+tiled at
+    // W > 256 (Q/K rotate in-kernel, no output pass).
     const ops::CausalAttentionExecutionEnvelope envelope{1, 4096};
-    for (const std::int32_t width : {1, 257}) {
-        const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
-            kGeometry, KvCacheStorage::BFloat16, ops::CausalAttentionWindow{2048}, envelope, 1, width,
-            width, execution());
-        const auto k8i4_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
-            kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
-            width, width, execution());
-        const auto shape = ops::causal_softmax_attention_launch_shape(
-            kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
-            width, execution());
-        constexpr std::uint32_t want_nodes = 3U;
-        if (bf16_ws != k8i4_ws || ((shape.route >> 21U) & 1U) == 0 || shape.kernel_nodes != want_nodes) {
-            std::cout << "FAIL k8i4 contracts W=" << width << ": workspace bf16 " << bf16_ws << " k8i4 "
-                      << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " nodes "
-                      << shape.kernel_nodes << " (want " << want_nodes << ")\n";
-            ++failures;
-        } else {
-            std::cout << "PASS k8i4 contracts W=" << width << " (" << k8i4_ws << " bytes, "
-                      << shape.kernel_nodes << " nodes)\n";
+    for (const auto storage : {KvCacheStorage::Int8KeyInt4Value,
+                               KvCacheStorage::RotatedLloyd4KeyInt4Value}) {
+        for (const std::int32_t width : {1, 257}) {
+            const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
+                kGeometry, KvCacheStorage::BFloat16, ops::CausalAttentionWindow{2048}, envelope, 1,
+                width, width, execution());
+            const auto quant_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
+                kGeometry, storage, ops::CausalAttentionWindow{2048}, envelope, 1, width, width,
+                execution());
+            const auto shape = ops::causal_softmax_attention_launch_shape(
+                kGeometry, storage, ops::CausalAttentionWindow{2048}, envelope, 1, width, execution());
+            const bool rk4  = storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+            const bool fa2  = !rk4 && width > 256;
+            const std::uint32_t want_route = (fa2 ? 2U : 3U) | (1U << 21U);
+            const std::uint32_t want_nodes = fa2 || (rk4 && width > 256) ? 2U : 3U;
+            if (bf16_ws != quant_ws || shape.route != want_route ||
+                shape.kernel_nodes != want_nodes) {
+                std::cout << "FAIL " << (rk4 ? "rk4v4" : "k8i4") << " contracts W=" << width
+                          << ": workspace bf16 " << bf16_ws << " quant " << quant_ws << ", route 0x"
+                          << std::hex << shape.route << std::dec << " (want 0x" << std::hex
+                          << want_route << std::dec << ") nodes " << shape.kernel_nodes
+                          << " (want " << want_nodes << ")\n";
+                ++failures;
+            } else {
+                std::cout << "PASS " << (rk4 ? "rk4v4" : "k8i4") << " contracts W=" << width
+                          << " (" << quant_ws << " bytes, " << shape.kernel_nodes << " nodes)\n";
+            }
         }
     }
     failures += expect_refusal("k8i4 storage on the [256,24,4] profile", [&] {

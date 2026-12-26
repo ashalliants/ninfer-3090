@@ -77,6 +77,8 @@ struct ServeOptions {
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     // A per-layer KV cache (--kv-dtype rk4v4x8,int8x8): EngineOptions::kv_layers.
     std::vector<KvCacheStorage> kv_layers;
+    // --sliding-ring: EngineOptions::kv_sliding_ring.
+    bool sliding_ring                      = false;
     // --kv-value-means auto|off|FILE: EngineOptions::kv_value_means.
     std::string kv_value_means = "auto";
     DenseQ8 dense_q8                       = DenseQ8::Off; // --dense-q8 head|all (Inkling-2)

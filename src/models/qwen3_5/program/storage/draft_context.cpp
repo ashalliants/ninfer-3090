@@ -8,8 +8,22 @@ DFlashPersistentState::DFlashPersistentState(DeviceSpan backing,
                                              CyclicKVCache& local_state)
     : local(local_state), prefill_features(layout.prefill_features.bind(backing)),
       prefill_positions(layout.prefill_positions.bind(backing)),
+      prefill_features_alt(layout.prefill_features_alt.bind(backing)),
+      prefill_positions_alt(layout.prefill_positions_alt.bind(backing)),
       pending_features(layout.pending_features.bind(backing)) {
     if (layout.full) { full.emplace(backing, *layout.full); }
+}
+
+Tensor DFlashPersistentState::prefill_feature_slot(std::uint32_t slot) const {
+    if (slot == 0) { return prefill_features; }
+    if (slot == 1) { return prefill_features_alt; }
+    throw std::out_of_range("DFlash prefill feature slot must be 0 or 1");
+}
+
+Tensor DFlashPersistentState::prefill_position_slot(std::uint32_t slot) const {
+    if (slot == 0) { return prefill_positions; }
+    if (slot == 1) { return prefill_positions_alt; }
+    throw std::out_of_range("DFlash prefill position slot must be 0 or 1");
 }
 
 CyclicKVCacheLayerView DFlashPersistentState::local_layer(std::uint32_t layer) const {

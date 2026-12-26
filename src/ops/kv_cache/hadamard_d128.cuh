@@ -18,6 +18,21 @@ __device__ __forceinline__ void normalized_hadamard_d128_inplace(float (&values)
     values[3]     = __fmul_rn(__fsub_rn(b, d), kHadamardD128Scale);
 }
 
+// The same normalized H128 for the rk4v4 append/lane layout: lane l carries dimensions
+// l + 32*r (bits 0-4 in lane, bits 5-6 in r). The transform is its own inverse.
+__device__ __forceinline__ void normalized_hadamard_d128_strided_inplace(float (&values)[4],
+                                                                         int lane) {
+    hadamard_d32_columns_inplace(values, lane);
+    const float a0 = __fadd_rn(values[0], values[1]);
+    const float b0 = __fsub_rn(values[0], values[1]);
+    const float a1 = __fadd_rn(values[2], values[3]);
+    const float b1 = __fsub_rn(values[2], values[3]);
+    values[0]      = __fmul_rn(__fadd_rn(a0, a1), kHadamardD128Scale);
+    values[1]      = __fmul_rn(__fadd_rn(b0, b1), kHadamardD128Scale);
+    values[2]      = __fmul_rn(__fsub_rn(a0, a1), kHadamardD128Scale);
+    values[3]      = __fmul_rn(__fsub_rn(b0, b1), kHadamardD128Scale);
+}
+
 // The same transform with one dimension per thread: threads 128r..128r+127 hold row r. Every
 // thread of the block calls it; `shared` holds one float per thread and must be idle on entry.
 __device__ __forceinline__ float normalized_hadamard_d128_threads(float value, float* shared) {

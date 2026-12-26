@@ -7,6 +7,7 @@
 #include "ninfer/kv_format.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
+#include "ops/kv_cache/append/launch.h"
 #if defined(NINFER_SM8X_COMPAT)
 // sm_80/86/89: every quantized storage (the INT8 family -- INT8-G64, rk8v4, rk4v4 -- plus FP8,
 // NVFP4 and K8V4) runs this fork's small-T / chunked small-T / prompt routes, which were swept on
@@ -72,9 +73,10 @@ void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
 void require_profile_storage(AttentionHeadGeometry geometry, KvCacheStorage storage,
                              const char* op) {
     if (d128_profile(geometry) && storage != KvCacheStorage::BFloat16 &&
-        storage != KvCacheStorage::Int8KeyInt4Value) {
+        storage != KvCacheStorage::Int8KeyInt4Value &&
+        storage != KvCacheStorage::RotatedLloyd4KeyInt4Value) {
         throw std::invalid_argument(std::string(op) +
-                                    ": the [128,32,2] profile supports only the BFloat16 and k8i4 KV caches");
+                                    ": the [128,32,2] profile supports only the BFloat16, k8i4 and rk4v4 KV caches");
     }
 }
 
@@ -234,7 +236,8 @@ std::uint32_t validate_batch_cache(const PagedKVBatchLayerView& cache, std::int3
 
 bool supported_cache_storage(AttentionHeadGeometry geometry, KvCacheStorage storage) {
     if (d128_profile(geometry))
-        return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value;
+        return storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Int8KeyInt4Value ||
+               storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
     try {
         (void)paged_kv_storage_layout(storage, kHeadDim);
     } catch (const std::invalid_argument&) { return false; }
@@ -786,7 +789,9 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     }
 #endif
     if (cache_storage == KvCacheStorage::BFloat16 ||
-        (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value))
+        (d128_profile(geometry) &&
+         (cache_storage == KvCacheStorage::Int8KeyInt4Value ||
+          cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value)))
         return detail::bf16_kv_workspace_bytes(q_heads, batch_size, min_width, max_width, envelope,
                                                execution.multiprocessor_count,
                                                static_cast<int>(window.keys));
@@ -912,15 +917,28 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         return {.route = route, .kernel_nodes = volta_flash_kernel_nodes(geometry, tokens, envelope)};
     }
 #endif
-    // k8i4 on [128,32,2] runs the BF16 routes' kernels: append + tiled + the values' rotation back,
-    // or append + grouped + merge. Its shape is the BF16 route with the quantized bit set.
-    if (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value) {
+    // Quantized D128 caches run the BF16 routes (k8i4: append/grouped/merge at W <= 256, the
+    // D128 k8i4 FA2 prompt kernel at W > 256; rk4v4: append + grouped + merge at W <= 256,
+    // append + tiled at W > 256). The route bits are opaque and compared only for equality.
+    if (d128_profile(geometry) &&
+        (cache_storage == KvCacheStorage::Int8KeyInt4Value ||
+         cache_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value)) {
 #if defined(NINFER_SM8X_COMPAT)
-        constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+        constexpr std::uint32_t bf16_route =
+            static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+        constexpr std::uint32_t prompt_route =
+            static_cast<std::uint32_t>(detail::CausalAttentionRoute::Prompt);
+        if (cache_storage == KvCacheStorage::Int8KeyInt4Value && tokens > 256 && batch_size == 1) {
+            return {.route = prompt_route | (1U << 21U), .kernel_nodes = 2U};
+        }
+        return {.route = bf16_route | (1U << 21U),
+                .kernel_nodes = tokens > 256 ? 2U : 3U};
 #else
-        constexpr std::uint32_t bf16_route = 3U; // CausalAttentionRoute::Bf16 (launch.h is SM8X-only)
-#endif
+        constexpr std::uint32_t bf16_route = 3U; // Bf16 (launch.h is SM8X-only)
+        (void)batch_size;
+        (void)tokens;
         return {.route = bf16_route | (1U << 21U), .kernel_nodes = 3U};
+#endif
     }
 #if defined(NINFER_SM8X_COMPAT)
     const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
@@ -1053,11 +1071,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 
     const Tensor& masks = tree.ancestor_masks;
     if (masks.data != nullptr) {
-        if (cache.storage != KvCacheStorage::BFloat16 || geometry.head_dim != 128 || width > 64 ||
+        const bool tree_storage =
+            cache.storage == KvCacheStorage::BFloat16 ||
+            (d128_profile(geometry) &&
+             (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
+              cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value));
+        if (!tree_storage || geometry.head_dim != 128 || width > 64 ||
             masks.dtype != DType::I64 || !masks.is_contiguous() || masks.ne[0] != width ||
             masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
             throw std::invalid_argument(
-                "causal_softmax_attention: tree masks need the BF16 [128,32,2] route, I64 [W,B], W <= 64");
+                "causal_softmax_attention: tree masks need the BF16 or D128 k8i4/rk4v4 [128,32,2] "
+                "route, I64 [W,B], W <= 64");
         }
     }
 #if defined(NINFER_SM8X_COMPAT)
@@ -1068,7 +1092,20 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
 #endif
     if (cache.storage == KvCacheStorage::BFloat16 ||
-        (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
+        (d128_profile(geometry) &&
+         (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
+          cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value))) {
+#if defined(NINFER_SM8X_COMPAT)
+        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            width > 256 && q.ne[3] == 1) {
+            detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows,
+                                                 cache, execution.stream);
+            detail::causal_attention_prompt_k8i4_d128_batch_attention_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, window.keys, out,
+                execution.stream);
+            return;
+        }
+#endif
         detail::bf16_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
                                          window.keys, cache, envelope, workspace, out, execution,
                                          static_cast<const unsigned long long*>(masks.data));
@@ -1157,7 +1194,17 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     }
 #endif
     if (cache.storage == KvCacheStorage::BFloat16 ||
-        (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
+        (d128_profile(geometry) &&
+         (cache.storage == KvCacheStorage::Int8KeyInt4Value ||
+          cache.storage == KvCacheStorage::RotatedLloyd4KeyInt4Value))) {
+#if defined(NINFER_SM8X_COMPAT)
+        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            q.ne[2] > 256) {
+            detail::causal_attention_prompt_k8i4_d128_attention_launch(
+                q, positions, scale, cache, window.keys, out, execution.stream);
+            return;
+        }
+#endif
         detail::bf16_kv_cached_attention(q, positions, scale, window.keys, cache, envelope,
                                          workspace, out, execution);
         return;

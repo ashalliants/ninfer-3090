@@ -288,7 +288,7 @@ mask        1     bits of the column's ancestors and itself
 
 The target verifies all K+1 columns in one pass. Each column attends to the committed context and
 to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, one 64-bit mask per
-column, in the BF16 [128,32,2] grouped attention kernel). A column's RoPE position and its window
+column, in the BF16 or D128 k8i4/rk4v4 [128,32,2] grouped attention kernel). A column's RoPE position and its window
 are measured from its depth, so it sees exactly what it would see in a chain along its branch.
 
 `draft_tree_linearize` then follows the target's argmax down the tree: from column 0, it moves to
@@ -310,8 +310,10 @@ Only rows whose acceptance compares drafts with the raw argmax take a tree: gree
 frequency penalty, no token mask. Their verdict at a node depends on the node's prefix alone. A
 sampled row's rejection rule is defined for one proposal per position, so sampled, penalised and
 constrained rows keep the walked chain in the same round. Copy rounds keep the chain too. The tree
-needs Glimmer's BF16 cache geometry for its attention route, and one device for its cache
-compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+needs Glimmer's [128,32,2] attention route, supported for the BF16 cache and the D128 k8i4/rk4v4
+caches (the quantized grouped path carries the masks and its compaction moves the code and scale
+planes together); its cache compaction runs layer by layer, per rank on a pipeline split;
+`--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
 
 Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
 tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The

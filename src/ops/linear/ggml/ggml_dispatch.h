@@ -39,6 +39,10 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
 void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma,
                           WorkspaceArena* workspace, cudaStream_t stream);
 
+// The cuBLAS prefill route (ops/linear/ggml/ggml_dispatch.cpp): whether a call of t columns
+// takes the rotated int8 route. Shared with linear_swiglu's GGML fused-SwiGLU option.
+[[nodiscard]] bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t);
+
 // linear_pair over GGML weights: validates both weights, the registered pair problem and
 // 1 <= T <= ggml_pair_max_tokens, then runs first_out = W1 x and second_out = W2 x in one launch.
 [[nodiscard]] std::int32_t ggml_pair_max_tokens(const Weight& first, const Weight& second) noexcept;

@@ -260,7 +260,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--default-max-tokens N] [--max-output-tokens N] [--default-thinking-budget N] "
            "[--reasoning-loop off|stop|conclude] "
            "[--vision] [--vision-residency resident|overlay] [--vision-max-merged N] "
-           "[--no-cuda-graph] [--no-prefix-reuse] [--devices N,M,...] [--stage-layers A,B,...] "
+           "[--no-cuda-graph] [--no-prefix-reuse] [--sliding-ring] [--devices N,M,...] [--stage-layers A,B,...] "
            "[--ngram-volume FILE] [--ngram-keepalive-ms N] [--ngram-ram-mib N|auto] [--expert-state FILE|--no-expert-state] [--default-expert-state FILE] "
            "[--vram-headroom-mib N] [--shared-expert-stream] [--mtp-constrained|--no-mtp-constrained] [--mtp-joint-acceptance] [--mtp-staged-drafts] [--mtp-draft-vocab PATH|auto|tokenizer|off] [--mtp-rows-verify] [--ngram-prefetch] "
            "[--hot-embedding-rows N] [--gdn-head-map] [--moe-precast-input [--moe-gate-up-registers]] "
@@ -1416,6 +1416,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             if (options.flash_next.context_nvme_dir.empty()) {
                 throw std::invalid_argument("--context-nvme-dir must not be empty");
             }
+        } else if (arg == "--sliding-ring") {
+            options.sliding_ring = true;
         } else if (arg == "--no-prefix-reuse") {
             options.allow_prefix_reuse = false;
         } else if (arg == "--no-exit-on-engine-failure") {

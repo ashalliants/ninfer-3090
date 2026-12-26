@@ -57,6 +57,11 @@ struct StageSizing {
     // Recurrent-state slots each Linear Attention layer holds: concurrent requests plus the device
     // state slots the context cache keeps.
     std::uint32_t state_slots = 1;
+    // EngineOptions::kv_sliding_ring: a sliding-window layer holds one fixed ring of
+    // window - 1 + ring_chunk tokens (a page per 64), counted as per-layer state bytes instead of
+    // per-page-group KV growth.
+    bool sliding_ring        = false;
+    std::uint32_t ring_chunk = 0;
 };
 [[nodiscard]] std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
                                                               LoadOptions options,

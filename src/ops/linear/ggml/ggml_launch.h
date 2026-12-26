@@ -85,6 +85,38 @@ inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 64;
 void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
                              std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
                              WorkspaceArena& workspace, cudaStream_t stream);
+// Fused small-T Q4_K SwiGLU for a [2 * output_rows, k] gate/up GGML parent at T 2..16
+// (registration + split-plan gated by supported): gate and up share each staged activation tile,
+// and the reduce writes silu(gate) * up with the same BF16 rounding as linear + silu_mul.
+[[nodiscard]] bool ggml_q4k_small_t_swiglu_supported(const Weight& weight, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_small_t_swiglu_workspace_bytes(const Weight& weight,
+                                                                 std::int32_t t);
+void ggml_q4k_small_t_swiglu_launch(const std::uint8_t* w, const __nv_bfloat16* x,
+                                    __nv_bfloat16* out, std::int32_t gate_up_n, std::int32_t k,
+                                    std::int32_t t, WorkspaceArena& workspace,
+                                    cudaStream_t stream);
+// The same route with FP32 output (projection_fp32's Q4_K head); no BF16 output rounding.
+void ggml_q4k_small_t_launch_fp32(const std::uint8_t* w, const __nv_bfloat16* x, float* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t t,
+                                  WorkspaceArena& workspace, cudaStream_t stream);
+
+// Grouped small-T launches sharing one BF16 activation and one Q8_1 quantisation across several
+// Q4_K weights of the same K and token width. Every entry must take the small-T route at the
+// current width; the caller checks eligibility before choosing this path. Outputs match the
+// per-weight calls' bits when the split plans are the same.
+struct GgmlQ4kSmallTGroupEntry {
+    const Weight* weight;
+    __nv_bfloat16* out;
+};
+
+[[nodiscard]] bool ggml_q4k_small_t_group_supported(
+    const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count, std::int32_t k, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_small_t_group_workspace_bytes(
+    const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count, std::int32_t k, std::int32_t t);
+void ggml_q4k_small_t_group_launch(const __nv_bfloat16* x,
+                                   const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count,
+                                   std::int32_t k, std::int32_t t, WorkspaceArena& workspace,
+                                   cudaStream_t stream);
 
 // The prefill Q4_K route (ggml_q4k_gemm.cu): more than kGgmlQ4kSmallTMaxTokens columns at the small-T
 // route's shapes whose N is whole 128-row tiles (all but the vocabulary head, which keeps MMQ), with
@@ -102,7 +134,7 @@ void ggml_q4k_gemm_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bf
 // RTX 3090, Glimmer's shapes, us (GEMM / cuBLAS): gate/up 2,428 / 2,832 at 512 columns, 3,504 /
 // 3,396 at 768, 20,484 / 11,009 at 4,096; down 1,515 / 1,541 at 512, 2,019 / 1,568 at 768; the
 // attention output, the smallest, still 383 / 429 at 768 and 560 / 520 at 1,024.
-inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 768;
+inline constexpr std::int32_t kGgmlQ4kCublasMinTokens = 256;
 
 // The Q8_1 cast of a BF16 [K,T] activation: xq int8 [T][K] (row t at xq + t k) and one FP32 scale
 // per 32 values, xd [T][K / 32]. k % 32 == 0.

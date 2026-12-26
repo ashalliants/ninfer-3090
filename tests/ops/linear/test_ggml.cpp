@@ -66,6 +66,8 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_pair.h"
+#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/silu_mul.h"
 
 #include "core/arena.h"
 #include "core/weight.h"
@@ -83,6 +85,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -1128,6 +1131,130 @@ void time_problem(QType format, std::int32_t n, std::int32_t k, bool add) {
     cuda_check(cudaEventDestroy(stop), "event");
 }
 
+// Grouped small-T: several Q4_K weights sharing one activation quantisation give the same bits as
+// the individual small-T calls at the same shapes/plan, and admission rejects bad widths/shapes.
+int run_small_t_group() {
+    constexpr std::int32_t k = 6656;
+    constexpr std::int32_t t = 8;
+    const std::int32_t rows[]   = {8704, 19968, 39936};
+    const std::uint32_t seeds[] = {0x1357u, 0x2468u, 0x9753u};
+    std::vector<std::unique_ptr<DeviceBuffer>> d_weights;
+    std::vector<Weight> weights;
+    std::vector<std::unique_ptr<DeviceBuffer>> d_out(3), d_ref(3);
+    for (int i = 0; i < 3; ++i) {
+        const auto blocks = make_blocks(QType::GGML_Q4_K, rows[i], k, seeds[i]);
+        d_weights.push_back(std::make_unique<DeviceBuffer>(blocks.size()));
+        d_weights.back()->copy_from_host(blocks.data(), blocks.size());
+        weights.push_back(device_weight(QType::GGML_Q4_K, rows[i], k, *d_weights.back()));
+        d_out[i] = std::make_unique<DeviceBuffer>(std::size_t(rows[i]) * t * 2);
+        d_ref[i] = std::make_unique<DeviceBuffer>(std::size_t(rows[i]) * t * 2);
+        d_out[i]->fill(0xff);
+        d_ref[i]->fill(0xff);
+    }
+    const auto activation = make_activation(k, t, 0x5bd1e995u);
+    DeviceBuffer d_x(activation.size() * 2);
+    d_x.copy_from_host(activation.data(), activation.size() * 2);
+    const auto* x = reinterpret_cast<const __nv_bfloat16*>(d_x.p);
+    std::array<ops::detail::GgmlQ4kSmallTGroupEntry, 3> entries{};
+    for (int i = 0; i < 3; ++i)
+        entries[i] = {&weights[i], reinterpret_cast<__nv_bfloat16*>(d_out[i]->p)};
+    int failures = 0;
+    if (!ops::detail::ggml_q4k_small_t_group_supported(entries.data(), 3, k, t)) {
+        std::cerr << "small_t_group: supported group rejected\n";
+        ++failures;
+    }
+    Weight bad = weights[0];
+    bad.n = 999;
+    const ops::detail::GgmlQ4kSmallTGroupEntry bad_entry{&bad, entries[0].out};
+    if (ops::detail::ggml_q4k_small_t_group_supported(&bad_entry, 1, k, t)) {
+        std::cerr << "small_t_group: unregistered shape admitted\n";
+        ++failures;
+    }
+    if (ops::detail::ggml_q4k_small_t_group_supported(entries.data(), 3, k, 1)) {
+        std::cerr << "small_t_group: T=1 admitted\n";
+        ++failures;
+    }
+    DeviceArena workspace(std::max<std::size_t>(
+        ops::detail::ggml_q4k_small_t_group_workspace_bytes(entries.data(), 3, k, t), 256));
+    ops::detail::ggml_q4k_small_t_group_launch(x, entries.data(), 3, k, t, workspace, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "small_t_group sync");
+    for (int i = 0; i < 3; ++i) {
+        DeviceArena ref_workspace(std::max<std::size_t>(
+            ops::detail::ggml_q4k_small_t_workspace_bytes(rows[i], k, t), 256));
+        ops::detail::ggml_q4k_small_t_launch(static_cast<const std::uint8_t*>(weights[i].qdata), x,
+                                             reinterpret_cast<__nv_bfloat16*>(d_ref[i]->p),
+                                             rows[i], k, t, false, ref_workspace, nullptr);
+    }
+    cuda_check(cudaDeviceSynchronize(), "small_t_group ref sync");
+    for (int i = 0; i < 3; ++i) {
+        const std::size_t count = std::size_t(rows[i]) * t;
+        const auto got = download_bf16(d_out[i]->p, count);
+        const auto ref = download_bf16(d_ref[i]->p, count);
+        std::size_t differ = 0;
+        for (std::size_t j = 0; j < count; ++j) differ += got[j] != ref[j];
+        if (differ != 0) {
+            std::cerr << "small_t_group shape " << rows[i] << ": " << differ
+                      << " outputs differ from individual small-T\n";
+            ++failures;
+        }
+    }
+    if (failures == 0) std::cout << "small_t_group: PASS\n";
+    return failures;
+}
+
+// Fused small-T Q4_K SwiGLU vs the separate linear + silu_mul path on the registered Glimmer
+// gate/up parent [39936, 6656] at T=2, 8, 16: bit-exact outputs.
+int run_small_t_swiglu() {
+    constexpr std::int32_t k = 6656, rows = 39936, out_rows = rows / 2;
+    const auto blocks = make_blocks(QType::GGML_Q4_K, rows, k, 0x314159u);
+    DeviceBuffer d_w(blocks.size());
+    d_w.copy_from_host(blocks.data(), blocks.size());
+    const Weight weight = device_weight(QType::GGML_Q4_K, rows, k, d_w);
+    int failures = 0;
+    for (const std::int32_t t : {2, 8, 16}) {
+        const auto activation = make_activation(k, t, 0x5bd1e995u);
+        DeviceBuffer d_x(activation.size() * 2), d_fused(std::size_t(out_rows) * t * 2),
+            d_ref(std::size_t(out_rows) * t * 2), d_plane(std::size_t(rows) * t * 2);
+        d_x.copy_from_host(activation.data(), activation.size() * 2);
+        d_fused.fill(0xff);
+        d_ref.fill(0xff);
+        d_plane.fill(0xff);
+        const auto* x = reinterpret_cast<const __nv_bfloat16*>(d_x.p);
+        if (!ops::detail::ggml_q4k_small_t_swiglu_supported(weight, t)) {
+            std::cerr << "small_t_swiglu: T=" << t << " rejected\n";
+            ++failures;
+            continue;
+        }
+        DeviceArena ws_f(std::max<std::size_t>(
+            ops::detail::ggml_q4k_small_t_swiglu_workspace_bytes(weight, t), 256));
+        ops::detail::ggml_q4k_small_t_swiglu_launch(
+            static_cast<const std::uint8_t*>(weight.qdata), x,
+            reinterpret_cast<__nv_bfloat16*>(d_fused.p), rows, k, t, ws_f, nullptr);
+        DeviceArena ws_l(std::max<std::size_t>(
+            ops::linear_workspace_capacity_bytes(QType::GGML_Q4_K, rows, k,
+                                                 LinearPolicy::AllowA8, t, t), 256));
+        Tensor x_t(d_x.p, DType::BF16, {k, t});
+        Tensor plane(d_plane.p, DType::BF16, {rows, t});
+        ops::linear(x_t, weight, plane, LinearPolicy::AllowA8, ws_l, nullptr);
+        Tensor gate = plane.slice(0, 0, out_rows);
+        Tensor up = plane.slice(0, out_rows, out_rows);
+        Tensor ref(d_ref.p, DType::BF16, {out_rows, t});
+        ops::silu_mul(gate, up, ref, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "small_t_swiglu sync");
+        const std::size_t count = std::size_t(out_rows) * t;
+        const auto got = download_bf16(d_fused.p, count);
+        const auto want = download_bf16(d_ref.p, count);
+        std::size_t differ = 0;
+        for (std::size_t j = 0; j < count; ++j) differ += got[j] != want[j];
+        if (differ != 0) {
+            std::cerr << "small_t_swiglu T=" << t << ": " << differ << " outputs differ\n";
+            ++failures;
+        }
+    }
+    if (failures == 0) std::cout << "small_t_swiglu: PASS\n";
+    return failures;
+}
+
 QType parse_format(std::string_view name) {
     for (const QType f : {QType::GGML_IQ4_XS, QType::GGML_IQ3_S, QType::GGML_Q6_K, QType::GGML_Q5_K,
                           QType::GGML_Q4_K, QType::GGML_IQ4_NL, QType::GGML_Q8_0, QType::GGML_Q2_0}) {
@@ -1144,13 +1271,17 @@ int main(int argc, char** argv) {
         return 77;
     }
     try {
-        bool have_format = false, timing = false;
+        bool have_format = false, timing = false, group_test = false, swiglu_test = false;
         QType format     = QType::GGML_IQ4_XS;
         std::int32_t n = 0, k = 0;
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
             if (arg == "--time") {
                 timing = true;
+            } else if (arg == "--small-t-group") {
+                group_test = true;
+            } else if (arg == "--small-t-swiglu") {
+                swiglu_test = true;
             } else if (arg == "--format" && i + 1 < argc) {
                 format      = parse_format(argv[++i]);
                 have_format = true;
@@ -1159,8 +1290,14 @@ int main(int argc, char** argv) {
                 k = std::stoi(argv[++i]);
             } else {
                 throw std::invalid_argument(
-                    "usage: ninfer_linear_ggml_test [--time] [--format NAME] [--shape N K]");
+                    "usage: ninfer_linear_ggml_test [--time] [--small-t-group] [--small-t-swiglu] [--format NAME] [--shape N K]");
             }
+        }
+        if (group_test || swiglu_test) {
+            int failures = 0;
+            if (group_test) failures += run_small_t_group();
+            if (swiglu_test) failures += run_small_t_swiglu();
+            return failures == 0 ? 0 : 1;
         }
         if (timing) {
             for (const auto& shape : ops::detail::kGgmlLinearShapes) {

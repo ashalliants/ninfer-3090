@@ -31,6 +31,10 @@ struct DFlashPersistentLayout {
     std::optional<qwen3_5::PagedKVCacheLayout> full;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
+    // The second DFlash prefill feature slot: the staged prefill pipeline overlaps chunk k's
+    // context append (reading slot k % 2) with chunk k + 1's tap capture into the other slot.
+    TensorLayout prefill_features_alt;
+    TensorLayout prefill_positions_alt;
     TensorLayout pending_features;
 
     [[nodiscard]] std::size_t kv_payload_bytes() const noexcept {
@@ -128,6 +132,8 @@ struct SequencePlanningInputs {
     std::uint32_t adaptive_draft_tokens     = 0;
     // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
     bool draft_tree                         = false;
+    // EngineOptions::kv_sliding_ring: sliding-window layers keep a cyclic ring cache.
+    bool sliding_ring                       = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
@@ -175,6 +181,8 @@ struct SequencePlanImpl {
     std::uint32_t adaptive_draft_tokens     = 0;
     // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
     bool draft_tree                         = false;
+    // EngineOptions::kv_sliding_ring: sliding-window layers keep a cyclic ring cache.
+    bool sliding_ring                       = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};

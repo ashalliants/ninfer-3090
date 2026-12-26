@@ -7,6 +7,8 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/ggml/ggml_dispatch.h"
+#include "ops/linear/ggml/ggml_launch.h"
 #include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/q4/q4_scout_a4.h"
@@ -196,9 +198,10 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 
 namespace {
 
-// A GGML block gate/up parent (detail::kGgmlSwigluShapes): no fused GGML SwiGLU kernel exists, so
-// the parent runs as one Linear (Q8_1 activations; the Linear validates the weight and admits the
-// policy) into a workspace plane, and SwiGLU is a separate elementwise pass over its two halves.
+// A GGML block gate/up parent (detail::kGgmlSwigluShapes): at decode/verify widths 2..16 the
+// fused small-T Q4_K SwiGLU kernel reads gate and up together and writes silu(gate) * up; other
+// widths run one Linear (Q8_1 activations; validates the weight and admits the policy) into a
+// workspace plane, and SwiGLU is a separate elementwise pass over its two halves.
 void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                  WorkspaceArena& ws, cudaStream_t stream) {
     const std::int32_t t = x.ne[1];
@@ -209,6 +212,29 @@ void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, Lin
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
         throw std::invalid_argument("linear_swiglu: x/out must be contiguous");
+    }
+    // Same rotated-int8 cuBLAS prefill route as the GGML Linear call below, but with the SwiGLU
+    // epilogue (stores only the half-width result and drops the separate silu_mul pass). The
+    // registered GGML SwiGLU parent carries the same width/shape gate as its Linear.
+    if ((allows_a8(policy) || allows_ggml_decode_mma(policy)) &&
+        detail::ggml_q4k_cublas_route(gate_up_weight, t) &&
+        detail::w4_cublas_prefill_fits(ws, gate_up_weight.n, gate_up_weight.k, t)) {
+        detail::w4_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
+        return;
+    }
+    // Small decode/verify widths (T 2..16) fuse the gate/up projection and SwiGLU in one
+    // small-T kernel: both row halves share every staged activation tile and the final reduce
+    // writes silu(gate) * up with the same BF16 rounding as linear + silu_mul.
+    if ((allows_a8(policy) || allows_ggml_decode_mma(policy)) && aligned_to(x.data, 16) &&
+        aligned_to(out.data, 16) &&
+        detail::ggml_q4k_small_t_swiglu_supported(gate_up_weight, t) &&
+        ws.capacity() - ws.used() >=
+            detail::ggml_q4k_small_t_swiglu_workspace_bytes(gate_up_weight, t)) {
+        detail::ggml_q4k_small_t_swiglu_launch(
+            static_cast<const std::uint8_t*>(gate_up_weight.qdata),
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data),
+            gate_up_weight.n, gate_up_weight.k, t, ws, stream);
+        return;
     }
     auto scope     = ws.scope();
     Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});

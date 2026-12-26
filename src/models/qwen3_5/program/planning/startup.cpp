@@ -58,18 +58,21 @@ bool lookup_cache(Storage storage) {
 }
 
 // DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
-// attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
+// attention route and KV compaction cover the BF16 and D128 k8i4/rk4v4 caches. Compaction runs
+// per rank on a split.
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
     using Mode       = SpeculativeOptions::DraftTree;
     const Mode mode  = options.speculative.draft_tree;
     if (mode == Mode::Off) { return false; }
+    const bool tree_storage = options.kv_cache == KvCacheStorage::BFloat16 ||
+                              options.kv_cache == KvCacheStorage::Int8KeyInt4Value ||
+                              options.kv_cache == KvCacheStorage::RotatedLloyd4KeyInt4Value;
     const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
-                           parameters.model.config().text.glimmer &&
-                           options.devices.size() <= 1 && options.kv_layers.empty() &&
-                           options.kv_cache == KvCacheStorage::BFloat16;
+                           parameters.model.config().text.glimmer && options.kv_layers.empty() &&
+                           tree_storage;
     if (mode == Mode::On && !supported) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
-                                    "KV cache and one device");
+                                    "or D128 k8i4/rk4v4 KV cache");
     }
     return supported;
 }
@@ -179,6 +182,35 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     for (LayoutBuilder& each : builders) { builder_pointers.push_back(&each); }
     LayoutBuilder& builder = builders.front();
 
+    // Sliding-window ring cache (EngineOptions::kv_sliding_ring): one flag per full-attention
+    // layer, true where the layer is a sliding-window layer of the model.
+    std::vector<std::uint8_t> text_sliding;
+    std::uint32_t sliding_window = 0;
+    if (plan.sliding_ring) {
+        if (!config.glimmer || config.glimmer->sliding_window == 0) {
+            throw std::invalid_argument(
+                "--sliding-ring needs a model with sliding-window attention layers (Muse Glimmer)");
+        }
+        text_sliding.assign(config.full_attention_layers, false);
+        std::uint32_t attention_index = 0;
+        for (std::size_t layer = 0; layer < config.layer_types.size(); ++layer) {
+            if (config.layer_types[layer] != MixerKind::FullAttention) { continue; }
+            if (attention_index >= text_sliding.size()) {
+                throw std::logic_error(
+                    "Qwen3.5 layer types name more attention layers than the model count");
+            }
+            text_sliding[attention_index] =
+                layer < config.glimmer->sliding.size() && config.glimmer->sliding[layer] ? 1U : 0U;
+            ++attention_index;
+        }
+        if (attention_index != text_sliding.size() ||
+            std::none_of(text_sliding.begin(), text_sliding.end(),
+                         [](std::uint8_t sliding) { return sliding != 0; })) {
+            throw std::invalid_argument("--sliding-ring found no sliding-window layer to ring");
+        }
+        sliding_window = config.glimmer->sliding_window;
+    }
+
     std::vector<std::size_t> attention_layer_rank;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
@@ -219,6 +251,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             .text_physical_page_groups = physical_pages,
             .mtp_physical_page_groups  = mtp_physical_pages,
             .text_layer_rank           = std::move(attention_layer_rank),
+            .text_sliding_layers       = std::move(text_sliding),
+            .text_sliding_window       = sliding_window,
+            .text_prefill_chunk        = static_cast<std::uint32_t>(effective_prefill_chunk),
         });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -333,6 +368,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 "DFlash prefill target features");
             dflash.prefill_positions = add_tensor(builder, DType::I32, {effective_prefill_chunk},
                                                   "DFlash prefill target positions");
+            dflash.prefill_features_alt = add_tensor(
+                builder, DType::BF16,
+                {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
+                 effective_prefill_chunk},
+                "DFlash prefill target features (pipeline slot 1)");
+            dflash.prefill_positions_alt = add_tensor(
+                builder, DType::I32, {effective_prefill_chunk},
+                "DFlash prefill target positions (pipeline slot 1)");
             dflash.pending_features  = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
@@ -1078,7 +1121,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const std::uint64_t columns = stage_boundary_columns(plan);
         const std::size_t residual =
             static_cast<std::size_t>(columns) * static_cast<std::size_t>(config.hidden_size) * 2U;
-        const std::size_t control = (6U * static_cast<std::size_t>(columns) + 16U) * 4U;
+        // Six int32 control tensors and the I64 verify tree masks (two int32 units an element)
+        // at the widest pass; rank 0 packs the same block.
+        const std::size_t control = (8U * static_cast<std::size_t>(columns) + 16U) * 4U;
         std::size_t widest_features = 0;
         for (std::size_t stage = 1; stage < parameters.text.rank_count; ++stage) {
             widest_features = std::max(widest_features, stage_feature_layer_count(plan, stage));
@@ -1318,6 +1363,34 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                 "(ninfer_qwen3_5_context_rows_real_test, 2026-11-10): use --max-concurrency 1");
         }
     }
+    if (options.kv_sliding_ring) {
+        const TextConfig& text = parameters.model.config().text;
+        const bool sliding_model =
+            text.glimmer.has_value() && text.glimmer->sliding_window != 0 &&
+            std::any_of(text.glimmer->sliding.begin(), text.glimmer->sliding.end(),
+                        [](bool sliding) { return sliding; });
+        if (!sliding_model) {
+            throw std::invalid_argument(
+                "--sliding-ring needs a model with sliding-window attention layers");
+        }
+        if (options.max_concurrency != 1) {
+            throw std::invalid_argument("--sliding-ring supports one lane (--max-concurrency 1)");
+        }
+        if (options.context_cache.enabled) {
+            throw std::invalid_argument(
+                "--sliding-ring needs --no-prefix-reuse: prefix reuse and pause snapshots carry "
+                "no ring state");
+        }
+        if (options.context_store.enabled()) {
+            throw std::invalid_argument("--sliding-ring cannot use --context-store");
+        }
+        if (!options.grafts.empty()) {
+            throw std::invalid_argument("--sliding-ring cannot use prompt grafts");
+        }
+        if (options.suspend.enabled) {
+            throw std::invalid_argument("--sliding-ring cannot use model suspend");
+        }
+    }
     if (device.compute_capability() != 70 && device.compute_capability() != 80 &&
         device.compute_capability() != 86 && device.compute_capability() != 89) {
         throw std::invalid_argument(
@@ -1415,6 +1488,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->kv_layers            = inputs.kv_layers;
     impl->adaptive_draft_tokens = inputs.adaptive_draft_tokens;
     impl->draft_tree            = inputs.draft_tree;
+    impl->sliding_ring          = inputs.sliding_ring;
     impl->mtp_batch_window      = inputs.mtp_batch_window;
     impl->lossy_prefill        = inputs.lossy_prefill;
     impl->round_shapes = speculative_round_shapes(inputs.speculative_backend, inputs.draft_window,
@@ -1649,6 +1723,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_min_match      = options.speculative.ngram_min_match,
         .adaptive_draft_tokens = options.speculative.adaptive_draft_tokens,
         .draft_tree           = draft_tree_enabled(options, parameters),
+        .sliding_ring         = options.kv_sliding_ring,
         .mtp_batch_window     = resolved_mtp_batch_window(options, parameters, device),
         .speculative_backend  = options.speculative.backend,
         .relaxed_drafting     = options.relaxed_drafting.has_value(),

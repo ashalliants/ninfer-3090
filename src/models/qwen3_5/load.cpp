@@ -167,6 +167,19 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     const TextWeights weights =
         loading::bind_text(bindings, text, options, StagePlan(text.num_hidden_layers));
 
+    std::uint32_t ring_pages = 0;
+    if (sizing.sliding_ring) {
+        if (!text.glimmer.has_value() || text.glimmer->sliding_window == 0 ||
+            sizing.ring_chunk == 0) {
+            throw std::invalid_argument(
+                "--sliding-ring needs a sliding-window model and a prefill chunk");
+        }
+        const std::uint64_t span =
+            static_cast<std::uint64_t>(text.glimmer->sliding_window) - 1ULL + sizing.ring_chunk;
+        ring_pages = static_cast<std::uint32_t>(
+            (span + kPagedKVPageSize - 1ULL) / kPagedKVPageSize);
+    }
+
     std::vector<LayerCost> layers;
     layers.reserve(weights.layers.size());
     std::uint64_t layer_bytes_total = 0;
@@ -185,9 +198,16 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
             const PagedKVStorageLayout storage = paged_kv_storage_layout(
                 sizing.kv_layers.empty() ? sizing.kv_storage : sizing.kv_layers[index],
                 static_cast<std::int32_t>(text.attention->head_dim));
-            cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
-                                           text.attention->num_key_value_heads *
-                                           storage.physical_bytes_per_token_head();
+            if (ring_pages != 0 && layer < text.glimmer->sliding.size() &&
+                text.glimmer->sliding[layer]) {
+                cost.state_bytes += static_cast<std::uint64_t>(ring_pages) * kPagedKVPageSize *
+                                    text.attention->num_key_value_heads *
+                                    storage.physical_bytes_per_token_head();
+            } else {
+                cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
+                                               text.attention->num_key_value_heads *
+                                               storage.physical_bytes_per_token_head();
+            }
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
