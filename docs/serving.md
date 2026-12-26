@@ -4145,7 +4145,8 @@ WDDM once charged pinned host memory against the card; on current drivers pinnin
 free VRAM (measured on an RTX 3090, driver 616.64: 16 GiB pinned with 804 MiB of the card free), so
 the clamp was removed and an 8 GiB budget really pins 8 GiB of RAM. The logged figures are the ones
 pinned. On Linux the budget is private memory registered with CUDA, which the kernel's memory
-compaction leaves alone. If registration is refused, the server says so on stderr (`refused, using
+compaction leaves alone; so are the large Vision buffers of `--vision-residency overlay` and the
+`--hot-embedding-rows` table. If registration is refused, the server says so on stderr (`refused, using
 cudaHostAlloc`) and pins the same amount the older way, as shared memory. The automatic sizing constants are conservative defaults chosen by reasoning, not measured
 against hit rates on a live workload.
 

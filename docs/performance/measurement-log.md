@@ -21,6 +21,34 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Overlay Vision and hot-embedding buffers in registered private memory (RTX 3090, 2026-12-26)
+
+The large pinned buffers a Qwen3.8-27B server still had in `cudaHostAlloc` memory, identified by tracing each pinned
+allocation to its mapping, moved to `RegisteredHostBuffer`. Setup as in the entry below. Tuned profile, 4 GiB Host
+context, two server configurations, two servers a side each, in old/new/new/old and new/old/new/old order. A: four
+lanes, no hot-embedding table. B: the profile unchanged (one lane, `--hot-embedding-rows 8192`).
+
+| Shared (`rw-s`) pinned memory, MiB | A before | A after | B before | B after |
+|---|---:|---:|---:|---:|
+| eviction pool window mirror | 1,050 | 0 | 1,044 | 0 |
+| pinned weight block (Vision tower; in B also the embedding table) | 284 | 0 | 928 | 0 |
+| Vision result slots, 160 a lane | 640 | 0 | 160 | 0 |
+| small round buffers, and CUDA's own (76 in a process that pins nothing) | 78 | 78 | 78 | 78 |
+| total | 2,052 | 78 | 2,210 | 78 |
+
+- **Start-up.** From weights read to engine ready, A took 6.8 and 7.0 s against 8.6 and 9.0 s. Reading the weights
+  varied by more than that (67-90 s).
+- **Speed: no difference, same text in every run.** A: prefill of 36,900 tokens 2,413-2,432 tok/s against 2,401-2,433;
+  decode over three prompts 110.6-110.7, 139.9-140.0 and 92.4-93.9 tok/s against 109.8-110.8, 138.9-140.0 and
+  93.2-94.0; time to first token with a 3,097-token image 1.98 and 2.01 s against 1.97 and 2.04 s. B: prefill
+  2,537-2,561 against 2,532-2,571; decode 116.7-116.8, 213.5-213.8 and 87.9 against 116.4-117.0, 212.7-214.0 and
+  87.5-88.1; the image 1.86 and 1.95 s against 1.87 and 1.87 s. Four images at once finished in 5.4 s against 5.5-5.8 s
+  (A) and 7.5-7.6 s against 7.5 s (B).
+- **Compaction.** Beside the idle server in A, free memory was fragmented and huge pages faulted in, for 20 s a run.
+  Before, 552-2,014 sightings of the shared buffers' pages part-way through a migration in each of four runs, and
+  11,472-25,146 failed migrations/s. After, no sighting in five runs, and 2,475-4,953/s (in a sixth the kernel compacted
+  nothing, so it is not counted). The effect on serving speed was not measured.
+
 ## Host context cache in registered private memory (RTX 3090, 2026-12-25)
 
 On Linux the Host context cache moved from `cudaHostAlloc` (shared `/dev/zero` pages) to private anonymous memory

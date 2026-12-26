@@ -10,6 +10,7 @@
 #include "core/evictable_kv_pool.h"
 #include "core/evictable_weight_pool.h"
 #include "core/paged_kv_cache.h"
+#include "core/registered_host_buffer.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -190,7 +191,7 @@ public:
     }
 
 private:
-    std::vector<std::unique_ptr<PinnedHostBuffer>> buffers_;
+    std::vector<std::unique_ptr<RegisteredHostBuffer>> buffers_;
     std::vector<std::size_t> free_;
     std::size_t maximum_    = 0;
     std::size_t slot_bytes_ = 0;

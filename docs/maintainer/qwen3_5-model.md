@@ -123,6 +123,12 @@ across a Model suspend. KV capacity needs no extra planning: `--kv-capacity auto
 `--fit-context` are sized from the device memory free after the weights load, which already
 excludes the table.
 
+On Linux the pinned Host block, the eviction pool's window mirror and the overlay Vision result slots
+are `RegisteredHostBuffer`s, whose device address differs from the Host address. The mirror, the slots
+and the Vision tower are only copied; a kernel that reads the block must use `mapped_device_pointer`,
+as the embedding gather does. Glimmer's gather reads its BF16 table at the Host address, so a Glimmer
+block stays `cudaHostAlloc` memory (`MaterializeOptions::registered_pinned_block`).
+
 ## Text block mathematics
 
 In the formulas below, activations are written with feature dimensions first and token columns

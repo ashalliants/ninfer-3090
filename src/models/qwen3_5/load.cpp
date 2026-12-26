@@ -334,9 +334,15 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                             static_cast<std::size_t>(materialization.evictable_tail_bytes),
                     });
     }
-    auto backing = artifact::materialize(*data->materialization.source,
-                                         std::move(data->materialization), device, observer,
-                                         std::move(pool), materialize);
+    // The Vision tower is copied out of the pinned block and --hot-embedding-rows reads its table
+    // through mapped_device_pointer. Glimmer's embedding gather reads the block at its Host
+    // address.
+    artifact::MaterializeOptions materialize_options = materialize;
+    materialize_options.registered_pinned_block =
+        data->config.text.architecture != Architecture::Glimmer;
+    auto backing =
+        artifact::materialize(*data->materialization.source, std::move(data->materialization),
+                              device, observer, std::move(pool), materialize_options);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {
