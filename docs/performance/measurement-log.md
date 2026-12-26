@@ -187,6 +187,14 @@ left); without drafting it takes 1,024 of 134,144. The tower's matrices run on t
 total 1.87 -> 1.29 s. Greedy outputs byte-identical to the generic route on 896x504 and odd-grid 713x513.
 See [Glimmer vision tower](../maintainer/glimmer-model.md#vision-tower).
 
+**2026-12-25, k8i4 D128 FA2 prompt attention** (2 x RTX 3060 12 GB, tuned k8i4, split 21,31, chunk
+4,096, eager, 524,288 capacity 3.06 GiB runtime / 617.6 MiB free): 98,199-token prefill
+**1,336.0-1,339.7 -> 1,473.3 tok/s** (73.3 -> 66.7 s prompt; nsys run 65.8 s / 1,492.2 tok/s),
+9,099-token **1,476.8 -> 1,538.0 tok/s** (5.92 s), 4,215-token **1,246.7 -> 1,255.9 tok/s**;
+`prompt_k8i4_d128_kernel` 33.75 s over 1,248 calls vs `bf16_kv_tiled_mma_kernel` 45.24 s (-25.4%).
+9,099 greedy output stays `fad01bfe8db82da7`; 256-token outputs shift with INT8 Q / FP16 PV rounding.
+See [Glimmer kernels](../maintainer/glimmer-model.md#kernels).
+
 **2026-12-25, upstream v0.28.1 merged + fused GGML SwiGLU prefill** (2 x RTX 3060 12 GB, tuned k8i4,
 split 21,31, chunk 4,096, eager, 524,288 capacity 3.06 GiB runtime / 617.6 MiB free): 98,199-token
 prefill **1,306.6 -> 1,336.0-1,339.7 tok/s** (75.2 -> 73.3 s), 4,215-token **1,203.7 -> 1,246.7

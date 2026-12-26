@@ -7,6 +7,7 @@
 #include "ninfer/kv_format.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
+#include "ops/kv_cache/append/launch.h"
 #if defined(NINFER_SM8X_COMPAT)
 // sm_80/86/89: every quantized storage (the INT8 family -- INT8-G64, rk8v4, rk4v4 -- plus FP8,
 // NVFP4 and K8V4) runs this fork's small-T / chunked small-T / prompt routes, which were swept on
@@ -912,13 +913,22 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         return {.route = route, .kernel_nodes = volta_flash_kernel_nodes(geometry, tokens, envelope)};
     }
 #endif
-    // k8i4 on [128,32,2] runs the BF16 routes' kernels: append + tiled + the values' rotation back,
-    // or append + grouped + merge. Its shape is the BF16 route with the quantized bit set.
+    // k8i4 on [128,32,2]: W > 256 runs the D128 k8i4 FA2 prompt kernel (append + prompt = 2
+    // nodes; the inverse Hadamard is in-kernel and unsplit); narrower calls keep the BF16
+    // routes' grouped/append + grouped + inverse-rotation/merge (3 nodes).
     if (d128_profile(geometry) && cache_storage == KvCacheStorage::Int8KeyInt4Value) {
 #if defined(NINFER_SM8X_COMPAT)
-        constexpr std::uint32_t bf16_route = static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+        constexpr std::uint32_t bf16_route =
+            static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
+        constexpr std::uint32_t prompt_route =
+            static_cast<std::uint32_t>(detail::CausalAttentionRoute::Prompt);
+        if (tokens > 256 && batch_size == 1) {
+            return {.route = prompt_route | (1U << 21U), .kernel_nodes = 2U};
+        }
 #else
-        constexpr std::uint32_t bf16_route = 3U; // CausalAttentionRoute::Bf16 (launch.h is SM8X-only)
+        constexpr std::uint32_t bf16_route = 3U; // Bf16 (launch.h is SM8X-only)
+        (void)batch_size;
+        (void)tokens;
 #endif
         return {.route = bf16_route | (1U << 21U), .kernel_nodes = 3U};
     }
@@ -1069,6 +1079,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 #endif
     if (cache.storage == KvCacheStorage::BFloat16 ||
         (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
+#if defined(NINFER_SM8X_COMPAT)
+        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            width > 256 && q.ne[3] == 1) {
+            detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows,
+                                                 cache, execution.stream);
+            detail::causal_attention_prompt_k8i4_d128_batch_attention_launch(
+                q, positions, valid_columns, kv_table_rows, scale, cache, window.keys, out,
+                execution.stream);
+            return;
+        }
+#endif
         detail::bf16_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
                                          window.keys, cache, envelope, workspace, out, execution,
                                          static_cast<const unsigned long long*>(masks.data));
@@ -1158,6 +1179,14 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
 #endif
     if (cache.storage == KvCacheStorage::BFloat16 ||
         (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
+#if defined(NINFER_SM8X_COMPAT)
+        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
+            q.ne[2] > 256) {
+            detail::causal_attention_prompt_k8i4_d128_attention_launch(
+                q, positions, scale, cache, window.keys, out, execution.stream);
+            return;
+        }
+#endif
         detail::bf16_kv_cached_attention(q, positions, scale, window.keys, cache, envelope,
                                          workspace, out, execution);
         return;

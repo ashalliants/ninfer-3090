@@ -5,7 +5,8 @@
 // Every case prints one PASS/FAIL line naming its entry, window, widths, contexts and route, so a
 // failure says which route and which boundary broke. What the cases pin:
 //   - prompt chunks on the grouped route (W <= 256) and the tiled route (W > 256), including
-//     chunks that cross the window boundary and contexts well beyond the window;
+//     chunks that cross the window boundary and contexts well beyond the window; k8i4 W > 256
+//     runs the D128 k8i4 FA2 prompt kernel (in-kernel inverse Hadamard, unsplit);
 //   - decode (W = 1) below, at and far above the window, and beyond the 32768-key split threshold;
 //   - batched verify, B = 2..8 and W up to 16, with masked valid_columns (empty rows included);
 //   - the read-only entry, and graph capture/replay for verify widths;
@@ -919,7 +920,7 @@ struct K8i4Case {
 int run_k8i4_case(const K8i4Case& c) {
     const std::string label      = "k8i4 " + c.name +
                               " window=" + (c.window ? std::to_string(c.window) : std::string("global")) +
-                              " W=" + std::to_string(c.width) + (c.width > 256 ? " (tiled)" : " (grouped)") +
+                              " W=" + std::to_string(c.width) + (c.width > 256 ? " (fa2)" : " (grouped)") +
                               (c.entry == Entry::Cached ? " cached" : "");
     const auto batch             = static_cast<std::int32_t>(c.rows.size());
     const std::int32_t width     = c.width;
@@ -1311,20 +1312,24 @@ int run_k8i4_cases() {
         {"uneven splits", 0, 1, {{8190, 1, 1}}, true, Append, 115},
         {"decode global @300", 0, 1, {{300, 1, 0}}, false, Append, 101},
         {"prompt global W37 @100 (grouped)", 0, 37, {{100, 37, 0}}, false, Append, 102},
-        {"prompt global W300 @2000 (tiled)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 @2000 (fa2)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 masked @2000 (fa2)", 0, 300, {{2000, 137, 1}}, true, Append, 140},
+        {"cached prompt global W512 @0 (fa2)", 0, 512, {{0, 512, 0}}, false, Cached, 141},
+        {"prompt window64 W300 @5000 crossing (fa2)", 64, 300, {{5000, 300, 0}}, false, Append, 142},
         {"decode window64 @5000", 64, 1, {{5000, 1, 0}}, false, Append, 104},
         {"prompt window64 W200 @5000 crossing (grouped)", 64, 200, {{5000, 200, 0}}, false, Append, 105},
-        {"prompt window2048 W300 @5000 (tiled)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
+        {"prompt window2048 W300 @5000 (fa2)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
         {"cached verify window64 W8 @1900", 64, 8, {{1900, 8, 0}}, false, Cached, 107},
-        {"cached prompt global W257 @1000 (tiled)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
+        {"cached prompt global W257 @1000 (fa2)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
         {"verify masked B2 W8 window2048",
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
     };
     failures += run_k8i4_list(cases);
-    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
-    // BF16 route with bit 21 set (append + tiled + rotation back, or append +
-    // grouped + merge: 3 nodes either way).
+    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; W <= 256 is the
+    // BF16 route with bit 21 set (append + grouped + rotation/merge: 3 nodes), W > 256 is the
+    // D128 k8i4 FA2 prompt route (Prompt low route bits | bit 21, append + prompt: 2 nodes,
+    // in-kernel inverse Hadamard and no split workspace).
     const ops::CausalAttentionExecutionEnvelope envelope{1, 4096};
     for (const std::int32_t width : {1, 257}) {
         const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
@@ -1336,11 +1341,14 @@ int run_k8i4_cases() {
         const auto shape = ops::causal_softmax_attention_launch_shape(
             kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
             width, execution());
-        constexpr std::uint32_t want_nodes = 3U;
-        if (bf16_ws != k8i4_ws || ((shape.route >> 21U) & 1U) == 0 || shape.kernel_nodes != want_nodes) {
+        const bool fa2                   = width > 256;
+        const std::uint32_t want_route   = (fa2 ? 2U : 3U) | (1U << 21U);
+        const std::uint32_t want_nodes   = fa2 ? 2U : 3U;
+        if (bf16_ws != k8i4_ws || shape.route != want_route || shape.kernel_nodes != want_nodes) {
             std::cout << "FAIL k8i4 contracts W=" << width << ": workspace bf16 " << bf16_ws << " k8i4 "
-                      << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " nodes "
-                      << shape.kernel_nodes << " (want " << want_nodes << ")\n";
+                      << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " (want 0x"
+                      << std::hex << want_route << std::dec << ") nodes " << shape.kernel_nodes
+                      << " (want " << want_nodes << ")\n";
             ++failures;
         } else {
             std::cout << "PASS k8i4 contracts W=" << width << " (" << k8i4_ws << " bytes, "

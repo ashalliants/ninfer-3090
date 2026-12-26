@@ -454,7 +454,27 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   BF16 gate/up plane (local's oracle measured 0.019-0.029 relative L2 against the separate path,
   inside its 0.04 allowance); the short-prompt greedy output and DFlash acceptance repeat exactly
   across runs of the same binary.
-- **GQA-shared k8i4 prompt attention.** The tiled route for the `[128,32,2]` k8i4 cache now uses a
+- **D128 k8i4 FA2 prompt attention (W > 256).** `prompt_k8i4_d128.cuh/.cu` adds the k8i4 counterpart
+  of the D256 INT8-family FA2 prompt kernel for the `[128,32,2]` profile. It keeps Q plain and
+  quantizes it to INT8 per G64, reads k8i4's unrotated INT8 K codes over G64 scales, runs QK on
+  `m16n8k32.s8` INT8 Tensor Cores, decodes the packed INT4 G32 V codes in registers for FP16 PV
+  Tensor Cores, and undoes the value plane's normalized H128 in FP32 across each output row before
+  the BF16 store. One 256-thread CTA owns 128 query rows of one head (eight warps, 16 rows each),
+  double-buffers one 64-key page (8 KiB K + 4 KiB packed V + scales) with `cp.async`, and needs
+  42,496 B shared memory, no split workspace and no separate rotation pass (append = 2 nodes,
+  cached = 1; launch shape route `Prompt | bit21`). Windowed layers take a compile-time window mask
+  and skip key pages wholly before the warp's window; the route is selected only for width > 256,
+  matching the BF16 grouped/tiled boundary, and keeps the existing grouped/merge BF16 path for
+  W <= 256 (decode/verify unaffected). On 2 x RTX 3060 at 98,199 tokens the kernel takes
+  **33.75 s** over 1,248 calls (236 regs/thread, 8 warps/SM) versus **45.24 s** for the old
+  `bf16_kv_tiled_mma_kernel` (-25.4%, -11.5 s GPU summed); e4096_2131_c524k prefill moves
+  **1,336.0-1,339.7 -> 1,473.3 tok/s** (73.3 -> 66.7 s prompt; nsys run 65.8 s = 1,492.2 tok/s),
+  9,099 tokens **1,476.8 -> 1,538.0 tok/s**, short 4,215 **1,246.7 -> 1,255.9 tok/s** (attention
+  is a small share of that prompt's prefill). The 9,099-token greedy check keeps
+  `fad01bfe8db82da7`; 256-token outputs shift where INT8 Q and FP16 PV round differently, and all
+  `glimmer_causal` k8i4 oracle cases (global/windowed, append/cached, masked, width 257/300/512)
+  pass the 1.2e-2 relative-L2 / BF16 gross gate.
+- **GQA-shared k8i4 tiled prompt attention (retained for builds without the D128 FA2 route).** On sm8x widths above 256 the D128 k8i4 FA2 route above replaces this tiled launch; the HeadGroup=2 tiled instantiation remains for the non-sm8x BF16/k8i4 route. The tiled route for the `[128,32,2]` k8i4 cache uses a
   128-query-row, 8-warp schedule with a `HeadGroup` template: two query heads share each CTA
   (64 tokens per head, 64 KiB smem, same 8 active warps/SM as two Tiled64 blocks), so each
   dequantised KV tile is staged once for two heads and CTA count halves. The `k8i4` dequantisers
@@ -481,13 +501,9 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
   `dense_projection_*` kernels; only 37 extra small-T calls beyond the target's 2,080). Likewise
   local `68d508832`'s flattened grouped small-T launch needs `0215d2eee`'s group API for separate
   gate/up and QKV projections, while upstream already fuses gate+up into one weight and QKV into
-  one `ggml_attn_input_split`. The deeper INT8 FA2 prompt-attention kernel (local `4f2ae4c92`) is
-  not directly portable: that commit is the D128 rk4v4 cache (Lloyd-Max keys), while upstream D128
-  supports BF16 and k8i4 only and its `prompt_i8_fa2` kernel is D256-only. Global prompt attention
-  therefore still uses BF16 MMA on k8i4 and is the one remaining large opportunity: in the 98,199
-  token profile (2 x RTX 3060) `bf16_kv_tiled_mma_kernel` is 45.2 s of 120.8 s summed GPU kernel
-  time across the two cards (~37% of prefill GPU work, alongside 53.5 s Kernel2 and 6.4 s Q4_K
-  dequantisation), so a k8i4 D128 INT8 FA2 kernel would need to be written, not cherry-picked.
+  one `ggml_attn_input_split`. Local `4f2ae4c92`'s D128 rk4v4 FA2 kernel was not directly portable
+  (that commit is the rk4v4 Lloyd-Max-key cache; upstream D128 supports BF16 and k8i4 only, and
+  `prompt_i8_fa2` is D256-only), so the k8i4 D128 FA2 kernel above was written new for this tree.
   Local `aac97a419`'s drafter final-window skip was tried against the staged prefill pipeline:
   append kernels overlap the next chunk and removing early appends left prefill at 1,335.6 against
   1,336.0 tok/s while altering the drafter context, so it was reverted and is not worth porting.
