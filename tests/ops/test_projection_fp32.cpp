@@ -397,7 +397,10 @@ std::vector<float> cast_q81(const std::vector<std::uint16_t>& x) {
 }
 
 const char* head_name(QType format) {
-    return format == QType::GGML_IQ4_XS ? "iq4_xs" : format == QType::GGML_Q6_K ? "q6_k" : "q5_k";
+    return format == QType::GGML_IQ4_XS ? "iq4_xs"
+         : format == QType::GGML_Q6_K ? "q6_k"
+         : format == QType::GGML_Q5_K ? "q5_k"
+         : "q4_k";
 }
 
 // Random blocks (every code byte is valid) with finite FP16 super-scales of either sign (Q5_K: d
@@ -410,7 +413,7 @@ std::vector<std::uint8_t> head_blocks(QType format, std::int32_t n, std::int32_t
     for (auto& b : bytes) b = static_cast<std::uint8_t>(rng());
     const std::size_t at = format == QType::GGML_Q6_K ? 208 : 0;
     for (std::size_t i = 0; i < blocks; ++i) {
-        for (int field = 0; field < (format == QType::GGML_Q5_K ? 2 : 1); ++field) {
+        for (int field = 0; field < (format == QType::GGML_Q5_K || format == QType::GGML_Q4_K ? 2 : 1); ++field) {
             const auto h = static_cast<std::uint16_t>(((rng() & 1U) << 15) |
                                                       ((static_cast<unsigned>(-14 + static_cast<int>(rng() % 4)) + 15U) << 10) |
                                                       (rng() & 0x3FFU));
@@ -438,7 +441,8 @@ ninfer::Weight head_weight(QType format, std::int32_t n, std::int32_t k, void* d
 
 // N rows of K = 2560; `sampled` checks every 977th row and the last against FP64 (the vocabulary
 // head's 248,320 rows), otherwise every row.
-void head_case(QType format, std::int32_t n, std::uint32_t seed, bool sampled, std::int32_t k = 2560) {
+void head_case(QType format, std::int32_t n, std::uint32_t seed, bool sampled, std::int32_t k = 2560,
+               bool small_t_path = false) {
     const std::string name   = head_name(format);
     const auto bytes         = head_blocks(format, n, k, seed);
     auto* dw                 = device(bytes);
@@ -487,7 +491,15 @@ void head_case(QType format, std::int32_t n, std::uint32_t seed, bool sampled, s
         float* dout = nullptr;
         cudaMalloc(&dout, sizeof(float) * static_cast<std::size_t>(n) * t);
         Tensor x(dx, DType::BF16, {k, t}), out(dout, DType::FP32, {n, t});
-        ninfer::ops::projection_fp32(x, weight, out, nullptr);
+        if (small_t_path) {
+            const std::size_t capacity = ninfer::ops::projection_fp32_workspace_capacity_bytes(weight, t);
+            if (t >= 2) check(capacity > 0, name + " small-T workspace capacity T=" + std::to_string(t));
+            else check(capacity == 0, name + " T=1 needs no small-T workspace");
+            ninfer::WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+            ninfer::ops::projection_fp32(x, weight, out, workspace, nullptr);
+        } else {
+            ninfer::ops::projection_fp32(x, weight, out, nullptr);
+        }
         if (cudaDeviceSynchronize() != cudaSuccess) { throw std::runtime_error("projection " + name + " failed"); }
         std::vector<float> host(static_cast<std::size_t>(n) * t);
         cudaMemcpy(host.data(), dout, host.size() * sizeof(float), cudaMemcpyDeviceToHost);
@@ -501,7 +513,7 @@ void head_case(QType format, std::int32_t n, std::uint32_t seed, bool sampled, s
                rows, magnitude);
         if (t == 1) {
             single = host;
-        } else {
+        } else if (!small_t_path) {
             // Column 0 and the last column each equal a single-column call of the same x.
             bool same = std::memcmp(single.data(), host.data(), sizeof(float) * n) == 0;
             Tensor last_x(dx + static_cast<std::size_t>(t - 1) * k, DType::BF16, {k, 1});
@@ -653,24 +665,10 @@ int main() {
             head_case(format, 248320, 53, true); // the Flash-Next LM head, sampled rows
         }
         head_case(QType::GGML_Q5_K, 129280, 57, true, 5120); // DeepSeek-V4.1-Flash's head, sampled rows
-        // A head format outside the registry (Q4_K) is refused.
-        {
-            bool threw = false;
-            void* dw   = nullptr;
-            cudaMalloc(&dw, static_cast<std::size_t>(2) * 10 * 144);
-            void* dx = nullptr;
-            float* dout = nullptr;
-            cudaMalloc(&dx, 2560 * 2);
-            cudaMalloc(&dout, 2 * sizeof(float));
-            Tensor x(dx, DType::BF16, {2560, 1}), out(dout, DType::FP32, {2, 1});
-            try {
-                ninfer::ops::projection_fp32(x, head_weight(QType::GGML_Q4_K, 2, 2560, dw), out, nullptr);
-            } catch (const std::invalid_argument&) { threw = true; }
-            cudaFree(dw);
-            cudaFree(dx);
-            cudaFree(dout);
-            check(threw, "a Q4_K head is refused");
-        }
+        // A Q4_K head is served by the registered decode route when a K instance exists.
+        head_case(QType::GGML_Q4_K, 1000, 51, false, 2560);
+        // Q4_K small-T FP32 head route (registered Muse Glimmer shape 8704 x 6656).
+        head_case(QType::GGML_Q4_K, 8704, 53, true, 6656, true);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

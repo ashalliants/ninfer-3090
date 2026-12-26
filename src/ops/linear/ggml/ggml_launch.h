@@ -85,6 +85,28 @@ inline constexpr std::int32_t kGgmlQ4kSmallTMaxTokens = 64;
 void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
                              std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
                              WorkspaceArena& workspace, cudaStream_t stream);
+// The same route with FP32 output (projection_fp32's Q4_K head); no BF16 output rounding.
+void ggml_q4k_small_t_launch_fp32(const std::uint8_t* w, const __nv_bfloat16* x, float* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t t,
+                                  WorkspaceArena& workspace, cudaStream_t stream);
+
+// Grouped small-T launches sharing one BF16 activation and one Q8_1 quantisation across several
+// Q4_K weights of the same K and token width. Every entry must take the small-T route at the
+// current width; the caller checks eligibility before choosing this path. Outputs match the
+// per-weight calls' bits when the split plans are the same.
+struct GgmlQ4kSmallTGroupEntry {
+    const Weight* weight;
+    __nv_bfloat16* out;
+};
+
+[[nodiscard]] bool ggml_q4k_small_t_group_supported(
+    const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count, std::int32_t k, std::int32_t t);
+[[nodiscard]] std::size_t ggml_q4k_small_t_group_workspace_bytes(
+    const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count, std::int32_t k, std::int32_t t);
+void ggml_q4k_small_t_group_launch(const __nv_bfloat16* x,
+                                   const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count,
+                                   std::int32_t k, std::int32_t t, WorkspaceArena& workspace,
+                                   cudaStream_t stream);
 
 // The prefill Q4_K route (ggml_q4k_gemm.cu): more than kGgmlQ4kSmallTMaxTokens columns at the small-T
 // route's shapes whose N is whole 128-row tiles (all but the vocabulary head, which keeps MMQ), with

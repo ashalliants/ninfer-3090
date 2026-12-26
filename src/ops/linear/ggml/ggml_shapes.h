@@ -383,8 +383,9 @@ static_assert(ggml_fused_parents_are_linears(),
 // projection_fp32's GGML head form (the vocabulary head [V, hidden], FP32 logits): the output head
 // formats of the packs, each through the decode route's instances at the models' hidden sizes
 // (Qwen3.8-Flash-Next 2560, Qwen4-35B-A3B 2048, Qwen4-27B 5120).
-inline constexpr std::int32_t kGgmlHeadKs[] = {2048, 2560, 5120};
-inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K, QType::GGML_Q8_0};
+inline constexpr std::int32_t kGgmlHeadKs[] = {2048, 2560, 5120, 6656};
+inline constexpr QType kGgmlHeadFormats[] = {QType::GGML_IQ4_XS, QType::GGML_Q6_K, QType::GGML_Q5_K,
+                                             QType::GGML_Q8_0, QType::GGML_Q4_K};
 
 [[nodiscard]] constexpr bool ggml_head_registered(QType format) {
     for (const QType f : kGgmlHeadFormats) {

@@ -40,6 +40,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <type_traits>
 
 #include <algorithm>
 #include <atomic>
@@ -177,11 +178,12 @@ struct TileConfig {
 template <int NT>
 using ConfigFor = TileConfig<NT <= 2 ? 2 : 1, NT <= 4 ? 2 : 1>;
 
-template <int NT, int Stages>
-__global__ void __launch_bounds__(512, 1)
-    q4k_small_t_tile_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
-                            const float2* __restrict__ xs, __nv_bfloat16* __restrict__ out, int n,
-                            int k, int t, bool residual, float* __restrict__ split_sums) {
+template <int NT, int Stages, typename Out>
+__device__ __forceinline__ void q4k_small_t_tile_body(
+    const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
+    const float2* __restrict__ xs, Out* __restrict__ out, int n, int k, int t, bool residual,
+    float* __restrict__ split_sums, int row_tile, int split, int splits,
+    unsigned char* __restrict__ tile_bytes) {
     using C                    = ConfigFor<NT>;
     constexpr int kStageBlocks = C::kRowBytes / kBlockBytes;
     constexpr int M            = C::kMTiles;
@@ -195,18 +197,16 @@ __global__ void __launch_bounds__(512, 1)
     constexpr int kScaleChunks  = kCols * C::kScaleBytes / 16;
     constexpr int kAllChunks    = kWeightChunks + kCodeChunks + kScaleChunks;
     constexpr int kChunks       = (kAllChunks + C::kThreads - 1) / C::kThreads;
-    extern __shared__ __align__(16) unsigned char tile_bytes[];
 
     const int warp = static_cast<int>(threadIdx.x) / 32;
     const int lane = static_cast<int>(threadIdx.x) % 32;
     const int g = lane / 4, l = lane % 4;
     const int group = warp / C::kPairs, gw = warp % C::kPairs;
-    const int row0   = static_cast<int>(blockIdx.x) * C::kRows;
+    const int row0   = row_tile * C::kRows;
     const int blocks = k / 256;
     const int all_stages = blocks / kStageBlocks;
-    const int split      = static_cast<int>(blockIdx.z);
-    const int first      = split * all_stages / static_cast<int>(gridDim.z);
-    const int stages     = (split + 1) * all_stages / static_cast<int>(gridDim.z) - first;
+    const int first      = split * all_stages / splits;
+    const int stages     = (split + 1) * all_stages / splits - first;
     const int groups = k / 32;
     const std::size_t row_bytes = static_cast<std::size_t>(blocks) * kBlockBytes;
 
@@ -371,27 +371,76 @@ __global__ void __launch_bounds__(512, 1)
             float sum = 0.0F;
 #pragma unroll
             for (int v = 0; v < C::kPairs; ++v) sum += partial[rg][v][rr][c - chunk * kChunkCols];
-            if (gridDim.z > 1) {
+            if (splits > 1) {
                 split_sums[(static_cast<std::size_t>(split) * t + c) * n + row0 + r] = sum;
                 continue;
             }
-            __nv_bfloat16* dst = out + static_cast<std::size_t>(c) * n + row0 + r;
-            if (residual) sum += __bfloat162float(*dst);
-            *dst = __float2bfloat16_rn(sum);
+            Out* dst = out + static_cast<std::size_t>(c) * n + row0 + r;
+            if (residual) {
+                if constexpr (std::is_same_v<Out, float>) { sum += *dst; }
+                else { sum += __bfloat162float(*dst); }
+            }
+            if constexpr (std::is_same_v<Out, float>) { *dst = sum; }
+            else { *dst = __float2bfloat16_rn(sum); }
         }
     }
 }
 
+template <int NT, int Stages, typename Out>
+__global__ void __launch_bounds__(512, 1)
+    q4k_small_t_tile_kernel(const std::uint8_t* __restrict__ w, const std::int8_t* __restrict__ xq,
+                            const float2* __restrict__ xs, Out* __restrict__ out, int n,
+                            int k, int t, bool residual, float* __restrict__ split_sums) {
+    extern __shared__ __align__(16) unsigned char tile_bytes[];
+    q4k_small_t_tile_body<NT, Stages, Out>(
+        w, xq, xs, out, n, k, t, residual, split_sums, static_cast<int>(blockIdx.x),
+        static_cast<int>(blockIdx.z), static_cast<int>(gridDim.z), tile_bytes);
+}
+
+template <typename Out>
+struct Q4kSmallTGroupTileParams {
+    const std::uint8_t* w[4];
+    Out* out[4];
+    float* sums[4];
+    int n[4];
+    int splits[4];
+    int offsets[5];
+    int count;
+};
+
+template <int NT, int Stages, typename Out>
+__global__ void __launch_bounds__(512, 1)
+    q4k_small_t_group_tile_kernel(const Q4kSmallTGroupTileParams<Out> p,
+                                  const std::int8_t* __restrict__ xq,
+                                  const float2* __restrict__ xs, int k, int t) {
+    extern __shared__ __align__(16) unsigned char tile_bytes[];
+    const int flat = static_cast<int>(blockIdx.x);
+    int entry = 0;
+    while (entry + 1 < p.count && flat >= p.offsets[entry + 1]) ++entry;
+    const int local = flat - p.offsets[entry];
+    const int tiles = p.n[entry] / ConfigFor<NT>::kRows;
+    const int split = local / tiles;
+    const int row_tile = local - split * tiles;
+    q4k_small_t_tile_body<NT, Stages, Out>(
+        p.w[entry], xq, xs, p.out[entry], p.n[entry], k, t, false, p.sums[entry], row_tile,
+        split, p.splits[entry], tile_bytes);
+}
+
 // The K splits' sums, added in split order, then the residual and the BF16 rounding.
+template <typename Out>
 __global__ void __launch_bounds__(256)
-    q4k_small_t_reduce_kernel(const float* __restrict__ split_sums, __nv_bfloat16* __restrict__ out,
+    q4k_small_t_reduce_kernel(const float* __restrict__ split_sums, Out* __restrict__ out,
                               int n, int t, int splits, bool residual) {
     const int e = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (e >= n * t) return;
     float sum = 0.0F;
     for (int z = 0; z < splits; ++z) sum += split_sums[static_cast<std::size_t>(z) * n * t + e];
-    if (residual) sum += __bfloat162float(out[e]);
-    out[e] = __float2bfloat16_rn(sum);
+    if (residual) {
+        if constexpr (std::is_same_v<Out, float>) { sum += out[e]; }
+        else { sum += __bfloat162float(out[e]); }
+    }
+    if constexpr (std::is_same_v<Out, float>) { out[e] = sum; }
+    else { out[e] = __float2bfloat16_rn(sum); }
 }
 
 // How a shape runs. Long K over few row tiles (down: 104 tiles of 39 stages) splits K for about
@@ -460,9 +509,9 @@ TilePlan tile_plan(std::int32_t n, std::int32_t k) {
     return {splits, pipeline};
 }
 
-template <int NT, int Stages>
+template <int NT, int Stages, typename Out>
 void launch_tile(dim3 grid, const std::uint8_t* w, const std::int8_t* xq, const float2* xs,
-                 __nv_bfloat16* out, int n, int k, int t, bool residual, float* sums, cudaStream_t stream) {
+                 Out* out, int n, int k, int t, bool residual, float* sums, cudaStream_t stream) {
     using C             = ConfigFor<NT>;
     constexpr int bytes = Stages * C::template kStageBytes<NT>;
     static_assert(bytes <= 99 * 1024, "a tile's stages fit one SM's shared memory");
@@ -472,15 +521,15 @@ void launch_tile(dim3 grid, const std::uint8_t* w, const std::int8_t* xq, const 
     // lambda's type is this instantiation's own, so configure_cuda_device_once keys it per NT and
     // Stages as well).
     configure_cuda_device_once([] {
-        return cudaFuncSetAttribute(q4k_small_t_tile_kernel<NT, Stages>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(q4k_small_t_tile_kernel<NT, Stages, Out>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     bytes);
     });
-    q4k_small_t_tile_kernel<NT, Stages>
+    q4k_small_t_tile_kernel<NT, Stages, Out>
         <<<grid, C::kThreads, bytes, stream>>>(w, xq, xs, out, n, k, t, residual, sums);
 }
 
-template <int NT>
-void launch_planned(const std::uint8_t* w, const std::int8_t* xq, const float2* xs, __nv_bfloat16* out, int n,
+template <int NT, typename Out>
+void launch_planned(const std::uint8_t* w, const std::int8_t* xq, const float2* xs, Out* out, int n,
                     int k, int t, bool residual, WorkspaceArena& workspace, cudaStream_t stream) {
     using C             = ConfigFor<NT>;
     const TilePlan plan = tile_plan<NT>(n, k);
@@ -493,14 +542,44 @@ void launch_planned(const std::uint8_t* w, const std::int8_t* xq, const float2* 
                               : nullptr;
     const dim3 grid(static_cast<unsigned>(n / C::kRows), 1, static_cast<unsigned>(plan.splits));
     if constexpr (NT >= 8) {
-        launch_tile<NT, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+        launch_tile<NT, 2, Out>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
     } else {
-        if (plan.stages == 2) launch_tile<NT, 2>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
-        else launch_tile<NT, 3>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+        if (plan.stages == 2) launch_tile<NT, 2, Out>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
+        else launch_tile<NT, 3, Out>(grid, w, xq, xs, out, n, k, t, residual, sums, stream);
     }
     if (plan.splits > 1) {
-        q4k_small_t_reduce_kernel<<<(n * t + 255) / 256, 256, 0, stream>>>(sums, out, n, t, plan.splits,
+        q4k_small_t_reduce_kernel<Out><<<(n * t + 255) / 256, 256, 0, stream>>>(sums, out, n, t, plan.splits,
                                                                           residual);
+    }
+}
+
+template <int NT, int Stages>
+void launch_group_tile(const Q4kSmallTGroupTileParams<__nv_bfloat16>& params,
+                       const std::int8_t* xq, const float2* xs, int k, int t, int total_blocks,
+                       cudaStream_t stream) {
+    using C             = ConfigFor<NT>;
+    constexpr int bytes = Stages * C::template kStageBytes<NT>;
+    static_assert(bytes <= 99 * 1024, "a tile stages fit one SM shared memory");
+    static_assert(C::kGroups * C::kPairs * C::kWarpRows * 16 * sizeof(float) <= bytes,
+                  "the partial sums reuse the stage buffers");
+    configure_cuda_device_once([] {
+        return cudaFuncSetAttribute(q4k_small_t_group_tile_kernel<NT, Stages, __nv_bfloat16>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    });
+    q4k_small_t_group_tile_kernel<NT, Stages, __nv_bfloat16>
+        <<<static_cast<unsigned>(total_blocks), C::kThreads, bytes, stream>>>(params, xq, xs, k, t);
+}
+
+template <int NT>
+void launch_group_planned(const Q4kSmallTGroupTileParams<__nv_bfloat16>& params,
+                          const std::int8_t* xq, const float2* xs, int k, int t,
+                          int total_blocks, int stages, cudaStream_t stream) {
+    if constexpr (NT >= 8) {
+        launch_group_tile<NT, 2>(params, xq, xs, k, t, total_blocks, stream);
+    } else if (stages == 2) {
+        launch_group_tile<NT, 2>(params, xq, xs, k, t, total_blocks, stream);
+    } else {
+        launch_group_tile<NT, 3>(params, xq, xs, k, t, total_blocks, stream);
     }
 }
 
@@ -543,9 +622,10 @@ bool ggml_q4k_small_t_supported(std::int32_t n, std::int32_t k, std::int32_t t) 
     return t <= 16 || (n % ConfigFor<4>::kRows == 0 && n % ConfigFor<8>::kRows == 0);
 }
 
-void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
-                             std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+template <typename Out>
+void ggml_q4k_small_t_launch_impl(const std::uint8_t* w, const __nv_bfloat16* x, Out* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
+                                  WorkspaceArena& workspace, cudaStream_t stream) {
     if (!ggml_q4k_small_t_supported(n, k, t)) {
         throw std::invalid_argument("ggml Q4_K small-T linear: unsupported shape");
     }
@@ -557,10 +637,155 @@ void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv
     q4k_small_t_quantize_kernel<<<(groups + kQuantThreads - 1) / kQuantThreads, kQuantThreads, 0,
                                   stream>>>(x, groups, xq, xs);
     switch (tile_columns(t)) {
-    case 1: launch_planned<1>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
-    case 2: launch_planned<2>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
-    case 4: launch_planned<4>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
-    default: launch_planned<8>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    case 1: launch_planned<1, Out>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    case 2: launch_planned<2, Out>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    case 4: launch_planned<4, Out>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    default: launch_planned<8, Out>(w, xq, xs, out, n, k, t, residual, workspace, stream); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_q4k_small_t_launch(const std::uint8_t* w, const __nv_bfloat16* x, __nv_bfloat16* out,
+                             std::int32_t n, std::int32_t k, std::int32_t t, bool residual,
+                             WorkspaceArena& workspace, cudaStream_t stream) {
+    ggml_q4k_small_t_launch_impl(w, x, out, n, k, t, residual, workspace, stream);
+}
+
+void ggml_q4k_small_t_launch_fp32(const std::uint8_t* w, const __nv_bfloat16* x, float* out,
+                                  std::int32_t n, std::int32_t k, std::int32_t t,
+                                  WorkspaceArena& workspace, cudaStream_t stream) {
+    ggml_q4k_small_t_launch_impl(w, x, out, n, k, t, false, workspace, stream);
+}
+
+bool ggml_q4k_small_t_group_supported(const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count,
+                                      std::int32_t k, std::int32_t t) {
+    if (entries == nullptr || count <= 0 || k <= 0 || t < 2 || t > kGgmlQ4kSmallTMaxTokens) {
+        return false;
+    }
+    for (std::int32_t i = 0; i < count; ++i) {
+        const Weight* weight = entries[i].weight;
+        if (weight == nullptr || entries[i].out == nullptr || weight->qtype != QType::GGML_Q4_K ||
+            weight->k != k || weight->qdata == nullptr ||
+            !ggml_q4k_small_t_supported(weight->n, k, t)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t ggml_q4k_small_t_group_workspace_bytes(const GgmlQ4kSmallTGroupEntry* entries,
+                                                   std::int32_t count, std::int32_t k,
+                                                   std::int32_t t) {
+    if (!ggml_q4k_small_t_group_supported(entries, count, k, t)) {
+        throw std::invalid_argument("ggml Q4_K small-T group: unsupported group");
+    }
+    // One shared activation quantisation plus every entry's K-split sums, which stay live until
+    // the combined tile kernel has finished and the per-entry reductions run.
+    const auto align256 = [](std::size_t v) { return (v + 255) / 256 * 256; };
+    std::size_t capacity = align256(static_cast<std::size_t>(t) * k) +
+                           align256(static_cast<std::size_t>(t) * (k / 32) * sizeof(float2));
+    for (std::int32_t i = 0; i < count; ++i) {
+        const int splits = splits_for(entries[i].weight->n, k, t);
+        if (splits > 1) {
+            capacity += align256(static_cast<std::size_t>(splits) * t * entries[i].weight->n *
+                                 sizeof(float));
+        }
+    }
+    return capacity + static_cast<std::size_t>(count + 2) * 256;
+}
+
+void ggml_q4k_small_t_group_launch(const __nv_bfloat16* x,
+                                   const GgmlQ4kSmallTGroupEntry* entries, std::int32_t count,
+                                   std::int32_t k, std::int32_t t, WorkspaceArena& workspace,
+                                   cudaStream_t stream) {
+    if (x == nullptr || !ggml_q4k_small_t_group_supported(entries, count, k, t)) {
+        throw std::invalid_argument("ggml Q4_K small-T group: unsupported group");
+    }
+    auto scope = workspace.scope();
+    auto* xq   = static_cast<std::int8_t*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(t) * k, 256).data);
+    auto* xs = static_cast<float2*>(
+        workspace.alloc_bytes(static_cast<std::size_t>(t) * (k / 32) * sizeof(float2), 256).data);
+    const int groups = t * (k / 32);
+    q4k_small_t_quantize_kernel<<<(groups + kQuantThreads - 1) / kQuantThreads, kQuantThreads, 0,
+                                  stream>>>(x, groups, xq, xs);
+    const int columns = tile_columns(t);
+    TilePlan plans[4];
+    bool flat_ok = count <= 4;
+    int stages = 0;
+    for (std::int32_t i = 0; i < count; ++i) {
+        const int n = entries[i].weight->n;
+        switch (columns) {
+        case 1: plans[i] = tile_plan<1>(n, k); break;
+        case 2: plans[i] = tile_plan<2>(n, k); break;
+        case 4: plans[i] = tile_plan<4>(n, k); break;
+        default: plans[i] = tile_plan<8>(n, k); break;
+        }
+        if (i == 0) stages = plans[i].stages;
+        else if (plans[i].stages != stages) flat_ok = false;
+    }
+    if (flat_ok) {
+        Q4kSmallTGroupTileParams<__nv_bfloat16> params{};
+        params.count = count;
+        int total_blocks = 0;
+        for (std::int32_t i = 0; i < count; ++i) {
+            const int n = entries[i].weight->n;
+            const int splits = plans[i].splits;
+            const int tiles = n / (columns <= 2 ? ConfigFor<2>::kRows
+                                                : (columns <= 4 ? ConfigFor<4>::kRows
+                                                                : ConfigFor<8>::kRows));
+            params.w[i]      = static_cast<const std::uint8_t*>(entries[i].weight->qdata);
+            params.out[i]    = entries[i].out;
+            params.n[i]      = n;
+            params.splits[i] = splits;
+            params.offsets[i] = total_blocks;
+            params.sums[i]   = splits > 1
+                                   ? static_cast<float*>(workspace
+                                                             .alloc_bytes(static_cast<std::size_t>(splits) * t *
+                                                                              n * sizeof(float),
+                                                                          256)
+                                                             .data)
+                                   : nullptr;
+            total_blocks += tiles * splits;
+        }
+        params.offsets[count] = total_blocks;
+        switch (columns) {
+        case 1: launch_group_planned<1>(params, xq, xs, k, t, total_blocks, stages, stream); break;
+        case 2: launch_group_planned<2>(params, xq, xs, k, t, total_blocks, stages, stream); break;
+        case 4: launch_group_planned<4>(params, xq, xs, k, t, total_blocks, stages, stream); break;
+        default: launch_group_planned<8>(params, xq, xs, k, t, total_blocks, stages, stream); break;
+        }
+        for (std::int32_t i = 0; i < count; ++i) {
+            if (plans[i].splits > 1) {
+                q4k_small_t_reduce_kernel<__nv_bfloat16>
+                    <<<(params.n[i] * t + 255) / 256, 256, 0, stream>>>(
+                        params.sums[i], params.out[i], params.n[i], t, plans[i].splits, false);
+            }
+        }
+    } else {
+        for (std::int32_t i = 0; i < count; ++i) {
+            auto entry_scope = workspace.scope();
+            const Weight& weight = *entries[i].weight;
+            const auto* wdata    = static_cast<const std::uint8_t*>(weight.qdata);
+            switch (columns) {
+            case 1:
+                launch_planned<1, __nv_bfloat16>(wdata, xq, xs, entries[i].out, weight.n, k, t,
+                                                 false, workspace, stream);
+                break;
+            case 2:
+                launch_planned<2, __nv_bfloat16>(wdata, xq, xs, entries[i].out, weight.n, k, t,
+                                                 false, workspace, stream);
+                break;
+            case 4:
+                launch_planned<4, __nv_bfloat16>(wdata, xq, xs, entries[i].out, weight.n, k, t,
+                                                 false, workspace, stream);
+                break;
+            default:
+                launch_planned<8, __nv_bfloat16>(wdata, xq, xs, entries[i].out, weight.n, k, t,
+                                                 false, workspace, stream);
+                break;
+            }
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }
