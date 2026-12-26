@@ -6,13 +6,18 @@
 # nvidia-smi lists it elsewhere, so the indices for --devices must be read from a CUDA-level
 # enumeration rather than assumed.
 #
-# device.cu is compiled in directly rather than linked from the core. It only includes core/device.h
-# and standard headers, so this costs a single translation unit and keeps the probe around 1 MB
+# device.cu is compiled in directly rather than linked from the core, with cuda_build_target.cpp, the
+# only other core source it needs. That costs two translation units and keeps the probe around 1 MB
 # instead of the ~500 MB a core link would produce -- which matters because this binary gets
 # uploaded to rented hardware to be run there.
 add_executable(ninfer-multi-gpu-probe
   multi_gpu_probe.cu
+  ${CMAKE_SOURCE_DIR}/src/core/cuda_build_target.cpp
   ${CMAKE_SOURCE_DIR}/src/core/device.cu)
+# The definitions src/core/CMakeLists.txt sets do not reach this directory. PTX is always 1 here:
+# the probe sets CUDA_ARCHITECTURES without "-real", whatever NINFER_CUDA_PTX says.
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/core/device.cu PROPERTIES COMPILE_DEFINITIONS
+  "NINFER_BUILD_COMPUTE_CAPABILITY=${CMAKE_CUDA_ARCHITECTURES};NINFER_BUILD_PTX=1")
 target_include_directories(ninfer-multi-gpu-probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
 set_target_properties(ninfer-multi-gpu-probe PROPERTIES
   CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"

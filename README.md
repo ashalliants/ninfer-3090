@@ -125,7 +125,7 @@ Use the name in both commands above.
 |---|---|---|
 | **A coding assistant** (start here) | `qwen38-27b` | Reads images, long context |
 | Quick answers for a few people | `qwen36-35b-a3b` | Reads images, two to three requests at once by default |
-| Meta's 30B model | `glimmer15` | RTX 3090. Reads images in releases after v0.28.0 |
+| Meta's 30B model | `glimmer15` | RTX 3090. Reads images from v0.28.1 |
 | The biggest model a 3090 can run | `nemochonk` | Preview, text only. Needs 64 GB of RAM and an NVMe drive |
 | A 512-expert model | `qwen38-flash-next` | Preview. Needs 64 GB of RAM and an NVMe drive |
 

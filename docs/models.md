@@ -24,7 +24,7 @@ not supported or never run.
 | Qwen3.6-27B | `qwen36-27b` | 16 GiB | ✓ | — | ✓ | run `ninfer-serve` directly |
 
 Flash-Next's and NemoChonk's files belong on an NVMe drive, and both want 64 GB of RAM.
-Glimmer's images need a release after v0.28.0.
+Glimmer's images need v0.28.1 or newer.
 
 ## Models
 
