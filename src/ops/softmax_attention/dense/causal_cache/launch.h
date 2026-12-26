@@ -177,6 +177,17 @@ void causal_attention_prompt_i8_fa2_batch_attention_launch(
     float scale, const PagedKVBatchLayerView& cache, CausalAttentionExecutionEnvelope envelope,
     WorkspaceArena& workspace, std::int32_t multiprocessor_count, Tensor& out, cudaStream_t stream);
 
+// D128 k8i4 ([128,32,2], Muse Glimmer 1.5) wide-prompt (W > 256) FA2 prompt route: one unsplit
+// 128-row CTA per query head, in-kernel inverse Hadamard on the output, no split workspace.
+void causal_attention_prompt_k8i4_d128_attention_launch(
+    const Tensor& q, const Tensor& positions, float scale, const PagedKVLayerView& cache,
+    std::int32_t sliding_window, Tensor& out, cudaStream_t stream);
+
+void causal_attention_prompt_k8i4_d128_batch_attention_launch(
+    const Tensor& q, const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+    float scale, const PagedKVBatchLayerView& cache, std::int32_t sliding_window, Tensor& out,
+    cudaStream_t stream);
+
 void causal_attention_prompt_fp8_launch(const Tensor& q, const Tensor& k, const Tensor& v,
                                         const Tensor& positions, const Tensor& valid_columns,
                                         const Tensor& table_rows, float scale,
