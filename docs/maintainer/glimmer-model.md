@@ -78,6 +78,21 @@ work as they do for Qwen.
   6,144-token context, where both fit.
 - Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
   context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
+- **Tuned BF16 vision shapes (2026-12-25).** The tower's linears are BF16 matrices at hidden 1536,
+  MLP 8960, merger 4096x6144, 4096x4096 and projector 6656x4096; they had no shape table and ran
+  the generic 32x64 BF16 cp.async tile, at ~10 TFLOP/s on one RTX 3060 (90% of encode). New tables
+  in `shapes/glimmer_vision.cu` dispatch the Qwen3.5-vision-style TMA tiles (converted to cp.async
+  MMA on sm_8x): small grids <= 128 tokens keep the generic sliced-K route, 129..256 uses 64x32,
+  257..512 64x64, 513..1024 64x128 (3 stages), and wider grids 128x128 / 3 stages / 1 block per SM.
+  `NINFER_VISION_BF16` selects the large-grid tier for A/B (`a` 64x128 2 stages 2 blocks/SM;
+  default `b` 128x128 3 stages; `c` 64x128 3 stages; `g` generic fallback). On 2 x RTX 3060 12 GB
+  (k8i4, overlay) an 896x504 image (2,304 patches, 735 prompt tokens) takes an **957 -> 382 ms**
+  nsys vision phase (`bf16_a16_mma` 855 -> 278 ms); request prompt time 1,845 -> 1,266 ms, total
+  1.87 -> 1.29 s. The H2D staging copies (3,558 MB, 283.6 ms, ~12.6 GB/s) now overlap the 382 ms
+  compute, so the encode is near the PCIe floor; the remaining non-GEMM time is attention 32 ms,
+  add_bias 24 ms, gelu 13 ms, layernorm/rope/residual ~22 ms, merger and gaps. Greedy output is
+  byte-identical between the tuned and generic routes on 896x504 and on an odd-grid 713x513 image
+  (609 prompt tokens); `tools/vision_smoke.py --random-sizes` passes.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).
 

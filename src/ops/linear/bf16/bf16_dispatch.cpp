@@ -32,6 +32,14 @@ constexpr std::array kShapes{
     ShapeEntry{1152, 4304, select_bf16_n1152_k4304},
     ShapeEntry{4608, 4608, select_bf16_n4608_k4608},
     ShapeEntry{2560, 4608, select_bf16_n2560_k4608},
+    // Muse Glimmer 1.5 BF16 vision tower (hidden 1536, MLP 8960, merger/projector 6144/4096/6656).
+    ShapeEntry{1536, 1536, select_bf16_vision_n1536_k1536},
+    ShapeEntry{4608, 1536, select_bf16_vision_n4608_k1536},
+    ShapeEntry{8960, 1536, select_bf16_vision_n8960_k1536},
+    ShapeEntry{1536, 8960, select_bf16_vision_n1536_k8960},
+    ShapeEntry{4096, 6144, select_bf16_vision_n4096_k6144},
+    ShapeEntry{4096, 4096, select_bf16_vision_n4096_k4096},
+    ShapeEntry{6656, 4096, select_bf16_vision_n6656_k4096},
     ShapeEntry{256, 5120, select_bf16_n256_k5120},
     // NemoChonk (shapes/nemochonk_ladder.cuh).
     ShapeEntry{18528, 3072, select_bf16_n18528_k3072},
@@ -63,8 +71,16 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
     throw std::invalid_argument("bf16 linear: unsupported shape (no tuned table, and K is not a multiple of 8)");
 }
 
+bool glimmer_vision_shape(std::int32_t n, std::int32_t k) {
+    return (n == 1536 && (k == 1536 || k == 8960)) || (n == 4608 && k == 1536) ||
+           (n == 8960 && k == 1536) || (n == 4096 && (k == 4096 || k == 6144)) ||
+           (n == 6656 && k == 4096);
+}
+
 Bf16Launch select_bf16_columnwise(std::int32_t n, std::int32_t k) {
     if (n == 96 && k == 2560) return select_bf16_n96_k2560_columns();
+    // The vision tower's tuned A16 tables keep their untuned one-column GEMV form.
+    if (glimmer_vision_shape(n, k)) return select_bf16_generic_columns(n, k);
     for (const auto& entry : kShapes) {
         if (entry.n == n && entry.k == k) return nullptr; // a tuned table without a columns form
     }

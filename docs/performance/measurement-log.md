@@ -181,6 +181,12 @@ slower with vision on: the same three 1,024-token answers decoded at 162-197 tok
 Vision takes no context at one lane and 1,024 tokens of the shared pool at two and four (41,984 and 38,912 tokens
 left); without drafting it takes 1,024 of 134,144. The tower's matrices run on the untuned BF16 route, so encode time has not been optimised.
 
+**2026-12-25, tuned BF16 vision shape tables** (`shapes/glimmer_vision.cu`, 2 x RTX 3060 12 GB, overlay k8i4,
+896x504 image / 2,304 patches / 735 prompt tokens, nsys): vision phase 957 -> 382 ms, `bf16_a16_mma` 855 ->
+278 ms; the 3,558 MB H2D staging copies (283.6 ms) now overlap the compute; request prompt 1,845 -> 1,266 ms,
+total 1.87 -> 1.29 s. Greedy outputs byte-identical to the generic route on 896x504 and odd-grid 713x513.
+See [Glimmer vision tower](../maintainer/glimmer-model.md#vision-tower).
+
 ## RTX 3090 (`sm_86`): Muse Glimmer 1.5, tree verification for DFlash2 (2026-12-21)
 
 A greedy DFlash2 round now verifies a tree instead of a chain. The drafter scores 16 candidates at
