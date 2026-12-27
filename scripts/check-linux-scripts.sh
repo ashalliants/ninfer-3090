@@ -867,8 +867,8 @@ run_v100_fn NINFER_PREFIX_CACHE=off || v100_fail 'NINFER_PREFIX_CACHE=off did no
 ! grep -q -- '--context-store' "$tmp/v100.args" || v100_fail 'NINFER_PREFIX_CACHE=off still passed a store'
 [[ ! -e "$v100_home/.cache/ninfer/context-store" ]] || v100_fail 'NINFER_PREFIX_CACHE=off still created the store'
 
-# run-v100.sh serves Qwen4-35B-A3B with the FP16 tensor-core route in the server's
-# environment, and Flash-Next's context store under ~/.cache/ninfer; the stub records that variable too.
+# run-v100.sh serves Qwen4-35B-A3B with Flash-Next's context store under ~/.cache/ninfer. The FP16 tensor
+# cores are the server's own default, so the launcher leaves their switch alone; the stub records it.
 mkdir -p -- "$tmp/q4-v100"
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$NINFER_TEST_ARGS"\nprintf "%%s\\n" "${NINFER_SM70_TENSOR_CORES:-unset}" > "$NINFER_TEST_WHO"\n' \
   > "$tmp/q4-v100/ninfer-serve"
@@ -878,7 +878,7 @@ run_v100_q4() {
     NINFER_MODEL_DIR="$tmp" NINFER_SERVER="$tmp/q4-v100/ninfer-serve" "$@" "$root/run-v100.sh" qwen4-35b-a3b
 }
 run_v100_q4 >/dev/null 2>&1 || v100_fail 'Qwen4-35B-A3B did not start'
-[[ "$(cat -- "$tmp/v100.who")" == 1 ]] || v100_fail 'Qwen4-35B-A3B did not turn on NINFER_SM70_TENSOR_CORES'
+[[ "$(cat -- "$tmp/v100.who")" == unset ]] || v100_fail 'Qwen4-35B-A3B set NINFER_SM70_TENSOR_CORES, which the server decides'
 [[ "$(v100_arg_pair --context-store)" == "$v100_home/.cache/ninfer/context-store/qwen4-35b-a3b" ]] ||
   v100_fail 'Qwen4-35B-A3B did not pass the default --context-store'
 [[ -z "$(run_v100_q4 NINFER_PRINT_SETTINGS=on 2>/dev/null)" ]] || v100_fail 'printed more than the settings'

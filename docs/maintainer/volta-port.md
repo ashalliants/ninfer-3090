@@ -1003,19 +1003,19 @@ throttling, A B B A, every answer correct:
 Decode did not change beyond the spread of accepted drafts. Flash-Next's prefill is unchanged (900-938 tok/s at 8K
 on both builds).
 
-#### Flash-Next: the tensor-core route (`NINFER_SM70_TENSOR_CORES=1`)
+#### Flash-Next: the tensor-core route
 
 Qwen3.8-Flash-Next's prefill linears are BF16 (hyper-connection, PLE, router, indexer, MTP
 drafter) and GGML (attention and GDN projections, shared expert), and on sm_70 both run emulated
-Ampere MMA (BF16 `mma`, int8 `mma` / `dp4a` over a Q8_1 activation cast). With
-`NINFER_SM70_TENSOR_CORES=1` in the server's environment, every such linear of at least 64 tokens
+Ampere MMA (BF16 `mma`, int8 `mma` / `dp4a` over a Q8_1 activation cast). In an sm_70 build
+(`NINFER_SM70_TENSOR_CORES=0` turns it off), every such linear of at least 64 tokens
 on a weight of at most 33M elements goes through `ops/linear/common/sm70_tensor_core.h` instead:
 the weight row converted to FP16 under its own power of two (exact for BF16; one FP16 rounding of
 code x scale for GGML), the token's BF16 activations converted exactly under theirs, cuBLAS
 `cublasGemmEx` FP16 x FP16 -> FP32 on HMMA, and both powers of two undone before the BF16 output
 rounding (plus the residual for LinearAdd). Like the dense route above it drops the integer
 route's activation cast, so it is more accurate per op, not less (relative L2 against FP64 over the
-BF16 activations, `ninfer_linear_ggml_test` with the variable set, which then holds the wide calls
+BF16 activations, `ninfer_linear_ggml_test`, which holds the wide calls
 to that oracle):
 
 | | GGML linears (every format and shape, T=300) | BF16 linear (HC down shape) |
@@ -1023,9 +1023,9 @@ to that oracle):
 | default route | 3.8e-3 from the Q8_1 cast alone, before its BF16 rounding | 1.66e-3 |
 | tensor-core route | 1.67e-3 (the BF16 output rounding) | 1.66e-3 |
 
-It is not bit-identical (FP32 summation order, and no cast), so the server keeps it off unless the
-variable is set; `scripts/run-v100.sh` sets it for Flash-Next (`NINFER_SM70_TENSOR_CORES=0` there
-turns it off). Measured on
+It is not bit-identical (FP32 summation order, and no cast). It was opt-in, set by
+`scripts/run-v100.sh` for Flash-Next and Qwen4-35B-A3B only, until it became the sm_70 default for
+every model. Measured on
 the 3,935-token prompt: 6.62 -> 6.16 s (594 -> 639 tok/s, ABAB); the compute stream's kernel time
 drops ~490 ms, and the rest is absorbed by waits on the expert stream (the 3.3 GB/s link) and the
 0.82 s n-gram volume read the first call makes before the device starts. Model-level checks (no
@@ -1034,7 +1034,7 @@ with one planted fact each) scores 24/24 both ways; greedy 128-token replies to 
 diverge after a median ~300 characters into equivalent text, as any reordering does. Decode is
 untouched (its calls are narrower than 64 tokens) except that the MTP drafter's catch-up over a
 prompt of 64+ tokens takes the route, so its drafts (never the accepted tokens) can differ. 
-The same variable moves prompt attention onto the tensor cores: the QSA wide route (one CTA per
+The same switch moves prompt attention onto the tensor cores: the QSA wide route (one CTA per
 column and KV head, the unsplit prefill form) runs `ops/qsa/attention_wide_hmma.cu` instead of
 `attention_wide.cu`, written in native `mma.sync.m8n8k4` fragments where the original's m16n8k16 is
 emulated on sm_70. QK takes the INT8 key codes widened exactly with the per-group scales in FP32 as
@@ -1110,7 +1110,7 @@ request (encode and prefill, thinking off):
 
 The 27B stores its vision blocks' linears as group-quantized Q4/Q5/Q6 (qkv 3456x1152, fc1
 4304x1152, attention out 1152x1152, fc2 1152x4304), and those calls of hundreds to thousands of
-patches ran the emulated BF16 `mma.sync` tile GEMMs. With `NINFER_SM70_TENSOR_CORES=1`, an A16 call
+patches ran the emulated BF16 `mma.sync` tile GEMMs. On the tensor-core route, an A16 call
 of 64+ tokens on a Q4/Q5/Q6/Q8 weight of at most 8M elements decodes the weight once per call to
 per-row power-of-two FP16 (`ops/linear/common/rowsplit_tensor_core_sm70.cu`) and takes the same
 cuBLAS FP16 route as BF16 (FP32 accumulation, per-token power-of-two activations). Products stay
@@ -1133,8 +1133,8 @@ Image prompt time (encode and prefill), measured on top of the FP16 vision atten
 
 Flash-Next's vision tower against its FP64 oracle (`ninfer_qwen4_exp_vision_real_test`) has
 normwise error 2.4-7.1e-2 across six images, against 2.7-7.6e-2 before. It is lower on five of the
-six, all at the test's BF16-storage estimate. `ninfer_linear_q{4,5,6,8}_a16_tensor_cores_test`
-reruns the Q format conformance tests with the variable set.
+six, all at the test's BF16-storage estimate. `ninfer_linear_q{4,5,6,8}_a16_emulated_test`
+reruns the Q format conformance tests with the route off.
 
 ### The routed experts' wide gate/up
 

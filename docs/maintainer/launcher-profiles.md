@@ -534,7 +534,7 @@ keeps the cache on the card.
 ## The V100
 
 An sm_70 build tunes for the Tesla V100-PCIE-32GB. `run-v100.sh` adds only what is the host's: the address, the on-disk
-context store, the memory-lock limit and the FP16 tensor-core route (`NINFER_SM70_TENSOR_CORES`). What differs from the
+context store and the memory-lock limit. What differs from the
 RTX 3090 above, each measured on the card (`volta-port.md`, `../tesla-v100.md`):
 
 | model | setting | why |

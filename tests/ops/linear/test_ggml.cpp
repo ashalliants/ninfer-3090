@@ -426,7 +426,7 @@ int run_problem(QType format, std::int32_t n, std::int32_t k, bool add, bool uni
     };
     const auto expected = oracle(w, xq, m, k, kMaxTokens, reference_residual);
     const auto emulated = emulate(format, checked_blocks, m, k, xq, reference_residual);
-    // NINFER_SM70_TENSOR_CORES=1 (sm_70): the calls sm70_tensor_core_admits takes the FP16 tensor-core
+    // sm_70, unless NINFER_SM70_TENSOR_CORES=0: the calls sm70_tensor_core_admits takes the FP16 tensor-core
     // route, which skips the Q8_1 cast, so they are held to the oracle over the BF16 activations instead
     // (same criterion), and both routes' relative L2 against it is reported. Weights above
     // kSm70TensorCoreMaxWeight keep the A8 route at every width, and its oracle.

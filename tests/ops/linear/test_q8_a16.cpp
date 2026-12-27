@@ -35,7 +35,7 @@ int q8_workspace_domain(std::int32_t n, std::int32_t k) {
     int failures = 0;
     for (auto policy : {ninfer::ops::LinearPolicy::A16Only, ninfer::ops::LinearPolicy::AllowA8,
                         ninfer::ops::LinearPolicy::AllowA4}) {
-        // (The sm_70 tensor-core route, when NINFER_SM70_TENSOR_CORES=1, stages A16 calls from the
+        // (The sm_70 tensor-core route, unless NINFER_SM70_TENSOR_CORES=0, stages A16 calls from the
         // workspace.)
         if (!ninfer::ops::detail::sm70_tensor_cores_enabled() &&
             ninfer::ops::linear_workspace_capacity_bytes(

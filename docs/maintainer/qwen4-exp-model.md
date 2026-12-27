@@ -690,7 +690,7 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   Q8_0 build at the router's 1,024-token calls showed no measurable change: 9.1K tokens took 8.7-9.6 s
   with either slice (ABBA, four runs each; its prefill is bound by streaming experts from RAM).
 - **sm_70 hyper-connection mix for prefill widths** (`hyper_connection_mix_sm70.cu`, calls of more
-  than 16 columns with `NINFER_SM70_TENSOR_CORES=1`; `NINFER_SM70_HC_MIX=0` turns it off). The
+  than 16 columns, unless `NINFER_SM70_TENSOR_CORES=0`; `NINFER_SM70_HC_MIX=0` turns it off). The
   composed route ran the norm, two Linear calls (each converting its BF16 weight and activations to
   FP16 and finishing an FP32 result in separate kernels), the gates and the collapse: about 29 ms of a
   340-token labelling request, 82 calls. Four launches replace it, each operand converted to FP16 once.

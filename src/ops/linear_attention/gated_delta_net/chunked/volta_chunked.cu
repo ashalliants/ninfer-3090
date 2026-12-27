@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/layout.h"
+#include "ops/linear/common/sm70_tensor_core.h"
 #include "ops/linear_attention/gated_delta_net/common.h"
 
 #include <cuda_bf16.h>
@@ -24,8 +25,7 @@ bool volta_chunked_enabled() noexcept {
         if (const char* v = std::getenv("NINFER_SM70_GDN_CHUNKED"); v != nullptr && *v != '\0') {
             return std::strcmp(v, "0") != 0;
         }
-        const char* tc = std::getenv("NINFER_SM70_TENSOR_CORES");
-        return tc != nullptr && std::strcmp(tc, "1") == 0;
+        return sm70_tensor_cores_enabled();
     }();
     return on;
 #else

@@ -7,7 +7,7 @@
 #include <cuda_runtime.h>
 
 namespace ninfer::ops::detail {
-// Runs the linear and returns true when the route applies (sm_70 build, NINFER_SM70_TENSOR_CORES=1,
+// Runs the linear and returns true when the route applies (sm_70 build, sm70_tensor_cores_enabled,
 // sm70_tensor_core_admits, BF16 in and out, room in `workspace`); otherwise returns false and does nothing.
 bool bf16_tensor_core_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena* workspace,
                              cudaStream_t stream);

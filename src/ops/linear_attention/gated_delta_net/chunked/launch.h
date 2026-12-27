@@ -104,8 +104,8 @@ void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlCh
                        DeviceExecutionView execution, GdnHeadMap map = GdnHeadMap::Blocked);
 int value_tile(int value_heads, int multiprocessor_count);
 
-// Native Volta FP16 WMMA chunked GDN (kBt = 64): active on sm_70 when NINFER_SM70_GDN_CHUNKED=1
-// (or NINFER_SM70_TENSOR_CORES=1 unless NINFER_SM70_GDN_CHUNKED=0).
+// Native Volta FP16 WMMA chunked GDN (kBt = 64): active on sm_70 with the tensor cores
+// (sm70_tensor_cores_enabled); NINFER_SM70_GDN_CHUNKED=0 or =1 sets it alone.
 bool volta_chunked_enabled() noexcept;
 std::size_t volta_chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
                                           std::int32_t tokens);
