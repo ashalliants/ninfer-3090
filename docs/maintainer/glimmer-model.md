@@ -114,7 +114,7 @@ which spreads a row's outliers over its groups of 32. The attention output is ro
 the merge of the split routes, and inside the prompt kernel. Since 2026-12-30 chunks wider than 256 tokens run
 `prompt_k8i4_d128.cuh`: queries rounded to INT8 by groups of 64, INT8 QK, INT4 values unpacked in registers for FP16 PV, no split
 and no workspace. Its quality matches the BF16 kernel's on this cache, and it is 19% faster at 79K tokens
-([measurements](../performance/measurement-log.md#muse-glimmer-15-an-int8-attention-kernel-for-k8i4-prompts-rtx-3090-2026-12-30)). The V100 keeps its flash route. On this model
+([measurements](../performance/measurement-log.md#muse-glimmer-15-an-int8-attention-kernel-for-k8i4-prompts-rtx-3090-2026-12-30)). The V100 keeps its own routes. On this model
 (RTX 3090, 2026-12-23, 18,423 tokens of four texts, decode window 8, KL divergence from the BF16
 cache):
 

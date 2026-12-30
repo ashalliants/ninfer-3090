@@ -26,7 +26,8 @@ performance page, supersede earlier ones, and comparisons with other engines are
 With the `k8i4` cache, prompt chunks wider than 256 tokens expanded the keys and values to 16-bit floats and ran the BF16
 attention kernel. They now run a kernel written for this cache, by [dnllln](https://github.com/dnllln) in
 [#886](https://github.com/ashalliants/ninfer-3090/pull/886): it multiplies INT8 queries by the cache's INT8 keys, unpacks the
-INT4 values in registers, and undoes their rotation on the output. Narrower calls, decode and draft trees are unchanged.
+INT4 values in registers, and undoes their rotation on the output. Narrower calls, decode and draft trees are unchanged, and so
+is the V100.
 
 Setup as in the entry below, whose build is "before". No thermal slowdown sampled in these runs.
 

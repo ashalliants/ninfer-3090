@@ -61,6 +61,16 @@ bool d128_profile(AttentionHeadGeometry geometry) {
            geometry.kv_heads == 2;
 }
 
+#if defined(NINFER_SM8X_COMPAT)
+// Whether a call runs the k8i4 prompt kernel: the append entry, the cached entry and the launch shape all ask here.
+// Not on a card whose prompt kernels avoid mma.sync (the V100, flash route enabled or not): it is emulated there.
+bool takes_k8i4_prompt(AttentionHeadGeometry geometry, KvCacheStorage storage, std::int32_t width,
+                       std::int32_t batch_size) {
+    return !kCardProfile.causal_attention_fp16_flash && d128_profile(geometry) &&
+           storage == KvCacheStorage::Int8KeyInt4Value && width > 256 && batch_size == 1;
+}
+#endif
+
 void require_causal_geometry(AttentionHeadGeometry geometry, const char* op) {
     const bool d256 =
         geometry.head_dim == kHeadDim && ((geometry.query_heads == 24 && geometry.kv_heads == 4) ||
@@ -922,7 +932,7 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
             static_cast<std::uint32_t>(detail::CausalAttentionRoute::Bf16);
         constexpr std::uint32_t prompt_route =
             static_cast<std::uint32_t>(detail::CausalAttentionRoute::Prompt);
-        if (tokens > 256 && batch_size == 1) {
+        if (takes_k8i4_prompt(geometry, cache_storage, tokens, batch_size)) {
             return {.route = prompt_route | (1U << 21U), .kernel_nodes = 2U};
         }
 #else
@@ -1087,8 +1097,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     if (cache.storage == KvCacheStorage::BFloat16 ||
         (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
 #if defined(NINFER_SM8X_COMPAT)
-        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
-            width > 256 && q.ne[3] == 1) {
+        if (takes_k8i4_prompt(geometry, cache.storage, width, batch)) {
             detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows,
                                                  cache, execution.stream);
             detail::causal_attention_prompt_k8i4_d128_batch_attention_launch(
@@ -1187,8 +1196,7 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     if (cache.storage == KvCacheStorage::BFloat16 ||
         (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value)) {
 #if defined(NINFER_SM8X_COMPAT)
-        if (d128_profile(geometry) && cache.storage == KvCacheStorage::Int8KeyInt4Value &&
-            q.ne[2] > 256) {
+        if (takes_k8i4_prompt(geometry, cache.storage, q.ne[2], 1)) {
             detail::causal_attention_prompt_k8i4_d128_attention_launch(
                 q, positions, scale, cache, window.keys, out, execution.stream);
             return;

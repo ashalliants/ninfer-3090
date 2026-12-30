@@ -29,6 +29,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sigmoid_mul.h"
@@ -1342,7 +1343,7 @@ int run_k8i4_cases() {
         const auto shape = ops::causal_softmax_attention_launch_shape(
             kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
             width, execution());
-        const bool fa2                   = width > 256;
+        const bool fa2 = width > 256 && !kCardProfile.causal_attention_fp16_flash;
         const std::uint32_t want_route   = (fa2 ? 2U : 3U) | (1U << 21U);
         const std::uint32_t want_nodes   = fa2 ? 2U : 3U;
         if (bf16_ws != k8i4_ws || shape.route != want_route || shape.kernel_nodes != want_nodes) {
