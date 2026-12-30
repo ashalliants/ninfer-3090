@@ -62,8 +62,13 @@ class ConfigTest(unittest.TestCase):
                 text = BASE.replace("id: one", f"id: {job_id}")
                 with self.assertRaisesRegex(ConfigError, "id may hold only"):
                     load_config(self.write(text.format(runs_dir=root / "runs"), root))
-            text = BASE.replace("id: one", "id: qwen3.8-27b_x")
-            load_config(self.write(text.format(runs_dir=root / "runs"), root))
+            for job_id in ("NUL", "con.txt", "Com1"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                with self.assertRaisesRegex(ConfigError, "Windows reserves"):
+                    load_config(self.write(text.format(runs_dir=root / "runs"), root))
+            for job_id in ("qwen3.8-27b_x", "console", "nul-1"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                load_config(self.write(text.format(runs_dir=root / "runs"), root))
 
     def test_job_ids_differ_by_more_than_case(self):
         job = {"backend": "evalscope", "dataset": "gsm8k"}

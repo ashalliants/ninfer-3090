@@ -179,6 +179,9 @@ class JobConfig:
             raise ConfigError(
                 f"{where}.id may hold only letters, digits, '_', '-' and single dots between them"
             )
+        # Windows takes these names for devices, with or without an extension.
+        if re.fullmatch(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", data["id"], re.IGNORECASE):
+            raise ConfigError(f"{where}.id is a name Windows reserves: {data['id']}")
         target = data.get("target")
         if target is not None and (not isinstance(target, str) or not target.strip()):
             raise ConfigError(f"{where}.target must be a non-empty string when present")
