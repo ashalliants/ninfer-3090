@@ -406,6 +406,13 @@ void json_and_tools_share_a_turn() {
     const Reply called = accepts(request, kThink + call("get_weather", parameter("city", "Rome")), "a call beside JSON");
     expect(called.calls.size() == 1 && called.content.empty(), "the call is returned");
     refuses(request, kUser + "Sunny.", "text beside JSON");
+    // Updates are published as content, so one before the answer would leave the client content that is not JSON.
+    const std::string update = " to=commentary<|message|>Looking.<|eom|><|start|>assistant";
+    refuses(request, update + kUser + R"({"ok": true})", "an update before JSON beside tools");
+    request.choice.parallel = false;
+    refuses(request, update + kUser + R"({"ok": true})", "an update before JSON beside single calls");
+    accepts(request, kThink + kUser + R"({"ok": true})", "JSON beside single calls");
+    refuses(request, call("get_wether", ""), "an undeclared tool beside JSON");
     request.choice.mode = ToolChoiceMode::None;
     refuses(request, call("get_weather", parameter("city", "Rome")), "a call with tool_choice none");
     request.choice     = {};

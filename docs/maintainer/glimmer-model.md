@@ -547,14 +547,16 @@ single matcher follows the reasoning, the headers and the answer, and a speculat
   | Request | Then |
   | --- | --- |
   | JSON, grammar, choice or regex | one `to=user` message holding the constrained answer |
-  | the same with JSON, tools active | that answer, or calls |
+  | the same with JSON, tools active | that answer, or calls; no `to=commentary` update, which would be published in `content` beside the JSON |
   | required or named tool | calls |
   | strict tools, or `parallel_tool_calls: false`, with `auto` | a free `to=user` answer, or calls; `to=commentary` updates may come first |
 
 - **Calls** are one `<atem:invoke>` per message, as the template asks. A strict tool's arguments follow its schema
   through XGrammar's `glimmer_xml` format: strings raw, everything else JSON, in declaration order.
 - **A continued answer** is constrained from the start of its text; it cannot be continued with a required call.
-- The server's default "basic" tool protection stays free generation, with calls checked after parsing.
+- The server's default "basic" tool protection stays free generation, with calls checked after parsing. Beside a JSON
+  answer there is no free form: one grammar has to tell the answer from a call, so calls follow the declared shape
+  (`tool_grammar.cpp` does the same for the Qwen format).
 - A constrained row verifies the drafter's chain, not a [tree](dflash.md#tree-verification).
 
 `ninfer_glimmer_constraints_test` covers this through the Frontend, on the host.

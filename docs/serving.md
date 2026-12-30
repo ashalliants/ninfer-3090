@@ -1732,6 +1732,8 @@ Constrained requests run with `--spec dspark` and with several lanes (`--max-con
 **Muse Glimmer 1.5** serves every mode above, also beside tools. Its reasoning stays free text and the constraint
 covers the answer. Constrained tool calls work as described [below](#tool-constraints), except that ordinary
 `auto` calls are generated freely and checked afterwards; the server's default basic protection does not apply.
+Beside a JSON constraint, a reply is the JSON or tool calls in the declared shape, as on the other models, so `content`
+is always the JSON alone: the model cannot write an update to the user first.
 
 **NemoChonk** (Mistral 5) refuses output constraints and constrained tool calls with HTTP 400.
 

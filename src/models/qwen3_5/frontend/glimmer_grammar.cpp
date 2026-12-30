@@ -93,7 +93,8 @@ xgrammar::Grammar answer_grammar(const xgrammar::Grammar& body) {
 }
 
 // Reasoning, then calls; or, when no call is required, the answer: the constrained `body`, or free text, before
-// which (and before calls) the model may also write updates to the user.
+// which (and before calls) the model may also write updates to the user. Not beside `body`: updates are published as
+// content, which must stay the constrained answer alone.
 xgrammar::Grammar tool_grammar(const Contract& tools, const std::optional<OutputConstraint>& body) {
     xgrammar::GrammarBuilder builder;
     Frame frame(builder);
