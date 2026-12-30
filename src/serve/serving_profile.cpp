@@ -305,8 +305,8 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
     const std::string spec    = given.value_or("spec", a.dflash2 ? "dflash2" : "none");
     const bool dflash2        = spec == "dflash2";
     const std::uint32_t lanes = lanes_or(given, 1U);
-    // DFlash2's graphs and buffers grow with the lanes: from five, 24 GB holds them only beside
-    // smaller chunks.
+    // Smaller chunks from five lanes date from when the memory plan over-reserved DFlash2's graphs
+    // (docs/performance/measurement-log.md, 2026-12-30); wider ones have not been measured since.
     const bool many = dflash2 && lanes >= 5;
     s.set("max-concurrency", 1U);
     // k8i4 takes 0.4 of BF16's bytes a token, for a small loss (docs/maintainer/glimmer-model.md).
@@ -323,8 +323,8 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
         s.set("adaptive-draft-tokens", lanes >= 3 ? 0U : 7U);
         if (lanes == 1) { s.set("ngram-draft-tokens", 15U); }
     }
-    // The pool would otherwise fill the card and spill into system RAM under WSL and Windows. The
-    // graphs of five or more drafting lanes leave too little for that margin.
+    // The pool would otherwise fill the card and spill into system RAM under WSL and Windows. Five
+    // or more drafting lanes keep the default margin beside what their graph reserve leaves.
     if (!many) { s.set("vram-headroom-mib", 1024U); }
     if (a.vision && !given.dropped.contains("vision")) {
         s.set("vision");

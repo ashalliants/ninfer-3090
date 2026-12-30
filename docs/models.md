@@ -118,7 +118,7 @@ scripts/run.sh glimmer15                   # scripts\run.bat glimmer15
 
 That decodes 3.3x faster than without the drafter: 162.5 tok/s over eight chats and 253.1 on code
 (measured with the `bf16` cache). It is this command, which fits the context to the card:
-593,920 tokens on a Windows desktop with 2 GB of the card in use.
+772,096 tokens on a Windows desktop with 2 GB of the card in use.
 
 ```
 ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 1048576 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \

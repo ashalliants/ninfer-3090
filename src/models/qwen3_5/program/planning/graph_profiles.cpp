@@ -372,6 +372,17 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
     return profiles;
 }
 
+std::size_t measured_dflash_graph_allowance(SpeculativeBackend backend, bool moe,
+                                            std::size_t per_class_bytes, std::size_t classes,
+                                            bool adapted) noexcept {
+    if (!kMeasuredDflash2Graphs || backend != SpeculativeBackend::DFlash2 || moe) {
+        return per_class_bytes;
+    }
+    constexpr std::size_t kMiB = 1024U * 1024U;
+    const std::size_t captured = adapted ? 2U * classes : classes;
+    return std::min(per_class_bytes, (512U + 16U * captured) * kMiB);
+}
+
 execution::MtpCausalAttentionEnvelopes mtp_causal_attention_envelopes(std::uint32_t max_frontier,
                                                                       std::uint32_t k,
                                                                       std::uint32_t capacity) {

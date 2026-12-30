@@ -505,15 +505,14 @@ shares. With DFlash2 the lanes change the speculation:
 | 5+ | `--draft-tokens 7 --adaptive-draft-tokens 0` | off | `--prefill-chunk 1024`, `--fit-context 16384` |
 
 `NINFER_NGRAM`, `NINFER_DRAFT_TOKENS` and `NINFER_PREFILL_CHUNK` override each column. Seven drafts beat
-15/7 from three lanes (a batch's verify costs its column count). From five lanes DFlash2's per-lane
-graphs no longer fit beside 4,096-token chunks on a 24 GB card; eight lanes start at 32,768 tokens of
-pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)). The 1 GiB of headroom (not from five drafting lanes, whose graphs leave too little) keeps the KV pool from filling the card:
+15/7 from three lanes (a batch's verify costs its column count). The smaller chunks from five lanes
+date from when the plan over-reserved DFlash2's graphs; wider ones have not been re-tried since. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20)). The 1 GiB of headroom (not from five drafting lanes) keeps the KV pool from filling the card:
 with the default 256 MiB the fit sized a BF16 pool without drafting to 168,960 tokens, past the driver's per-process budget under
 WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
 prefill in 4,096-token chunks, for speed. On native Windows with 2 GB of the card in use,
-one request starts at 593,920 tokens with DFlash2 and the full 1,048,576 without; with DFlash2 two share 262,144, four 155,648
-and eight 32,768
-([measurements](../performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)). The
+one request starts at 772,096 tokens with DFlash2 and the full 1,048,576 without; with DFlash2 two share 698,368, four 591,872
+and eight 722,944 (their prefill chunks are smaller)
+([measurements](../performance/measurement-log.md#dflash2-graph-memory-several-times-the-context-with-several-lanes-rtx-3090-2026-12-30)). The
 engine's tree verification (`--draft-tree auto`, its default) applies to every lane count with no
 launcher flag. The
 measurements are in [the Glimmer notes](glimmer-model.md#performance).
