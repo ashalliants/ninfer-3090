@@ -72,7 +72,7 @@ The longest context measured, and the system RAM to have. Try your own combinati
 | **Qwen3.8-27B** | **262,144**; 188,416 on a Windows desktop | 262,144 | 8 GiB cache by default; you can lower it |
 | **Qwen4-35B-A3B** | 32,768 tested | **1,048,576** | 32 GB on the 3090; 64 GB on the V100 (32 GiB is pinned) |
 | Qwen3.6-35B-A3B | 262,144; 212,992 on a Windows desktop | 65,536 tested | 8 GiB cache by default; you can lower it |
-| Muse Glimmer 1.5 30B | **593,920** on a Windows desktop; 1,048,576 without drafting | — | nothing special |
+| Muse Glimmer 1.5 30B | **772,096** on a Windows desktop; 1,048,576 without drafting | — | nothing special |
 | Inkling-2-Mini 26B | 137,216; 262,144 with low-bit KV | 262,144 | 8 GiB cache by default |
 | Qwen3.8-Flash-Next, 2-bit | 32,768 by default | 262,144 | **64 GB** (about 40 GiB free) and an NVMe drive |
 | NemoChonk-Nano-95B | 32,768 for each of 4 requests | — | **64 GB** (about 50 GiB free) and an NVMe drive |

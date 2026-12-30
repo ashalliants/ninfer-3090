@@ -21,6 +21,56 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## DFlash2 graph memory: several times the context with several lanes (RTX 3090, 2026-12-30)
+
+DFlash2 replays its rounds from recorded CUDA graphs, and the memory plan sets room aside for them before it sizes the
+context. It charged up to 192 MiB for every graph class of every lane, to cover driver storage the classes in fact share.
+The plan now charges 16 MiB a class and 512 MiB once, or the old figure where that is lower.
+
+What the graphs really take, as this process's own device memory (DXGI) before and after every capture:
+
+| Setup | Reserved before | Used |
+|---|---:|---:|
+| Qwen3.8-27B, one lane, 16K / 172K context | 704 / 928 MiB | 64 / 78 MiB |
+| Two lanes, 16K / 131K | 1,408 / 1,856 | 128 / 154 |
+| Four lanes, 16K | 2,576 | 194 |
+| Muse Glimmer 1.5, one lane 32K / two lanes 131K | 1,288 / 3,256 | 124 / 252 |
+
+A class costs 6 to 10 MiB at any context, batch and KV format, and requests on one to four lanes added nothing afterwards.
+
+The largest context `--fit-context` starts with, native Windows 11 with 1.3 to 1.6 GiB held by the desktop, tuned DFlash2 flags, no
+Vision, no Host tier:
+
+| Setup | Before | Now |
+|---|---:|---:|
+| Qwen3.8-27B, `rk4v4`, one lane | 209,920 | **222,208** |
+| two lanes, shared | 140,288 | **194,560** |
+| three lanes, shared | 78,848 | **173,056** |
+| four lanes, shared | 32,768 | **150,528** |
+
+With the launcher's own settings (`--profile tuned`, Vision and Host tier on):
+
+| Setup | Before | Now |
+|---|---:|---:|
+| Muse Glimmer 1.5, one lane | 593,920 | **772,096** |
+| two lanes, shared | 262,144 | **698,368** |
+| four lanes, shared | 155,648 | **591,872** |
+| eight lanes, shared (1,024-token prefill chunks) | 32,768 | **722,944** |
+| Qwen3.8-27B, one lane | 188,416 | 188,416 (the profile's ceiling on Windows) |
+| two lanes, shared | 173,056 | 188,416 (the same ceiling) |
+
+- **Speed holds:** one 27B lane at its largest context decoded short chats at 82.8 tok/s against 83.2 (ABBA, five prompts
+  of 300 tokens a start). Glimmer with one lane was the same (88, and 2,528 tok/s on a 63,204-token prompt). Eight Glimmer lanes
+  gave 206 tok/s in all against 211 (ABBA, 16 chats a start, first tokens included), and the same 2,160 to 2,190 tok/s on a
+  27,440-token prompt.
+- **Why 512 MiB stays:** `cudaMemGetInfo` also moves when Windows cuts the process's video-memory budget. That happened
+  during some captures (463 MiB, at a different graph each time) and first looked like a graph cost. Separately, one lane decoded
+  3-5% slower with 385 to 425 MiB of the card free than with 466 MiB or more. A first version that kept 256 MiB ran into that.
+- **Nothing spilled:** with that tighter first version, prompts filled about 90% of the pool on one, two and four 27B lanes and
+  two Glimmer lanes. Shared GPU memory did not move.
+- **Unchanged:** MTP (86 MiB reserved a lane, about 8 used), MoE models, DFlash and the Tesla V100, which were not measured this way
+  or have little to gain.
+
 ## Muse Glimmer 1.5: images encode in 40% less time (RTX 3090, 2026-12-30)
 
 The vision tower's matrices had no tuned kernels and ran the general route's 32x64 tile. They now have their own table,
@@ -2998,7 +3048,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](../tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](../tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **1,048,576** plain, **593,920** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.90k tok/s** at 4.5K and 3.02k at 16K (3.09k at 4.1K, 2.98k at 15K and 2.43k at 79K with DFlash2; `k8i4` KV), cuBLAS int8 with rotated weights and activations | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **1,048,576** plain, **772,096** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.90k tok/s** at 4.5K and 3.02k at 16K (3.09k at 4.1K, 2.98k at 15K and 2.43k at 79K with DFlash2; `k8i4` KV), cuBLAS int8 with rotated weights and activations | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,

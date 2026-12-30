@@ -1565,6 +1565,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                 "MTP copy graph allowance");
             }
         } else {
+            std::size_t class_count    = 0;
             const auto class_allowance = [&](const SpeculativeRoundShape& shape,
                                              std::uint32_t batch_size) {
                 const std::uint32_t verify_drafts = shape.verify_drafts;
@@ -1594,6 +1595,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         return (final_visible <= 4096 ? 64ULL : 192ULL) * kMiB;
                     },
                     "DFlash graph allowance");
+                class_count += topology_classes(profiles);
                 return with_adapted(base, topology_classes(profiles));
             };
             // Each round family captures its own executables. Forward retains the draft's
@@ -1609,6 +1611,24 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "DFlash exact-b graph allowance");
                 }
             }
+#ifdef NINFER_SM8X_COMPAT
+            // DFlash2 on a dense model, measured on the RTX 3090 (2026-12-30,
+            // docs/performance/measurement-log.md) as this process's own device memory around every
+            // capture: a class costs 6 to 10 MiB with its share of the finish graphs, whatever its
+            // context, width, batch or KV format, and the driver storage the classes share about
+            // 2 MiB a family, so the per-class figures above count that storage many times over.
+            // Each class is charged about twice its cost. The 512 MiB once for the Program covers
+            // the shared storage and what Windows takes back near a full card: its budget for this
+            // process fell by 463 MiB during some captures, and one lane decoded 3-5% slower with
+            // under about 450 MiB of the card free. Other cards, MoE models and DFlash have not
+            // been measured this way.
+            if (impl->speculative_backend == SpeculativeBackend::DFlash2 &&
+                !std::holds_alternative<MoeConfig>(impl->parameters->model.config().text.ffn)) {
+                const std::size_t measured =
+                    with_adapted((512ULL + 16ULL * class_count) * kMiB, class_count);
+                impl->graph_allowance_bytes = std::min(impl->graph_allowance_bytes, measured);
+            }
+#endif
         }
     }
 

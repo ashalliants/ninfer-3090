@@ -99,7 +99,7 @@ BF16 cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back to the exact ca
 | Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **162.5 tok/s** (32% of drafts accepted, 4.16 tokens a round) |
 | Code: an ISO 8601 parser with tests, 1,536 tokens | | **253.1 tok/s** (252.5 in a second pass) |
 | Prefill, served (`k8i4` KV, native Windows, 2026-12-30) | 2.90k tok/s at 4.5K tokens, **3.02k** at 16K | **3.09k** at 4.1K, 2.98k at 15K, 2.43k at 79K |
-| Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | **1,048,576 tokens** | **593,920 tokens** |
+| Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | **1,048,576 tokens** | **772,096 tokens** |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
 most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
@@ -168,7 +168,7 @@ sources. Converting the same sources again gives the same bytes apart from the a
 
 ## Limits
 
-- On a 24 GB card, DFlash2 with eight requests at once leaves 32,768 tokens of context for all of them.
+- Requests running at once share one context: 722,944 tokens for eight with DFlash2 on a 24 GB card.
 - The launcher's `k8i4` KV cache is slightly lossy; `--kv-dtype bf16` is exact.
 - Images, not video: send frames as images. An image takes up to 4,096 tokens. One CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
 

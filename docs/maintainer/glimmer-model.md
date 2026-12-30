@@ -248,7 +248,7 @@ verification (`--draft-tree auto`, the default; [DFlash notes](dflash.md#tree-ve
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **253.1 tok/s** (252.5): see below |
 | Prose: a 300-word explanation, effort `low` | | 197.9 tok/s (197.8), 817 tokens |
 | Prefill, served (`--prefill-chunk 4096`, `k8i4` KV, Windows, 2026-12-30) | 2.90k tok/s at 4.5K, 3.02k at 16K | 3.09k tok/s at 4.1K, 2.98k at 15K, 2.43k at 79K |
-| Context, launcher defaults (`k8i4` KV, Windows, 2026-12-30) | 1,048,576 tokens | 593,920 tokens |
+| Context, launcher defaults (`k8i4` KV, Windows, 2026-12-30) | 1,048,576 tokens | 772,096 tokens |
 
 Tree verification, against `--draft-tree off` in the same A B B A session (the chain's figures first):
 chat 146.0 / 145.2 -> 162.5 / 162.3 tok/s (3.66 -> 4.16 tokens a round), code 227.7 / 225.5 -> 253.1 /
@@ -382,10 +382,10 @@ launchers (`NINFER_CONCURRENCY=N`), sampled at temperature 1.0 on an LRU-with-te
 - At three or more lanes 7 drafts beat 15/7 (4 lanes: 424-437 against 363-424 tok/s): a batch's verify
   costs its column count, and 4 x 8 columns cost less than 4 x 16 while acceptance falls little.
   N-gram copies stay on at one lane only, as for the 27B.
-- DFlash2's graphs and per-lane buffers grow with the lanes. On a 24 GB card 5 lanes fit beside
-  4,096-token prefill chunks, 6 need 2,048, and 8 fit only with 1,024 and a 16,384-token fit floor
-  (18,432 tokens of pool). The launchers switch to 1,024 from 5 lanes.
-- The pool is one context shared by every lane, so the fitted context (155,648 tokens at 4 lanes with
+- The launchers use 1,024-token prefill chunks from 5 lanes. That was needed while the memory plan
+  over-reserved DFlash2's graphs; since 2026-12-30 it charges what they take, and wider chunks have
+  not been re-tried at those lane counts.
+- The pool is one context shared by every lane, so the fitted context (591,872 tokens at 4 lanes with
   DFlash2 and `k8i4`) is the sum of the live requests' KV.
 - Batched graphs needed the attention input's split to be a kernel (`ggml_attn_input_split.cu`):
   graph updates cannot retarget the 2D strided copies that did it before.
