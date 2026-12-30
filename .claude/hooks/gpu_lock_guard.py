@@ -31,8 +31,9 @@ HOW_TO_PASS = (
 GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer_\w*(bench(es)?|tests?)|nsys|ncu)", re.I)
 SCRIPT = re.compile(r"\.(ps1|py|sh|bat|cmd)$", re.I)
 LAUNCHER = re.compile(r"(^|[\\/])run\.(bat|sh)$", re.I)   # starts the server through a variable
-# A Python script that starts one: it names the program file and starts processes.
-PYTHON_STARTS = re.compile(r"(ninfer-serve|ninfer-perplexity|ninfer_bench(es)?|ninfer_tests)[\w-]*\.exe", re.I)
+# A Python script that starts one: it can start processes, and it or its arguments name the program.
+PYTHON_STARTS = re.compile(r"\b(ninfer-serve|ninfer-perplexity|ninfer_bench(es)?|ninfer_tests)\b", re.I)
+PYTHON_SPAWNS = re.compile(r"\bsubprocess\b|\bos\.(system|popen|spawn\w*|exec\w*|startfile)\b")
 # What takes the lock in a Python script, comments aside. Where in it the lock is held is not worked out.
 PYTHON_LOCKS = re.compile(r"Invoke-WithGpuLock\b|Enter-GpuLock\b|\bopen\b.*ninfer-gpu\.lock|ninfer-gpu\.lock.*\bopen\b", re.I | re.S)
 FUNCTION = re.compile(r"(?:^|(?<=[\n;]))\s*(?:function\s+([\w:-]+)\s*(?:\([^)]*\))?|(\w+)\s*\(\))\s*\{", re.I)
@@ -154,6 +155,8 @@ def program_and_rest(segment):
             for i, token in enumerate(tokens[:-1]):
                 if PROGRAM_OPTION.match(token):
                     return base_name(tokens[i + 1]), tokens[i + 1:]
+                if SCRIPT.search(token):
+                    break                                 # what follows is the script's to use
                 if token.lower().endswith(".exe") and GPU_PROGRAM.fullmatch(base_name(token)):
                     return base_name(token), tokens[i:]   # whatever the options before it mean
         elif wrapped and tokens[0].lower() in VALUE_OPTIONS:
@@ -170,7 +173,7 @@ def runs_gpu_tests(tokens):
     return not re.search(r"(^|\s)(-N|--show-only\S*)(\s|$)|-L\s*\^?cpu|build-host", text)
 
 
-def script_uses_gpu(path, cwd):
+def script_uses_gpu(path, cwd, arguments=""):
     if LAUNCHER.search(path):
         return True
     if re.search(r"(^|[\\/])(run-tests|test-run-bat|test-package-release-imports)\.ps1$", path, re.I):
@@ -184,8 +187,10 @@ def script_uses_gpu(path, cwd):
     code = SCRIPT_COMMENT.sub("", text)
     if path.lower().endswith(".py"):
         # The usage text counts for what it starts (the program may be an argument), but not for the lock.
-        return bool(PYTHON_STARTS.search(text)) and "subprocess" in code and not PYTHON_LOCKS.search(code)
+        return bool(PYTHON_STARTS.search(text + arguments) and PYTHON_SPAWNS.search(code)) and not PYTHON_LOCKS.search(code)
     text = code
+    if re.search(PYTHON_STARTS.pattern + r"\.exe", arguments, re.I) and not re.search(r"Invoke-WithGpuLock\b|Enter-GpuLock\b", code, re.I):
+        return True        # given the program to run
     # A function that starts a GPU program is one itself: what matters is where it is called.
     starters, at = set(), 0
     while match := FUNCTION.search(text, at):
@@ -227,7 +232,7 @@ def needs_lock(command, cwd=".", scripts=True, starters=()):
             return "ctest"
         if GPU_PROGRAM.fullmatch(name) or name in starters or re.sub(r"^\$\{?|\}$", "", name) in variables and name[0] == "$":
             return name
-        if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd):
+        if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd, " ".join([""] + tokens[1:])):
             return tokens[0]
     return UNREADABLE if scripts and not closed and not (locked or hidden) and GPU_NAME.search(command) else None
 

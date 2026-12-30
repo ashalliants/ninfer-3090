@@ -120,11 +120,31 @@ class GuardTest(unittest.TestCase):
                 ("run.ps1", "$x = 1\n& build\\ninfer_bench.exe m\n", True),
                 ("build.ps1", "cmake --build b --target ninfer-serve\n", False),
                 ("test_ab.py", start, True),
+                ("doc.py", '"""usage: --arm a=/path/to/ninfer-serve"""\nimport subprocess\n', True),
+                ("reads.py", "print('ninfer-serve notes')\n", False),
             ):
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(text)
                 self.assertEqual(needs_lock(f"python {name}", d) is not None, blocked, name)
                 self.assertEqual(needs_lock(f"pwsh -ExecutionPolicy Bypass -File {name} -x 1", d) is not None, blocked, name)
+
+    def test_script_arguments(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in (("runs.py", "import subprocess, sys\nsubprocess.run(sys.argv[1:])\n"), ("reads.py", "import sys\n"),
+                               ("locks.py", "import subprocess\nX = ['pwsh', '-c', 'Invoke-WithGpuLock { }']\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            for arguments in ("--arm a=b/ninfer-serve.exe", "--arm a=b/ninfer-serve", "--arm 'a=b/ninfer-serve.exe;add=--spec mtp'",
+                              "b/ninfer_bench.exe"):
+                self.assertIsNotNone(needs_lock(f"python runs.py {arguments}", d), arguments)
+                self.assertIsNone(needs_lock(f"python reads.py {arguments}", d), arguments)
+                self.assertIsNone(needs_lock(f"python locks.py {arguments}", d), arguments)
+            self.assertIsNone(needs_lock("python runs.py git status", d))
+            for name, text in (("ab.ps1", "& $args[0]\n"), ("held.ps1", "Invoke-WithGpuLock { & $args[0] }\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+            self.assertIsNotNone(needs_lock("pwsh -File ab.ps1 b/ninfer-serve.exe", d))
+            self.assertIsNone(needs_lock("pwsh -File held.ps1 b/ninfer-serve.exe", d))
 
 
 if __name__ == "__main__":
