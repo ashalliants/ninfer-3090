@@ -58,7 +58,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 FIXTURES = REPO / "tests" / "fixtures"
 OPTIONS_FILE = HERE / "basalt_options.json"
-SLOW_TESTS = "softmax_attention|kv_materialize"  # AGENTS.md: the very slow op tests
+SLOW_TESTS = "softmax_attention|kv_materialize"  # docs/maintainer/shared-gpu.md: the slowest op tests
 KINDS = ("identity", "quality", "speed", "serving")
 TOOLS = ("engine-bench", "chat-decode")
 # A speed variant "wins" when its paired median is at least +1% and three quarters of its pairs are

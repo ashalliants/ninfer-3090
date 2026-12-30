@@ -16,8 +16,7 @@ or very nearly shipped a broken archive.
    release-branch commit reports `<VERSION>+<commit>`; the tag lands on the merge commit, so that
    suffix is expected there, but a build from `master` before the bump would report the previous
    release. Check `ninfer-serve --version` against the archive name in the smoke test.
-   - Windows: the VS 2022 BuildTools environment and an existing Ninja tree (see `AGENTS.md`,
-     "Windows build environment"). Turn `NINFER_BUILD_BENCHMARKS` on: the archive ships
+   - Windows: the VS 2022 BuildTools environment and an existing Ninja tree (see `docs/maintainer/windows-dev-machine.md`). Turn `NINFER_BUILD_BENCHMARKS` on: the archive ships
      `ninfer_bench.exe`. Build only `ninfer ninfer-serve ninfer_bench`.
    - Linux: under WSL, from a **fresh** `git archive` of the commit, targets `ninfer ninfer-serve
      ninfer_bench`, `-DCMAKE_CUDA_ARCHITECTURES=86`, `-DBUILD_TESTING=OFF` (the release only needs the

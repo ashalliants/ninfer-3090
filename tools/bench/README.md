@@ -242,7 +242,7 @@ Flash-Next prefill, the 27B), the ledger's checks (every option off against mast
 `--partial-ram-residency` start, the default expert state, a real-server smoke and soak, the
 community preset, the converter suites, the IQ3 packs, the launchers from a path with spaces and
 `(x86)`, with `package-release.ps1` on Windows), and last the rest of the GPU suite without the slow
-tests (`softmax_attention|kv_materialize`, AGENTS.md).
+tests (`softmax_attention|kv_materialize`, `docs/maintainer/shared-gpu.md`).
 
 **What an A/B compares besides speed.** For an identity option each Flash-Next A/B run prints, for
 each of its two jobs, an FNV hash of the greedy ids and, with MTP, the job's MTP rounds, plain steps,

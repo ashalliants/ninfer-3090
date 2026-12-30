@@ -57,6 +57,9 @@ other references own narrower contracts:
 |---|---|
 | [Engine architecture](maintainer/engine-architecture.md) | model/config/weight ownership, loading-to-execution flow, requests, scheduling, transactions and graphs |
 | [Build system](maintainer/build-system.md) | CMake targets, explicit source ownership, CUDA compilation boundaries, presets and developer configuration |
+| [Windows development machine](maintainer/windows-dev-machine.md) | the compiler environment, worktree build trees, ccache and profilers on the maintainer's machine |
+| [Sharing the RTX 3090](maintainer/shared-gpu.md) | the GPU lock, slow tests and VRAM spill |
+| [Publishing speed figures](maintainer/publishing-speed-figures.md) | where each speed figure appears and how to report it |
 | [Artifact container](maintainer/artifact-container.md) | v3 directory, objects, logical bindings, Uses, resources and file framing/sharding |
 | [Numeric formats](maintainer/tensor-formats.md) | represented values, codes/scales, conversion arithmetic and numerical interpretation |
 | [Storage layouts](maintainer/storage-layouts.md) | packing, plane offsets, padding, encoded sizes and view addressing |

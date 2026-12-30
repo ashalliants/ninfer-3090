@@ -184,7 +184,7 @@ try {
     if ($missing.Count -gt 0) { throw "CUDA 12.8 toolkit at $CudaRoot is incomplete; missing: $($missing -join ', ')" }
     $env:CUDA_PATH = $CudaRoot
     $env:CUDA_PATH_V12_8 = $CudaRoot
-    if (-not (Find-VcVars)) { throw 'VS 2022 Build Tools are not installed (see AGENTS.md, Windows build environment).' }
+    if (-not (Find-VcVars)) { throw 'VS 2022 Build Tools are not installed (see docs/maintainer/windows-dev-machine.md).' }
     foreach ($tool in 'cmake', 'ninja', 'git') {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool is not on PATH (open a new shell after installing it)" }
     }

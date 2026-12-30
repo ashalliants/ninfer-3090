@@ -155,7 +155,7 @@ The `--graft` flag points to the `.bin`; ninfer finds the `.json` beside it.
 
 ## Building ninfer
 
-See the Windows build section of `AGENTS.md` (use the existing `build-ninja` tree under the VS 2022
+See `docs/maintainer/windows-dev-machine.md` (use the existing `build-ninja` tree under the VS 2022
 BuildTools environment), or `scripts/build.ps1` / `scripts/build.sh`.
 
 ---

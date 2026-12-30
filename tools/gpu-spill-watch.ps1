@@ -1,5 +1,5 @@
 <#
-Warns when a GPU process has spilled out of VRAM into system RAM (CLAUDE.md, "VRAM spill").
+Warns when a GPU process has spilled out of VRAM into system RAM (docs/maintainer/shared-gpu.md).
 
 On Windows the NVIDIA driver's "CUDA - Sysmem Fallback Policy" lets an allocation that does not fit
 the card land in system RAM instead of failing. Nothing errors: the process keeps running, a few
@@ -63,7 +63,7 @@ function Update-SpillReport {
 function Format-Spill($s) {
   "GPU SPILL: pid $($s.Id) ($($s.Name)) has $($s.SharedMiB) MiB in system RAM beside $($s.DedicatedMiB) MiB on the card " +
   "($($s.CardUsedMiB)/$($s.CardTotalMiB) MiB used). It runs several times slower and its timings are invalid: " +
-  "run fewer programs at once, or a smaller context or batch (CLAUDE.md, 'VRAM spill')."
+  "run fewer programs at once, or a smaller context or batch (docs/maintainer/shared-gpu.md)."
 }
 
 # One reading of this machine: nvidia-smi for the card, the GPU Process Memory counters per process.
