@@ -303,7 +303,12 @@ resident（含 Materializing）请求共享前缀，且该 resident 已计划、
 已计划的点和当前最佳来源都至少深 1024 token，且 resident 的进度不比该来源落后超过这一数值，Engine 让 resident 在分叉处
 增加一个 SharedPrefix 捕获（`Program::add_shared_capture`，向下取整到 KV 页，因此不复制尾页，相近位置分叉的
 兄弟通常共用一个点），等待规则同上。两个请求都确实需要该点，因此按复用需求参与回收比较。lossy prefill、正在分层
-执行的 chunk，以及没有该接口的 Program 不增加捕获，请求照常自行计算。
+执行的 chunk，以及没有该接口的 Program 不增加捕获，请求照常自行计算。任一方禁用 Engine 自动共享写入
+（`allow_engine_automatic_shared_prefixes = false`，即客户端自行决定缓存写入）时也不增加；已计划的点仍可等待。
+
+等待不依赖接纳检查轮到该请求：有 prompt 开始 prefill 或有新请求到达时，Engine 将队列前 32 个请求与正在 prefill 的 prompt
+比较（`offer_prefills_to_queue`），按同样规则决定是否等待，不要求等待者有空闲 lane 或放得下。接纳每个周期只尝试一次，
+而一个周期包含一个完整 prefill chunk；队首若需多步回收，会占用期间的全部尝试，其后的兄弟轮到检查时共享部分已读完且没有检查点。
 
 等待请求引用同一个 Native 检查点，并携带本次兼容的输入恢复点与有限锚点。等待不分配新 State/KV，
 不占 lane 或后续执行许可，但会延长已有资源的生命周期。目录被替换后，等待引用仍维持完整性；

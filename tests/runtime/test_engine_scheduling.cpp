@@ -3942,6 +3942,66 @@ void test_a_sibling_that_comes_too_late_prefills_for_itself() {
             "a prefix the first request had passed was captured\n" + rig.dump());
 }
 
+// Request 5 heads the queue and needs many reclaim steps, one per worker cycle, so admission does not
+// reach request 2 behind it while request 1 reads their document. Request 2 waits for it all the same.
+void check_sibling_behind_a_slow_head(bool arrives_late) {
+    Rig rig({.chunk = 1024, .lanes = 3, .context_cache = true});
+    rig.hold_at([&](const Event& e) {
+        return e.kind == Event::Kind::Prefill && e.request == (arrives_late ? 1U : 9U);
+    });
+    // From the first unit after request 1's bind on, so that only request 5 needs them.
+    rig.program().before_unit = [&rig, armed = false, gate = rig.program().before_unit](const Event& e) mutable {
+        if (!armed && !rig.events_of(1, Event::Kind::Bind).empty()) {
+            armed = true;
+            rig.program().set_admission_reclaim_steps(40);
+        }
+        gate(e);
+    };
+    std::vector<Result> results;
+    if (!arrives_late) {
+        results.push_back(rig.run(9, 100, 200));
+        require(rig.wait_held(), "the resident never started its prefill\n" + rig.dump());
+    }
+    results.push_back(rig.run_prompt(document_request(1), 4));
+    if (arrives_late) {
+        require(rig.wait_held(), "the first sibling never started its prefill\n" + rig.dump());
+    }
+    results.push_back(rig.run(5, 100, 4));
+    results.push_back(rig.run_prompt(document_request(2), 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a request did not finish\n" + rig.dump());
+    }
+    const PrefillTally tally = prefill_tally(rig);
+    require(tally.total.at(1) == 6000 && tally.total.at(2) == 6000 - kDocumentPage,
+            "the queued sibling prefilled the document again\n" + rig.dump());
+}
+
+void test_a_queued_sibling_behind_a_slow_head_shares() { check_sibling_behind_a_slow_head(false); }
+
+void test_a_sibling_arriving_behind_a_slow_head_shares() { check_sibling_behind_a_slow_head(true); }
+
+void test_explicit_cache_mode_gets_no_added_capture() {
+    // A client that makes every cache write decision gets no checkpoint it did not ask for,
+    // whichever of the two siblings it is.
+    for (const std::uint64_t explicit_id : {1ULL, 2ULL}) {
+        Rig rig({.chunk = 1024, .lanes = 2, .context_cache = true});
+        rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+        const auto prompt = [&](std::uint64_t id) {
+            auto out           = document_request(id);
+            out.explicit_cache = id == explicit_id;
+            return out;
+        };
+        auto first = rig.run_prompt(prompt(1), 4);
+        require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+        auto second = rig.run_prompt(prompt(2), 4);
+        rig.release();
+        require(finished(first) && finished(second), "a request did not finish\n" + rig.dump());
+        require(rig.count(Event::Kind::Capture) == 0 && prefill_tally(rig).total.at(2) == 6000,
+                "a capture was added in explicit cache mode\n" + rig.dump());
+    }
+}
+
 void test_a_sibling_wait_outlasts_a_slow_rotation() {
     // Two unrelated long prompts take turns with the first request, so the document takes longer
     // than predicted. The wait goes on, because the first request keeps advancing.
@@ -4152,6 +4212,10 @@ int main(int argc, char** argv) {
     run("a short common part is not captured", test_a_short_common_part_is_not_captured);
     run("a sibling that comes too late prefills for itself",
         test_a_sibling_that_comes_too_late_prefills_for_itself);
+    run("a queued sibling behind a slow head shares", test_a_queued_sibling_behind_a_slow_head_shares);
+    run("a sibling arriving behind a slow head shares",
+        test_a_sibling_arriving_behind_a_slow_head_shares);
+    run("explicit cache mode gets no added capture", test_explicit_cache_mode_gets_no_added_capture);
     run("a sibling wait outlasts a slow rotation", test_a_sibling_wait_outlasts_a_slow_rotation);
     run("a waiting sibling survives the first being cancelled",
         test_a_waiting_sibling_survives_the_first_being_cancelled);

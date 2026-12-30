@@ -89,6 +89,8 @@ struct PreparedPrompt {
     // The plan publishes its continuation but captures nothing itself, as an ordinary prompt whose
     // shared part ends at no planned boundary: only add_shared_capture can capture it.
     bool publish = false;
+    // The client makes every cache write decision (explicit cache mode).
+    bool explicit_cache = false;
 };
 
 struct LossyPlan {
@@ -155,6 +157,7 @@ public:
             summary_.publish_continuation    = true;
         }
         if (prompt.publish) { summary_.publish_continuation = true; }
+        summary_.automatic_shared_prefixes = !prompt.explicit_cache;
     }
     RequestBasePlan(std::uint64_t id, std::uint32_t prompt_tokens, std::uint32_t output_tokens) {
         id_                         = id;

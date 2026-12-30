@@ -2156,14 +2156,16 @@ int exercise_sibling_divergence(const char* artifact) {
         document += "Shelf " + std::to_string(index) + " is empty. ";
     }
     document += "The red key is on shelf 77. ";
-    const auto input = [&](std::string question) {
+    const auto input = [&](std::string question, bool automatic = true) {
         ninfer::PromptInput prompt;
         prompt.options.enable_thinking                              = false;
-        prompt.context_cache.allow_engine_automatic_shared_prefixes = false;
+        prompt.context_cache.allow_engine_automatic_shared_prefixes = automatic;
         ninfer::ChatMessage user;
         user.role = ninfer::ChatRole::User;
+        // Another document for the requests in explicit cache mode, so none is cached yet.
         user.parts.push_back(ninfer::MessagePart{.kind  = ninfer::MessagePartKind::Text,
-                                                 .text  = document + std::move(question),
+                                                 .text  = (automatic ? "" : "Second list. ") + document +
+                                                         std::move(question),
                                                  .media = {}});
         prompt.messages.push_back(std::move(user));
         return prompt;
@@ -2190,6 +2192,14 @@ int exercise_sibling_divergence(const char* artifact) {
     if (alone.reused_prompt_tokens != 0 ||
         alone.generated_token_ids.front() != b.generated_token_ids.front()) {
         std::cerr << "a sibling served by the shared checkpoint answered differently\n";
+        return 1;
+    }
+    // A client that makes its own cache write decisions gets no checkpoint it did not ask for.
+    request.execution.allow_prefix_reuse = true;
+    auto own_first  = engine.submit(engine.prepare(input("Which shelf has the red key?", false)), request);
+    auto own_second = engine.submit(engine.prepare(input("Name the colour of the key.", false)), request);
+    if (own_first.wait().reused_prompt_tokens != 0 || own_second.wait().reused_prompt_tokens != 0) {
+        std::cerr << "a sibling capture was added in explicit cache mode\n";
         return 1;
     }
     return 0;

@@ -3960,9 +3960,12 @@ from accepted output token IDs, including a stop token whose decoded text may be
 When requests that begin with the same text arrive together (sub-agents given one document, or several questions
 about it), the first reads the shared part and the others wait for it, then read only what differs. This is
 automatic with `--max-concurrency 2` or more, and the shared part may end anywhere, including inside a message. It applies when at
-least 1,024 tokens beyond what is already cached are shared, and only while the first request is still reading them.
+least 1,024 tokens beyond what is already cached are shared, and only while the first request is still reading them. Requests still
+waiting in the queue are included.
 The time spent waiting is in the request log's `source_wait_seconds`. Muse Glimmer 1.5 and the Qwen3.5-family models do this;
-on the others, requests share only up to a planned boundary, such as the end of the system prompt.
+on the others, requests share only up to a planned boundary, such as the end of the system prompt. So do requests whose client makes
+its own cache write decisions (OpenAI's `mode:"explicit"`, or a top-level Anthropic `cache_control`): NInfer writes nothing they did not
+ask for.
 
 ### Reusing a long message when its end changes
 

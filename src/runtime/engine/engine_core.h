@@ -391,6 +391,7 @@ public:
             pending_.push_back(request);
             last_arrival_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
+        sibling_offer_pending_.store(true, std::memory_order_release);
         request_admission_check();
         queue_cv_.notify_one();
         return Submission(*this, std::move(request), effective_budget);
@@ -2800,6 +2801,7 @@ private:
                 }
                 cumulative_stats_.last_selected_frontier_tokens =
                     control.summary.reused_prompt_tokens;
+                sibling_offer_pending_.store(true, std::memory_order_release);
                 // Generation start was published when the first binding obtained its resources.
                 start_lossy_prefill(request);
             }
@@ -3056,6 +3058,8 @@ private:
 
     // A wait must save at least this much prefill over the best source available now.
     static constexpr std::uint32_t kSiblingWaitMinimumTokens = 1024;
+    // How much of the queue is compared with the prompts being read (offer_prefills_to_queue).
+    static constexpr std::size_t kSiblingOfferDepth = 32;
 
     [[nodiscard]] bool slice_in_flight_any() const noexcept {
         return std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
@@ -3105,6 +3109,23 @@ private:
         return out;
     }
 
+    // Longest common prompt prefix of two plans, by digest bisection.
+    template <class Plan>
+    [[nodiscard]] static std::uint32_t common_prompt_prefix(const Plan& a, const Plan& b) {
+        std::uint32_t low = 0, high = std::min(a.summary().prompt_tokens, b.summary().prompt_tokens);
+        while (low < high) {
+            const auto middle = low + (high - low + 1U) / 2U;
+            const auto mine   = a.prefix_shortlist_key(middle);
+            const auto theirs = b.prefix_shortlist_key(middle);
+            if (mine && theirs && *mine == *theirs) {
+                low = middle;
+            } else {
+                high = middle - 1U;
+            }
+        }
+        return low;
+    }
+
     // Single flight for concurrent siblings: a fresh request whose prompt shares a prefix with a
     // resident request still prefilling it waits for a checkpoint of that prefix instead of
     // prefilling the same tokens on another lane. The checkpoint is one the resident planned (a
@@ -3118,7 +3139,6 @@ private:
             return false;
         }
         const auto& base   = *request->base_plan;
-        const auto prompt  = base.summary().prompt_tokens;
         std::uint32_t best = 0;
         for (const auto& choice : sources) { best = std::max(best, choice.source.reused_tokens); }
         std::optional<SiblingWait> chosen;
@@ -3128,18 +3148,7 @@ private:
             const auto cursor = sibling_cursor(*sibling);
             if (!cursor || !sibling->base_plan->summary().publish_continuation) { continue; }
             const auto& other = *sibling->base_plan;
-            // Longest common prompt prefix, by digest bisection.
-            std::uint32_t low = 0, high = std::min(prompt, other.summary().prompt_tokens);
-            while (low < high) {
-                const auto middle = low + (high - low + 1U) / 2U;
-                const auto mine   = base.prefix_shortlist_key(middle);
-                const auto theirs = other.prefix_shortlist_key(middle);
-                if (mine && theirs && *mine == *theirs) {
-                    low = middle;
-                } else {
-                    high = middle - 1U;
-                }
-            }
+            const std::uint32_t low = common_prompt_prefix(base, other);
             // Only a SharedPrefix capture can be waited for: it is exposed to every request as soon
             // as it is published, while an InputReplay or LongAnchor point belongs to its owner and
             // ResourceManager::candidates() offers it only once that owner is no longer active, which
@@ -3193,8 +3202,9 @@ private:
             // share far more than any planned capture covers. Only a resident at or past what this
             // request can already reuse, or a little short of it (siblings often resume from
             // neighbouring checkpoints of one conversation), is asked: waiting then takes about as
-            // long as prefilling would.
-            if (low > *cursor && *cursor + kSiblingWaitMinimumTokens > best &&
+            // long as prefilling would. A client that makes its own cache writes gets none added.
+            if (base.summary().automatic_shared_prefixes &&
+                other.summary().automatic_shared_prefixes && low > *cursor && *cursor + kSiblingWaitMinimumTokens >= best &&
                 low >= std::max(planned, best) + kSiblingWaitMinimumTokens &&
                 (!added || low > added->common)) {
                 if (const auto wait = wait_ns(low)) {
@@ -3214,6 +3224,46 @@ private:
         if (!request->source_wait_started) { request->source_wait_started = Clock::now(); }
         sibling_waits_.push_back(std::move(*chosen));
         return true;
+    }
+
+    // Lets queued requests wait for a prompt that is being read (await_sibling) without waiting for
+    // admission to reach them. Admission makes one attempt per cycle, a cycle runs a whole prefill
+    // chunk, and a request ahead that needs several reclaim steps takes every attempt meanwhile: a
+    // sibling behind it used to be looked at only once the shared part had been read, with no
+    // checkpoint left of it. Runs when a prompt starts and when a request arrives; needs neither a
+    // free lane nor room for the waiter. Plans the first kSiblingOfferDepth of the queue, as
+    // admission would later.
+    void offer_prefills_to_queue() {
+        std::vector<std::shared_ptr<Request>> prefilling = resident_siblings();
+        std::erase_if(prefilling, [&](const auto& resident) { return !sibling_cursor(*resident); });
+        if (prefilling.empty()) { return; }
+        std::vector<std::shared_ptr<Request>> waiting;
+        {
+            std::lock_guard lock(queue_mutex_);
+            const auto count = std::min<std::size_t>(pending_.size(), kSiblingOfferDepth);
+            waiting.assign(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(count));
+        }
+        for (const auto& request : waiting) {
+            if (request->hydrating || request->awaiting_sibling || request->sibling_wait_used ||
+                request->cancelled.load(std::memory_order_acquire) ||
+                (admission_decision_ && admission_decision_->request == request)) {
+                continue;
+            }
+            // As in admission itself, a failure here belongs to this request alone.
+            admission_subject_ = request;
+            ensure_base_plan(request);
+            // Pricing the cached sources costs more than comparing prompts, so compare first.
+            if (std::any_of(prefilling.begin(), prefilling.end(), [&](const auto& resident) {
+                    const auto cursor = sibling_cursor(*resident);
+                    return cursor && common_prompt_prefix(*request->base_plan, *resident->base_plan) >
+                                         *cursor;
+                })) {
+                (void)await_sibling(request, resources_.candidates(
+                                                 *instance_.program, *request->base_plan, UINT32_MAX,
+                                                 std::nullopt, request->id, request->publication_order));
+            }
+            admission_subject_.reset();
+        }
     }
 
     // Has a resident publish a shared checkpoint of the first `common` prompt tokens (or slightly
@@ -3453,6 +3503,10 @@ private:
 
     bool try_admit_one(bool restoring) {
         if (instance_.program->has_context_transaction()) { return false; }
+        if (!restoring && max_concurrency_ > 1 &&
+            sibling_offer_pending_.exchange(false, std::memory_order_acq_rel)) {
+            offer_prefills_to_queue();
+        }
         const auto lane = free_lane();
         if (!lane && !restoring && yield_min_remaining_ns_ != 0 && yield_long_prefill_for_head()) {
             return true;
@@ -6588,6 +6642,9 @@ private:
     };
 
     std::vector<SiblingWait> sibling_waits_;
+    // A prompt started or a request arrived since the queue was last compared with the prompts being
+    // read. Both also ask for an admission check, which is when the comparison runs.
+    std::atomic<bool> sibling_offer_pending_{false};
     std::optional<AdmissionDecision> admission_decision_;
     std::uint64_t admission_generation_ = 1;
     std::array<std::optional<CaptureDecision>, kMaximumConcurrency> capture_decisions_;

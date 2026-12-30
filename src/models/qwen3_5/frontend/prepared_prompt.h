@@ -128,6 +128,9 @@ struct PreparedContextCache {
     // only shared marker sits at the end of its own last message still reports where the shared
     // part ends. Lossy prefill uses it as M (docs/maintainer/lossy-long-prefill.md).
     std::uint32_t product_prompt_end = 0;
+    // ContextCacheHints::allow_engine_automatic_shared_prefixes: false when the client makes every
+    // cache write decision, so the Engine adds no shared capture of its own later either.
+    bool automatic_shared_prefixes = true;
     // Tools are declared but neither their end nor a leading System/Developer message could be
     // located: product_prompt_end does not cover them, so lossy prefill refuses the prompt.
     bool product_prompt_unbounded = false;

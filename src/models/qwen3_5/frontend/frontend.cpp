@@ -591,6 +591,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
     }
 
     PreparedContextCache out;
+    out.automatic_shared_prefixes = hints.allow_engine_automatic_shared_prefixes;
     if (hints.session_key) {
         if (hints.session_key->empty() || hints.session_key->size() > kPreparedSessionKeyCapacity) {
             throw std::invalid_argument("context cache session_key must contain 1 to 256 bytes");
