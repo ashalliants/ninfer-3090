@@ -2,7 +2,7 @@
   "meta": {
     "gpu": "One card, one request at a time",
     "power": "power limits and test prompts differ by model",
-    "date": "2026-10-14 to 2026-12-23",
+    "date": "2026-10-14 to 2026-12-30",
     "sources": "docs/performance.md#details-per-model"
   },
   "charts": [

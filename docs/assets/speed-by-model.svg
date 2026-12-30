@@ -76,6 +76,6 @@
   <line x1="32" y1="503.0" x2="928" y2="503.0" class="grid" stroke-width="1"/>
   <text x="32.0" y="521.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Writing code is usually faster than this: Qwen3.8-27B reaches 194.6 on the RTX 3090 and 147.0 on the V100. Ternary Bonsai ran a</text>
   <text x="32.0" y="536.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">different release and test on each card (Bonsai 2 and 2.5).</text>
-  <text x="32.0" y="557.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One card, one request at a time · power limits and test prompts differ by model · 2026-10-14 to 2026-12-23 · ours: the best clean run</text>
+  <text x="32.0" y="557.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One card, one request at a time · power limits and test prompts differ by model · 2026-10-14 to 2026-12-30 · ours: the best clean run</text>
   <text x="32.0" y="572.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">for each · all measured by us on the physical card; conditions for every bar in docs/performance.md</text>
 </svg>
