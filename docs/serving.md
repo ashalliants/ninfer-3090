@@ -3279,7 +3279,7 @@ other people: these endpoints then answer `403 admin_key_required` to anything b
 - `POST /v1/context-store/flush`
 - `POST /models/load`, `/models/unload` and `/models/sleep` ([router](#several-models-router))
 
-The admin key also works everywhere the API key does, so an operator needs only that one (type it into the
+With the launchers, set `NINFER_ADMIN_KEY`. The admin key also works everywhere the API key does, so an operator needs only that one (type it into the
 [dashboard](#dashboard) to use its Load, Sleep and Unload buttons). A gateway that flushes the context store
 must send the admin key for that call. Without `--api-key`, the rest of the server stays open and only these
 endpoints ask for a key. Like `--api-key`, it is refused in a config file and in a preset. A request that names

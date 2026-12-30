@@ -30,6 +30,7 @@ setting partial-ram-residency
 # Server
 value device-state-slots
 value api-key
+value admin-key
 value model-id
 value log-level
 value log-stats-interval-ms
