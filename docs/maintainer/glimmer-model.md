@@ -247,7 +247,7 @@ verification (`--draft-tree auto`, the default; [DFlash notes](dflash.md#tree-ve
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **253.1 tok/s** (252.5): see below |
 | Prose: a 300-word explanation, effort `low` | | 197.9 tok/s (197.8), 817 tokens |
 | Prefill, served (`--prefill-chunk 4096`, `k8i4` KV, Windows, 2026-12-30) | 2.90k tok/s at 4.5K, 3.02k at 16K | 3.09k tok/s at 4.1K, 2.98k at 15K, 2.43k at 79K |
-| Context (`--fit-context 32768`) | 134,144 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
+| Context, launcher defaults (`k8i4` KV, Windows, 2026-12-30) | 262,144 tokens | 262,144 tokens |
 
 Tree verification, against `--draft-tree off` in the same A B B A session (the chain's figures first):
 chat 146.0 / 145.2 -> 162.5 / 162.3 tok/s (3.66 -> 4.16 tokens a round), code 227.7 / 225.5 -> 253.1 /

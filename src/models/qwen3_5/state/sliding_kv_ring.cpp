@@ -241,8 +241,23 @@ void SlidingKVRing::copy_to_host(std::int32_t slot, std::byte* host, cudaStream_
     const std::int64_t frontier = frontiers_[static_cast<std::size_t>(slot)];
     if (frontier < 0) { throw std::logic_error("sliding KV ring slot has no checkpoint frontier"); }
     const auto header = static_cast<std::uint64_t>(frontier);
+    std::memset(host, 0, host_.plane_offset.front());
     std::memcpy(host, &header, sizeof(header));
-    for (const Run& run : live_runs(static_cast<std::uint32_t>(frontier))) {
+    const std::vector<Run> runs = live_runs(static_cast<std::uint32_t>(frontier));
+    // The context store writes the whole copy to disk, so the pages a short context does not fill are cleared:
+    // Host memory is reused, and they would keep another conversation's.
+    const std::uint32_t used = runs.empty() ? 0U : runs.back().host_page + runs.back().pages;
+    if (used < spec_.live_pages()) {
+        for (std::size_t plane = 0; plane < planes_.size(); ++plane) {
+            const std::size_t bytes = host_.plane_page_bytes[plane];
+            for (std::uint32_t layer = 0; layer < spec_.layers; ++layer) {
+                std::memset(host + host_.plane_offset[plane] +
+                                (static_cast<std::size_t>(layer) * spec_.live_pages() + used) * bytes,
+                            0, (spec_.live_pages() - used) * bytes);
+            }
+        }
+    }
+    for (const Run& run : runs) {
         for (std::size_t plane = 0; plane < planes_.size(); ++plane) {
             const std::size_t bytes = host_.plane_page_bytes[plane];
             CUDA_CHECK(cudaMemcpy2DAsync(host + host_.plane_offset[plane] + run.host_page * bytes,

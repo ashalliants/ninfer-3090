@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <string_view>
@@ -273,6 +274,18 @@ void test_sliding_ring(ninfer::DeviceContext& device) {
     expect_pages(2, 10, 13, "the live window survives a Host round trip");
     expect_pages(0, 8, 14, "a Host restore leaves other slots alone");
     expect(host.release(*handle), "sliding ring Host release");
+
+    // A short context over used Host memory: the pages it does not fill keep nothing of the last one.
+    const auto reused = host.allocate();
+    const auto view   = host.writable_view(*reused);
+    auto* const ring_bytes = reinterpret_cast<unsigned char*>(view.data) + layout.host.sliding_ring->offset;
+    std::memset(ring_bytes, 0x5a, layout.host.sliding_ring->bytes);
+    pool.set_frontier(0, 10);
+    pool.copy_to_host(0, view, device.stream);
+    device.synchronize();
+    expect(std::count(ring_bytes, ring_bytes + layout.host.sliding_ring->bytes, 0x5a) == 0,
+           "a short context's Host copy keeps nothing of the memory's last use");
+    expect(host.release(*reused), "sliding ring Host release");
 }
 
 void test_shared_host_capacity() {
