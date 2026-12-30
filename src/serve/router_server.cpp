@@ -5,6 +5,7 @@
 #include "serve/http_transport.h"
 #include "product/version/version.h"
 #include "serve/openai_common.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -131,8 +132,8 @@ struct EmptySelector : std::invalid_argument {
 std::string requested_model(const httplib::Request& req, std::optional<Json>& body) {
     // Whatever Content-Type the client sent: the model parses its JSON body without looking at the
     // header (parse_json_body), so a body it would accept is also read here, for the selector, the
-    // rewrite and the Responses routing alike.
-    if (!req.body.empty()) {
+    // rewrite and the Responses routing alike. One nested too deeply to rewrite is left to the model, which refuses it.
+    if (!req.body.empty() && !text::json_too_deep(req.body)) {
         try {
             Json parsed = Json::parse(req.body);
             if (parsed.is_object()) {

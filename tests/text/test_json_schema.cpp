@@ -1,3 +1,5 @@
+#include "text/json_schema.h"
+#include "text/json_input.h"
 #include "text/grammar.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -101,6 +103,26 @@ void dense_length_masks() {
     }
 }
 
+void depth_is_bounded() {
+    const auto nested = [](std::size_t depth) {
+        return std::string(depth, '[') + std::string(depth, ']');
+    };
+    check(!ninfer::text::json_too_deep(nested(256)), "ordinary nesting was refused");
+    check(ninfer::text::json_too_deep(nested(257)), "deep nesting was admitted");
+    check(!ninfer::text::json_too_deep(Json(std::string(1000, '[') + "\\\"[{").dump()),
+          "brackets inside a string counted as nesting");
+    std::string schema = "{}";
+    for (int i = 0; i < 100'000; ++i) schema = R"({"items":)" + std::move(schema) + "}";
+    try {
+        (void)ninfer::text::prepare_json_schema(schema);
+    } catch (const ninfer::RequestError& error) {
+        check(error.kind() == ninfer::RequestErrorKind::InvalidJsonSchema,
+              "a deep schema was refused for another reason");
+        return;
+    }
+    check(false, "a deep schema was admitted");
+}
+
 void contracts(ninfer::text::GrammarCompiler& compiler) {
     auto object = Constraint::json_object();
     for (const std::string text : {"{}", R"({"x":[1,true,null,{"y":"你好"}]})"})
@@ -158,6 +180,7 @@ int main(int argc, char** argv) {
                 std::cout << response.dump() << std::endl;
             }
         } else {
+            depth_is_bounded();
             contracts(compiler);
             length_boundaries(compiler);
             dense_length_masks();

@@ -3,6 +3,7 @@
 #include "models/inkling2/frontend/frontend.h"
 
 #include "media/decode/decode.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -98,6 +99,7 @@ std::uint32_t schema_mismatches(const Json& args, const Json& schema) {
 
 Json parse_object(const std::string& text, std::string_view what) {
     if (text.empty()) { return Json::object(); }
+    if (ninfer::text::json_too_deep(text)) { throw std::invalid_argument(std::string(what) + " is nested too deeply"); }
     Json value = Json::parse(text, nullptr, false);
     if (value.is_discarded() || !value.is_object()) {
         throw std::invalid_argument(std::string(what) + " must be a JSON object");
@@ -434,7 +436,8 @@ void OutputDecoder::close_tool_call(Step& step) {
         tool_json_.clear();
         return;
     }
-    const Json call    = Json::parse(tool_json_, nullptr, false);
+    // Too deep to handle is malformed, as a call that is not JSON is.
+    const Json call    = ninfer::text::json_too_deep(tool_json_) ? Json() : Json::parse(tool_json_, nullptr, false);
     const ToolDeclaration* tool = nullptr;
     if (call.is_object() && call.contains("name") && call["name"].is_string() && declared_) {
         const std::string name = call["name"].get<std::string>();

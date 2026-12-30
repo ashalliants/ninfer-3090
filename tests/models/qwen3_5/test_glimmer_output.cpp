@@ -408,10 +408,44 @@ void a_discarded_preview_leaves_no_trace() {
            "the committed call is the kept round's");
 }
 
+// A tool declaration a client sends is refused, not followed, when it nests too deeply or describes far more
+// alternatives than its text has.
+void hostile_tool_declarations_are_refused() {
+    const auto refused = [](const std::string& parameters, bool strict) {
+        const std::vector<std::string> tools{R"({"type":"function","function":{"name":"f","strict":)" +
+                                             std::string(strict ? "true" : "false") + R"(,"parameters":)" +
+                                             parameters + "}}"};
+        try {
+            (void)fi::select_tool_call_contract(fi::build_tool_call_output_contract(tools), {});
+        } catch (const ninfer::RequestError&) { return true; }
+        return false;
+    };
+    std::string deep = R"({"type":"string"})";
+    for (int i = 0; i < 20'000; ++i) deep = R"({"anyOf":[)" + deep + "]}";
+    expect(refused(R"({"type":"object","properties":{"x":)" + deep + "}}", false), "a deep declaration is refused");
+
+    const auto doubling = [](int levels) {
+        Json defs = Json::object();
+        for (int i = 0; i < levels; ++i) {
+            const Json next{{"$ref", "#/$defs/d" + std::to_string(i + 1)}};
+            defs["d" + std::to_string(i)] = {{"anyOf", Json::array({next, next})}};
+        }
+        defs["d" + std::to_string(levels)] = {{"type", "integer"}};
+        return Json{{"type", "object"},
+                    {"additionalProperties", false},
+                    {"properties", {{"x", {{"$ref", "#/$defs/d0"}}}}},
+                    {"$defs", defs}}
+            .dump();
+    };
+    expect(!refused(doubling(3), true), "a few alternatives by reference are accepted");
+    expect(refused(doubling(24), true), "alternatives that double at every reference are refused");
+}
+
 } // namespace
 
 int main() {
     try {
+        hostile_tool_declarations_are_refused();
         channels_follow_recipients();
         text_is_split_safely();
         tool_calls_are_parsed();

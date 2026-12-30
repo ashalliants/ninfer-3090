@@ -454,6 +454,9 @@ void selector_precedence() {
            "a refused selector reaches no model");
 
     // A malformed body is the model's to answer; the router relays it as is.
+    const std::string deep = R"({"model":"a","x":)" + std::string(100'000, '[') + std::string(100'000, ']') + "}";
+    reply                  = post(rig, path + "?model=a", deep);
+    expect(reply.status == 200 && rig.up("a").last().body == deep, "a body nested too deeply to rewrite is relayed as is");
     reply = post(rig, path + "?model=a", "not json");
     expect(reply.status == 200 && rig.up("a").last().body == "not json",
            "a body that is not JSON is relayed untouched");

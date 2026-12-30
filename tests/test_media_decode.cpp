@@ -370,6 +370,26 @@ void test_header_pixel_budget_and_byte_limit() {
     }
 }
 
+// A file whose header claims far more pixels than the limit is refused as over budget by the decoder itself, before
+// a frame that size is allocated. A GIF's size comes with the stream; a PNG's is known only once decoding starts.
+void test_decoder_refuses_claimed_size() {
+    Bytes gif = fixture(media_fixtures::gif);
+    gif[6] = gif[8] = 0x80; // the screen's width and height, little endian: 16000
+    gif[7] = gif[9] = 0x3e;
+    Bytes png       = fixture(media_fixtures::png_rgb);
+    png[18] = png[22] = 0x3e; // IHDR's width and height, big endian
+    png[19] = png[23] = 0x80;
+    for (const Bytes& bytes : {gif, png}) {
+        try {
+            (void)decode::decode_image(bytes, {});
+        } catch (const decode::Error& error) {
+            if (error.kind() == decode::ErrorKind::BudgetExceeded) { continue; }
+            throw std::runtime_error(std::string("claimed size: expected the pixel budget, got: ") + error.what());
+        }
+        throw std::runtime_error("claimed size: expected a refusal");
+    }
+}
+
 void test_header_edge_variants() {
     // A GIF image smaller than its logical screen: FFmpeg outputs the whole screen.
     Bytes gif = fixture(media_fixtures::gif);
@@ -466,6 +486,7 @@ int main() {
         test_header_truncated_files();
         test_header_pixel_budget_and_byte_limit();
         test_header_edge_variants();
+        test_decoder_refuses_claimed_size();
         test_header_corrupt_payload_is_refused_by_decode();
         std::cout << "ok\n";
         return 0;

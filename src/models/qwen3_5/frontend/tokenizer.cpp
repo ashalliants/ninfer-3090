@@ -1064,7 +1064,9 @@ std::size_t tekken_upper_word(std::string_view text, std::size_t at) {
     return inkling2_run_end(text, upper_end, inkling2_is_lower);
 }
 
-std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
+// `numbers_left`: how many numbers of the run `begin` is in are still to be split, 0 outside a run. Counted once a
+// run, since every piece depends on where the run ends.
+std::size_t tekken_word_end(std::string_view text, std::size_t begin, std::size_t& numbers_left) {
     const uni::CodepointSpan first = qwen_codepoint_at(text, begin);
     const std::size_t after_first  = begin + first.length;
     const std::int32_t cp          = first.value;
@@ -1078,22 +1080,25 @@ std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
         if (end != std::string_view::npos) { return end; }
     }
     if (uni::is_number(cp)) {
-        std::vector<std::size_t> ends;  // ends[i]: the end of the run's first i + 1 numbers
-        for (std::size_t end = begin; end < text.size();) {
-            const uni::CodepointSpan value = qwen_codepoint_at(text, end);
-            if (!uni::is_number(value.value)) { break; }
-            end += value.length;
-            ends.push_back(end);
+        if (numbers_left == 0) {
+            for (std::size_t end = begin; end < text.size(); ++numbers_left) {
+                const uni::CodepointSpan value = qwen_codepoint_at(text, end);
+                if (!uni::is_number(value.value)) { break; }
+                end += value.length;
+            }
         }
-        const std::size_t take = ends.size() % 3 == 0 ? 3 : ends.size() % 3;
-        return ends[take - 1];
+        const std::size_t take = numbers_left % 3 == 0 ? 3 : numbers_left % 3;
+        numbers_left -= take;
+        std::size_t end = begin;
+        for (std::size_t i = 0; i < take; ++i) { end += qwen_codepoint_at(text, end).length; }
+        return end;
     }
     // Alternatives 5 to 8 are Inkling-2's 4 to 7.
     return inkling2_word_end(text, begin);
 }
 
-// Walks a text word by word. Stateful for DeepSeek-V4 (the stage 1/2 piece end, see dsv4_word_end); Qwen's
-// splitter looks at one word at a time.
+// Walks a text word by word. Stateful for DeepSeek-V4 (the stage 1/2 piece end, see dsv4_word_end) and Tekken (the
+// numbers left in a run); Qwen's splitter looks at one word at a time.
 class WordCursor {
 public:
     WordCursor(Pipeline pipeline, std::string_view text) : pipeline_(pipeline), text_(text) {}
@@ -1108,7 +1113,7 @@ public:
             // Metaspace with split=false: the whole text is one BPE word.
             return text_.size();
         case Pipeline::Tekken:
-            return tekken_word_end(text_, begin);
+            return tekken_word_end(text_, begin, limit_);
         case Pipeline::MiniCPM5:
             return minicpm_word_end(text_, begin);
         case Pipeline::Qwen:
@@ -1121,7 +1126,7 @@ public:
 private:
     Pipeline pipeline_;
     std::string_view text_;
-    std::size_t limit_ = 0;
+    std::size_t limit_ = 0; // DeepSeek-V4's piece end, or Tekken's numbers left
 };
 
 // NFC for Qwen; DeepSeek-V4 and Inkling-2 have no normalizer, so their text passes through unchanged.
