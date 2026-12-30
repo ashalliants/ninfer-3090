@@ -21,6 +21,47 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Qwen3.8-27B: three requests over the same new document (RTX 3090, 2026-12-30)
+
+Requests that arrive together and start with the same new document now read it once
+([how it works](../serving.md#several-requests-over-the-same-new-document)). Before, each read it in full unless the shared part
+ended at a planned boundary, such as the end of the system prompt.
+
+One RTX 3090 at 315 W, native Windows 11, `--spec mtp --draft-tokens 3 --lm-head-draft --kv-dtype rk4v4 --gdn-state-fp16
+--prefill-cublas --prefill-chunk 2048 --max-context 131072 --kv-capacity 131072 --max-concurrency 4 --host-context-mib 8192`. Three requests sent at
+once, each a cached 3.9K-token system prompt, the same new document and its own question. Servers ran in the order before, after,
+after, before; both runs are shown.
+
+| New document | Mean first token, before | now | Last first token, before | now |
+|---|---:|---:|---:|---:|
+| 4.0K tokens | 4.5 / 4.5 s | **1.9 / 2.0 s** | 4.6 / 4.6 s | 2.1 / 2.0 s |
+| 7.9K tokens | 7.1 / 7.1 s | **3.4 / 3.4 s** | 9.1 / 9.1 s | 3.6 / 3.6 s |
+| 15.8K tokens | 17.1 / 16.7 s | **6.7 / 6.7 s** | 18.7 / 18.9 s | 6.9 / 6.9 s |
+
+- **All four bursts** (the 7.9K size ran twice): 42.0 and 42.4 s before, 16.7 and 16.6 s now; 106,719 prompt tokens read
+  before, 36,127 now.
+- **Nothing shared:** one request alone waits 3.0-3.1 s for its first token either way. A burst that shares only the system prompt does the
+  same reading and finishes within 5% either way (7.5 s before, 7.2 s now), but its mean first token moved with the order the requests
+  were admitted in: 4.7 / 4.8 s before, 5.8 / 5.4 s now. Six such bursts in a separate run, on an earlier build of the change and without
+  the document bursts before them, averaged 4.80 / 4.89 s before and 4.79 / 5.05 s after.
+- **Text.** Greedy answers were identical in 16 of 17 requests. The other differs because a prompt read in different steps
+  rounds slightly differently, as with any cached prefix.
+
+**Many users at once.** `tools/bench/run_hosted_workload.py --preset bursty-32 --tenants 16 --duration-s 300`, with `--max-context 262144
+--kv-capacity 262144 --max-concurrency 8` and the other flags as above. One run each, on a saturated server, so read the times as indicative:
+
+| | Before | Now |
+|---|---:|---:|
+| Prompt tokens read by the 15 fan-out requests | 131,746 | **70,038** |
+| Their first token, mean | 24.8 s | **19.5 s** |
+| Every request's first token, median / mean | 19.2 / 24.5 s | **10.3 / 18.3 s** |
+
+Four of the 15 still read a document one of their siblings read: they were waiting in the queue, and by the time they were looked at the first was past the
+point where they part.
+
+**Throttling:** power cap only, except single 2 s samples with the software thermal flag: one in the second "before" burst run and one
+in each many-user run.
+
 ## Muse Glimmer 1.5: images encode in 40% less time (RTX 3090, 2026-12-30)
 
 The vision tower's matrices had no tuned kernels and ran the general route's 32x64 tile. They now have their own table,

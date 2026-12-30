@@ -3942,6 +3942,26 @@ void test_a_sibling_that_comes_too_late_prefills_for_itself() {
             "a prefix the first request had passed was captured\n" + rig.dump());
 }
 
+void test_a_sibling_wait_outlasts_a_slow_rotation() {
+    // Two unrelated long prompts take turns with the first request, so the document takes longer
+    // than predicted. The wait goes on, because the first request keeps advancing.
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(500),
+             .context_cache = true});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    std::vector<Result> results;
+    results.push_back(rig.run_prompt(document_request(1), 4));
+    require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+    results.push_back(rig.run(8, 6000, 4));
+    results.push_back(rig.run(9, 6000, 4));
+    results.push_back(rig.run_prompt(document_request(2), 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a request did not finish\n" + rig.dump());
+    }
+    require(prefill_tally(rig).total.at(2) == 6000 - kDocumentPage,
+            "the waiting sibling gave up and prefilled the document again\n" + rig.dump());
+}
+
 void test_a_waiting_sibling_survives_the_first_being_cancelled() {
     // The first request is cancelled before it reaches the capture: the waiter prefills instead,
     // which needs none of the first one's work. The slow chunks leave time for the cancellation, which
@@ -4132,6 +4152,7 @@ int main(int argc, char** argv) {
     run("a short common part is not captured", test_a_short_common_part_is_not_captured);
     run("a sibling that comes too late prefills for itself",
         test_a_sibling_that_comes_too_late_prefills_for_itself);
+    run("a sibling wait outlasts a slow rotation", test_a_sibling_wait_outlasts_a_slow_rotation);
     run("a waiting sibling survives the first being cancelled",
         test_a_waiting_sibling_survives_the_first_being_cancelled);
     run("prefill batch keeps to its token budget", test_prefill_batch_keeps_to_its_token_budget);

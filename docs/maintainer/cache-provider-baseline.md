@@ -395,7 +395,8 @@ study:
 4. **Idea 4: divergence-tap single-flight**, if clients fan out. It recovered nothing in the Poisson
    runs, but 300,884 tokens (20% of computed prefill) in the fan-out run, where no sibling reused
    the shared document. Before building it, check why the existing source waits (2,454 s summed in
-   that run) did not lead to reuse.
+   that run) did not lead to reuse. **Built 2026-12-30**: the resident publishes one more checkpoint where the prompts
+   part ([measurements](../performance/measurement-log.md#qwen38-27b-three-requests-over-the-same-new-document-rtx-3090-2026-12-30)).
 5. **Idea 3: persist shared prefixes.** About 7 s of prefill per restart; cheap, but small.
 6. **Idea 5: blocked-head prefetch.** At most a few tens of milliseconds per restored request.
 7. **Idea 6: write-through at release.** Under 0.4% of wall time in copies; its robustness benefit
