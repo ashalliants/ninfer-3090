@@ -155,6 +155,23 @@ const Contract::Tool* find_tool(const Contract* contract, std::string_view name)
     return it == contract->tools.end() ? nullptr : &*it;
 }
 
+// The declared tool a generated name calls. The system prompt's examples write names as `NAMESPACE.FUNCTION`,
+// so the model sometimes calls a plain tool `Read` as `Read.Read` or `Read.call` (#885). When the name itself
+// is not declared, its part before the first '.' is the tool if that part is declared, and either the name
+// doubles it or no declared tool lives under `HEAD.` (there, an unknown member stays unknown).
+const Contract::Tool* resolve_tool(const Contract* contract, std::string_view name) {
+    if (const Contract::Tool* exact = find_tool(contract, name)) return exact;
+    const std::size_t dot = name.find('.');
+    if (contract == nullptr || dot == std::string_view::npos) return nullptr;
+    const std::string_view head = name.substr(0, dot);
+    const Contract::Tool* tool  = find_tool(contract, head);
+    if (tool == nullptr || name.substr(dot + 1) == head) return tool;
+    const std::string_view space = name.substr(0, dot + 1);
+    const bool namespaced = std::any_of(contract->tools.begin(), contract->tools.end(),
+                                        [&](const Contract::Tool& t) { return t.name.starts_with(space); });
+    return namespaced ? nullptr : tool;
+}
+
 } // namespace
 
 GlimmerControlTokens GlimmerControlTokens::find(const Tokenizer& tokenizer) {
@@ -201,7 +218,7 @@ GlimmerToolCallParse parse_glimmer_tool_calls(std::string_view body, const ToolC
         const std::optional<std::string> name = name_attribute(body, pos);
         if (!name) return fail(ToolCallParseFallbackReason::MalformedStructure);
         if (!valid_tool_name(*name, max_tool_name_length)) return fail(ToolCallParseFallbackReason::InvalidToolName);
-        const Contract::Tool* tool = find_tool(contract, *name);
+        const Contract::Tool* tool = resolve_tool(contract, *name);
         if (contract != nullptr && !contract->tools.empty() && tool == nullptr) {
             return fail(ToolCallParseFallbackReason::UndeclaredTool);
         }
@@ -248,7 +265,7 @@ GlimmerToolCallParse parse_glimmer_tool_calls(std::string_view body, const ToolC
             json += arguments[i].second;
         }
         json.push_back('}');
-        result.calls.push_back(GeneratedToolCall{.name = *name, .arguments_json = std::move(json)});
+        result.calls.push_back(GeneratedToolCall{.name = tool != nullptr ? tool->name : *name, .arguments_json = std::move(json)});
     }
     skip_space(body, pos);
     if (pos != body.size()) return fail(ToolCallParseFallbackReason::TrailingContent);
