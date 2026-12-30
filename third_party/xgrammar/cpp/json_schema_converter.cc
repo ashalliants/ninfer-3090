@@ -3645,7 +3645,7 @@ void XMLToolCallingConverter::AddBasicRules() {
       kXMLVariableName,
       canonical_
           ? ExcludingString(
-                json_format_ == JSONFormat::kGlimmerXML ? R"([^"<>\r\n\uD800-\uDFFF]+)"
+                json_format_ == JSONFormat::kGlimmerXML ? R"(([^&"'<>\r\n\uD800-\uDFFF]|&(amp|quot|#39|lt|gt);)+)"
                                                         : R"([^<>\r\n\uD800-\uDFFF]+)",
                 kXMLVariableName, false)
       : !excludes_.empty()

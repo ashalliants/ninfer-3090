@@ -398,6 +398,21 @@ void strict_arguments_match_their_schema() {
             "an undeclared argument");
 }
 
+// Without a strict schema the model picks the argument names, and they are read back unescaped like declared ones.
+void free_argument_names_are_escaped() {
+    Request request;
+    request.tools       = {tool("save", kCity)};
+    request.choice.mode = ToolChoiceMode::Required;
+    const Reply out     = accepts(request, call("save", parameter("a&amp;&quot;b&#39;&lt;c&gt;", "x") + parameter("a&amp;amp;b", "y")),
+                                  "escaped argument names");
+    expect(out.calls.size() == 1 &&
+               Json::parse(out.calls[0].arguments_json) == Json{{"a&\"b'<c>", "x"}, {"a&amp;b", "y"}},
+           "free argument names are unescaped once: " + (out.calls.empty() ? "none" : out.calls[0].arguments_json));
+    refuses(request, call("save", parameter("a&b", "x")), "a bare ampersand in an argument name");
+    refuses(request, call("save", parameter("a&nbsp;b", "x")), "an entity the reader does not know");
+    refuses(request, call("save", parameter("it's", "x")), "a bare quote in an argument name");
+}
+
 void json_and_tools_share_a_turn() {
     Request request;
     request.tools      = {tool("get_weather", kCity)};
@@ -440,6 +455,7 @@ int main() {
         a_continued_answer_is_constrained_from_its_start();
         tool_choice_is_enforced();
         strict_arguments_match_their_schema();
+    free_argument_names_are_escaped();
         json_and_tools_share_a_turn();
         unusable_requests_are_refused();
     } catch (const std::exception& error) {
