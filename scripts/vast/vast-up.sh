@@ -83,9 +83,11 @@ fi
 onstart="$(mktemp "${TMPDIR:-/tmp}/ninfer-vast-onstart.XXXXXX")"   # a template: BSD mktemp ignores TMPDIR without one
 hostkey_dir="$(mktemp -d "${TMPDIR:-/tmp}/ninfer-vast-hostkey.XXXXXX")"
 trap 'rm -rf "$onstart" "$hostkey_dir"' EXIT   # replaced below by one that also destroys a rented instance
-# The box's ssh host key is made here, for this rental only, and reaches the box inside the on-start script,
-# over Vast's authenticated HTTPS API. Its public half is pinned, so ssh refuses anything else that answers
-# at the box's address, the first connection included.
+# The box's ssh host key is made here and reaches the box inside the on-start script, over Vast's authenticated
+# HTTPS API. Its public half is pinned, so ssh refuses anything else that answers at the box's address, the
+# first connection included. Called before each rental: a host that was tried and rejected has seen its own key.
+write_onstart() {
+rm -f "$hostkey_dir/key" "$hostkey_dir/key.pub"
 ssh-keygen -q -t ed25519 -N "" -C ninfer-release -f "$hostkey_dir/key"
 echo "ninfer-release $(cut -d' ' -f1,2 "$hostkey_dir/key.pub")" > "$known_hosts"
 cat > "$onstart" <<ONSTART
@@ -119,6 +121,7 @@ apt-get install -y -qq git cmake ninja-build build-essential pkg-config gcc-13 g
   libcurl4-openssl-dev libzstd-dev ccache python3-jinja2 python3-jsonschema >/dev/null 2>&1
 touch /root/deps.done
 ONSTART
+}
 
 # Any failure destroys the instance being tried: it bills. The state file goes only once the destroy is
 # confirmed; if it fails the file stays, so vast-destroy.sh can retry and a new vast-up.sh refuses to rent.
@@ -136,6 +139,7 @@ chosen=""
 tried=0
 for offer in $offers; do
   tried=$((tried + 1))
+  write_onstart
   new="$(vastai create instance "$offer" --image vastai/base-image:cuda-12.8.1-auto --disk "$disk_gb" --ssh --direct \
     --onstart "$onstart" --label ninfer-release --raw | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["new_contract"])')"
   echo "$new" > "$state_file"

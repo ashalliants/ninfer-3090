@@ -43,6 +43,7 @@ elif args[:2] == ["create", "instance"]:
     open(counter, "w").write(str(n))
     onstart = open(args[args.index("--onstart") + 1]).read()
     open(os.path.join(root, "onstart.sh"), "w").write(onstart)
+    open(os.path.join(root, "hostkeys"), "a").write(onstart.split("<<'HOSTKEY'\n")[1].split("HOSTKEY\n")[0] + "\0")
     print(json.dumps({"new_contract": n}))
 elif args[:2] == ["show", "instance"]:
     boots = os.environ.get("FAKE_BOOT", "").split(",")
@@ -110,7 +111,7 @@ def run(name, env=None, extra=None):
 
 
 def check_host_key(name, sandbox, known_hosts):
-    """The box is given the private half of the host key that ssh is told to expect."""
+    """The box is given the private half of the host key that ssh is told to expect, and no other box has it."""
     onstart = os.path.join(sandbox, "onstart.sh")
     if not os.path.exists(onstart):   # the rental itself failed
         return
@@ -122,6 +123,8 @@ def check_host_key(name, sandbox, known_hosts):
     pinned = open(known_hosts).read().split() if os.path.exists(known_hosts) else []
     check(len(public) == 2 and pinned == ["ninfer-release"] + public,
           "%s: pinned %r, but the box was given the key of %r" % (name, pinned, public))
+    keys = open(os.path.join(sandbox, "hostkeys")).read().split("\0")[:-1]
+    check(len(set(keys)) == len(keys), "%s: %d rentals were given %d host keys" % (name, len(keys), len(set(keys))))
     check(text.index("killswitch.sh") < text.index("HOSTKEY"), "%s: the host key goes before the kill switch" % name)
 
 
