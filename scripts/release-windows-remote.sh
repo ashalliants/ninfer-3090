@@ -65,6 +65,9 @@ echo "==> Pulling the archive back to $repo_root/dist"
 mkdir -p "$repo_root/dist"
 # Only this release's pair: the box keeps earlier archives in dist/, and the pull must not mix versions.
 release_tag="$(git -C "$repo_root" show "$commit:VERSION" | tr -d '\r\n')"
+# It names the remote and local files copied below.
+[[ "$release_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || {
+  printf 'VERSION is not a release tag such as 0.10.0-rtx3090: %q\n' "$release_tag" >&2; exit 1; }
 archive="ninfer-rtx3090-windows-x64-${release_tag}.zip"
 checksums="SHA256SUMS-v${release_tag%%-*}-windows.txt"
 for name in "$archive" "$checksums"; do

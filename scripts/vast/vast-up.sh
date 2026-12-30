@@ -81,7 +81,13 @@ else
 fi
 
 onstart="$(mktemp "${TMPDIR:-/tmp}/ninfer-vast-onstart.XXXXXX")"   # a template: BSD mktemp ignores TMPDIR without one
-trap 'rm -f "$onstart"' EXIT   # replaced below by one that also destroys a rented instance
+hostkey_dir="$(mktemp -d "${TMPDIR:-/tmp}/ninfer-vast-hostkey.XXXXXX")"
+trap 'rm -rf "$onstart" "$hostkey_dir"' EXIT   # replaced below by one that also destroys a rented instance
+# The box's ssh host key is made here, for this rental only, and reaches the box inside the on-start script,
+# over Vast's authenticated HTTPS API. Its public half is pinned, so ssh refuses anything else that answers
+# at the box's address, the first connection included.
+ssh-keygen -q -t ed25519 -N "" -C ninfer-release -f "$hostkey_dir/key"
+echo "ninfer-release $(cut -d' ' -f1,2 "$hostkey_dir/key.pub")" > "$known_hosts"
 cat > "$onstart" <<ONSTART
 #!/bin/bash
 # Dead-man switch first, before anything can fail.
@@ -98,6 +104,14 @@ KS
 chmod +x /root/killswitch.sh
 env | grep -E '^(CONTAINER_ID|CONTAINER_API_KEY)=' | sed 's/^/export /' > /root/vastenv.sh
 nohup setsid bash -c 'source /root/vastenv.sh; export CONTAINER_ID CONTAINER_API_KEY; /root/killswitch.sh' >/dev/null 2>&1 &
+# The host key vast-up.sh pinned. sshd reads its keys at start, so a running one is told to read them again;
+# until then vast-up.sh's connections are refused and retried.
+( umask 077; cat > /etc/ssh/ssh_host_ed25519_key <<'HOSTKEY'
+$(cat "$hostkey_dir/key")
+HOSTKEY
+)
+ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key > /etc/ssh/ssh_host_ed25519_key.pub
+pkill -HUP -o -x sshd
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq git cmake ninja-build build-essential pkg-config gcc-13 g++-13 aria2 jq python3 rsync \\
@@ -114,7 +128,7 @@ destroy_instance() {
   echo "Destroy FAILED: instance $1 is still billing. Run vast-destroy.sh until it succeeds." >&2
   return 1
 }
-trap 'rc=$?; rm -f "$onstart"; if (( rc != 0 )) && [[ -n "$new" ]]; then echo "vast-up failed: destroying instance $new" >&2; destroy_instance "$new" || true; fi' EXIT
+trap 'rc=$?; rm -rf "$onstart" "$hostkey_dir"; if (( rc != 0 )) && [[ -n "$new" ]]; then echo "vast-up failed: destroying instance $new" >&2; destroy_instance "$new" || true; fi' EXIT
 
 # Try the candidates cheapest first. A host is kept only if it boots within 8 minutes and its card may draw
 # enough power; otherwise it is destroyed and the next one tried.
@@ -152,7 +166,7 @@ for offer in $offers; do
   destroy_instance "$new" || exit 1
   new=""
 done
-rm -f "$onstart"
+rm -rf "$onstart" "$hostkey_dir"
 [[ -n "$chosen" ]] || { echo "None of the $tried offers tried booted with a power limit of at least ${min_power_pct}% of the card's default. Run again (new offers appear all the time), raise NINFER_VAST_MAX_HOSTS, or accept a capped card with NINFER_VAST_MIN_POWER_PCT=80 (0 for a build that does not time anything)." >&2; exit 1; }
 
 for i in $(seq 1 60); do "$root/vast-dev-ssh.sh" 'test -f /root/deps.done' 2>/dev/null && break; sleep 10; done

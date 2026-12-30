@@ -28,7 +28,8 @@ port="${url##*:}"
 addr="${url%%:*}"
 
 run() {
-  ssh -i ~/.ssh/id_rsa -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+  # accept-new: the box's key is remembered on first use, under the instance id, and a different one refused.
+  ssh -i ~/.ssh/id_rsa -o StrictHostKeyChecking=accept-new -o HostKeyAlias="vast-$instance" \
       -o ConnectTimeout=25 -o BatchMode=yes -p "$port" "root@$addr" "$@"
 }
 

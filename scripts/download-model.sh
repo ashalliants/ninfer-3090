@@ -369,7 +369,8 @@ fetch_graft() {
   fi
   # Stage both files and verify both; only then publish the pair.
   for i in 0 1; do
-    if ! curl -sSL --fail -H "Authorization: Bearer $token" --output "$dir/${names[i]}.part" \
+    # The header goes in on stdin: a command line is readable by every user of the machine.
+    if ! printf 'Authorization: Bearer %s\n' "$token" | curl -sSL --fail -H @- --output "$dir/${names[i]}.part" \
          "https://huggingface.co/$repo/resolve/$rev/${names[i]}" 2>/dev/null; then
       graft_discard "$dir"
       printf 'Graft: skipped (no access to %s with this token).\n' "$repo"

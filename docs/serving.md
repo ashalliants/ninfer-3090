@@ -813,7 +813,7 @@ chart.
 it polls needs the key. If the server has one, the page says so: type the key into the field at the
 top and press Enter or **Use key**. The page sends it as `Authorization: Bearer` on its own
 requests and saves it in the browser's local storage for that address (host and port), so it is still there after
-a reload, closing the tab or coming back weeks later; **Forget** clears it. Anyone using the same browser profile can read it from there. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...`;
+a reload, closing the tab or coming back weeks later; **Forget** clears it. Anyone using the same browser profile can read it from there. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...` when they run in a terminal (never into a log file);
 the part after `#` is never sent to the server, and the page saves the key and removes it from the address bar
 right away. The status endpoints still need the key. On a server without a key the
 [Host check](#host-and-origin-checks) applies to the page like every route, so open it by a name

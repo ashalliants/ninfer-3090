@@ -222,9 +222,19 @@ expect_exit 2 'must name an .ngram file' NINFER_NGRAM_VOLUME="$tmp/nope.ngram" -
 expect_exit 2 'holds no DFlash2 drafter' NINFER_DFLASH2_DIR="$tmp" -- qwen4-35b-a3b
 mkdir -- "$tmp/q4-alone"; touch "$tmp/q4-alone/qwen4_35b_a3b_q8_0_vision.ninfer"
 expect_exit 2 'Missing n-gram volume' NINFER_MODEL_DIR="$tmp/q4-alone" -- qwen4-35b-a3b
-banner="$(run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b)"
+# The dashboard link carries the key on a terminal only (script gives it one); saved output never holds it.
+{
+  declare -p root tmp run_args ninfer_clear
+  declare -f clear_env run_sh
+  printf "run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b\n"
+} > "$tmp/on-a-terminal.sh"
+banner="$(script -qec "bash '$tmp/on-a-terminal.sh'" /dev/null)"
 [[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
   printf 'run.sh banner lacks the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
+}
+banner="$(run_sh NINFER_API_KEY='secretkey' -- qwen38-27b)"
+[[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard'* && "$banner" != *secretkey* ]] || {
+  printf 'run.sh wrote the API key to redirected output:\n%s\n' "$banner" >&2; exit 1
 }
 
 # Host retry. A machine short of RAM can fail to pin the tuned 8 GiB host cache; run.sh then halves it, down to none.
@@ -727,6 +737,8 @@ while (( $# )); do
     *) url="$1"; shift ;;
   esac
 done
+# A token given as an argument is logged as such, which no test below accepts.
+if [[ "$header" == '@-' ]]; then header="$(cat)"; else header="on the command line: $header"; fi
 printf '%s %s\n' "$header" "$url" >> "$GRAFT_LOG"
 if [[ "${NINFER_TEST_GRAFT_MODE:-ok}" == deny_json && "$url" == *.json ]]; then exit 22; fi
 if [[ "${NINFER_TEST_GRAFT_MODE:-ok}" == bad_json && "$url" == *.json ]]; then printf 'bad' > "$output"; exit 0; fi
@@ -783,7 +795,7 @@ check_token() { # <expected token> <env assignment>...
   local expected="$1"; shift
   graft_reset
   out="$(run_graft "$@")" || graft_fail "the download failed with $*"
-  grep -Fq "Bearer $expected " "$GRAFT_LOG" || graft_fail "token $expected was not used with $*"
+  grep -q "^Authorization: Bearer $expected " "$GRAFT_LOG" || graft_fail "token $expected was not used with $*"
   [[ "$(graft_files)" == "$pair" ]] || graft_fail "no whole pair after $*: $(graft_files)"
   [[ "$out" == *'Graft ready'* ]] || graft_fail "graft not reported ready with $*"
 }
@@ -943,6 +955,15 @@ for target in rtx3090 v100; do
   [[ -f "${out}ninfer" && ! -L "${out}ninfer" ]] || pkg_fail "$target: a build without the CLI mode did not get its own ninfer"
   [[ "$("${out}ninfer" --version)" == 'ninfer 9.9.9' ]] || pkg_fail "$target: the fallback ninfer is the wrong binary"
 done
+# VERSION names what the packager deletes and writes, so a path in it is refused before anything is touched.
+for tag in '9.9.9-x/../../../victim' '../9.9.9' '9.9.9-' "9.9.9-a'b"; do
+  printf '%s\n' "$tag" > "$pkg/VERSION"
+  if NINFER_BUILD_ROOT="$tmp/pkgtree-multi" "$pkg/scripts/package-release.sh" >/dev/null 2>"$tmp/pkg.err"; then
+    pkg_fail "VERSION '$tag' was packaged"
+  fi
+  grep -q 'is not a release tag' "$tmp/pkg.err" || pkg_fail "VERSION '$tag' was refused for another reason: $(cat -- "$tmp/pkg.err")"
+done
+printf '9.9.9-test\n' > "$pkg/VERSION"
 # A tree built for the other card is refused, not packaged.
 fake_tree "$tmp/pkgtree-multi" multicall
 if PATH="$stubbin:$PATH" FAKE_ARCH=sm_70 NINFER_PACKAGE_TARGET=rtx3090 NINFER_BUILD_ROOT="$tmp/pkgtree-multi" \

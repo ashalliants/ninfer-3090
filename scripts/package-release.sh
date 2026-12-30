@@ -17,6 +17,9 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ -f "$repo_root/VERSION" ]] || { printf 'Missing %s\n' "$repo_root/VERSION" >&2; exit 1; }
 release_tag="$(tr -d '[:space:]' < "$repo_root/VERSION")"
 [[ -n "$release_tag" ]] || { printf '%s is empty\n' "$repo_root/VERSION" >&2; exit 1; }
+# The tag names files and directories that are deleted and rewritten below, so it may hold no path.
+[[ "$release_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || {
+  printf '%s is not a release tag such as 0.10.0-rtx3090: %q\n' "$repo_root/VERSION" "$release_tag" >&2; exit 1; }
 release_version="${release_tag%%-*}"
 release_notes="docs/release-notes/RELEASE_NOTES_$release_version.md"
 # Checked before anything is deleted or built into dist, so a forgotten release-notes file costs

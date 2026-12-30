@@ -148,6 +148,13 @@ class Server { static int Main(string[] args) {
         Assert-Same (Receive-Launcher $started[$i]).Args (@($plain.Args) + $case[1]) ($case[0] | ConvertTo-Json -Compress)
     }
 
+    # The key reaches the server, and never the output, which is redirected here.
+    $keyed = Invoke-Launcher @{ NINFER_API_KEY = 'secret=key'; NINFER_CONTEXT = '65536'; NINFER_MODEL_ID = 'm' }
+    Assert-Same $keyed.Args (@($plain.Args) + '--max-context' + '65536' + '--api-key' + 'secret=key' + '--model-id' + 'm') 'the key is passed'
+    if ($keyed.Output.Contains('secret') -or -not $keyed.Output.Contains('--api-key "%NINFER_API_KEY%" --model-id "m"')) {
+        throw "FAIL: the key in the launcher's output`n$($keyed.Output)"
+    }
+
     # Each model finds its own file; Flash-Next and Glimmer prefer the fuller builds.
     foreach ($pair in @('qwen38-27b-qad', 'qwen3_8_27b_nvfp4_qad'), @('qwen36-35b-a3b', 'qwen3_6_35b_a3b'), @('glimmer15', 'glimmer15'), @('glimmer15', 'glimmer15-vision'),
         @('nemochonk', 'nemochonk-mxfp4'), @('qwen38-flash-next-iq3', 'qwen4exp-ud-iq3xxs-mtp-vision'), @('qwen38-flash-next', 'qwen4exp-iq2xs'),

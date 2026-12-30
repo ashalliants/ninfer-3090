@@ -761,7 +761,8 @@ exit /b 0
 
 rem Downloads one pinned graft file to its .part. Sets G_STOP on failure; the caller discards both files.
 :graft_fetch
-curl.exe -sSL --fail -H "Authorization: Bearer %G_TOKEN%" --output "!G_DIR!\%~1.part" "https://huggingface.co/%G_REPO%/resolve/%G_REV%/%~1" 2>nul
+rem The header goes in on stdin, from the environment, so the token is on no command line.
+powershell -NoProfile -Command "'Authorization: Bearer ' + $env:G_TOKEN" | curl.exe -sSL --fail -H @- --output "!G_DIR!\%~1.part" "https://huggingface.co/%G_REPO%/resolve/%G_REV%/%~1" 2>nul
 if errorlevel 1 goto :graft_denied
 call :sha_ok "!G_DIR!\%~1.part" %~2
 if not "!SHA_OK!"=="1" goto :graft_corrupt

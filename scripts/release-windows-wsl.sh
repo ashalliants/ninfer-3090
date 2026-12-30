@@ -19,6 +19,9 @@ work=/mnt/c/ninfer-release
 [[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || { echo "Tracked changes in $repo: commit them first." >&2; exit 1; }
 commit="$(git -C "$repo" rev-parse HEAD)"
 version="$(tr -d '\r\n' < "$repo/VERSION")"
+# It is written into the PowerShell script below.
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || {
+  printf '%s is not a release tag such as 0.10.0-rtx3090: %q\n' "$repo/VERSION" "$version" >&2; exit 1; }
 # In the commit, not just on disk: an untracked file passes a filesystem test but is absent from the bundle.
 git -C "$repo" cat-file -e "$commit:docs/release-notes/RELEASE_NOTES_${version%%-*}.md" 2>/dev/null ||
   { echo "docs/release-notes/RELEASE_NOTES_${version%%-*}.md is not committed in $commit: commit it first." >&2; exit 1; }
