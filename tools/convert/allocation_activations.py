@@ -49,6 +49,7 @@ from .allocation import (
     file_sha256,
     require_same_inputs,
 )
+from .sources.safetensors import shard_path
 
 STREAMS = ("wikipedia_en", "wikipedia_zh", "github_code", "own_code", "synthetic_chat", "arxiv")
 
@@ -224,7 +225,7 @@ def main(argv=None) -> None:
     def tensor(name: str, rows: tuple[int, int] | None = None) -> torch.Tensor:
         shard = weight_map[name]
         if shard not in handles:
-            handles[shard] = safe_open(str(args.model / shard), framework="pt")
+            handles[shard] = safe_open(str(shard_path(args.model, shard)), framework="pt")
         if rows is None:
             return handles[shard].get_tensor(name)
         return handles[shard].get_slice(name)[rows[0] : rows[1]]
@@ -258,7 +259,7 @@ def main(argv=None) -> None:
     report, start, saved = resume_state(args.out, settings, args.work_dir)
     hidden = embed
     if saved is not None:
-        hidden = torch.load(saved)
+        hidden = torch.load(saved, weights_only=True)
         print(f"resuming at layer {start}", flush=True)
     for stale in args.work_dir.glob("hidden_*.pt*"):  # never committed by a report
         if stale.name.endswith(".tmp") or int(stale.name.split("_")[1].split(".")[0]) >= start:

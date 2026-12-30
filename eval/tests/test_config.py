@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ninfer_eval.config import ConfigError, load_config
+from ninfer_eval.config import ConfigError, SuiteConfig, load_config
 from ninfer_eval.secrets import resolve_target
 
 BASE = """
@@ -54,6 +54,26 @@ class ConfigTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ConfigError, "unknown field.*api_key"):
                 load_config(self.write(text.format(runs_dir=root / "runs"), root))
+
+    def test_job_id_cannot_be_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for job_id in ("../one", "a/b", "/abs", "..", "a..", "'a\\b'", "C:x"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                with self.assertRaisesRegex(ConfigError, "id may hold only"):
+                    load_config(self.write(text.format(runs_dir=root / "runs"), root))
+            for job_id in ("NUL", "con.txt", "Com1"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                with self.assertRaisesRegex(ConfigError, "Windows reserves"):
+                    load_config(self.write(text.format(runs_dir=root / "runs"), root))
+            for job_id in ("qwen3.8-27b_x", "console", "nul-1"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                load_config(self.write(text.format(runs_dir=root / "runs"), root))
+
+    def test_job_ids_differ_by_more_than_case(self):
+        job = {"backend": "evalscope", "dataset": "gsm8k"}
+        with self.assertRaisesRegex(ConfigError, "duplicate job ids"):
+            SuiteConfig.from_dict("test", {"jobs": [{"id": "One", **job}, {"id": "one", **job}]})
 
     def test_optional_key_is_resolved_only_from_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
