@@ -118,7 +118,7 @@ from the launcher's defaults of 2026-12-20, with BF16 KV, sampled at temperature
 | Plain, all requests together | 49 | 89 | 166 | 292 |
 | Context shared by them, DFlash2 / plain | 65,536 / 134,144 | 43,008 / 134,144 | 39,936 / 133,120 | 18,432 / 132,096 |
 
-Four prompts arriving together prefill at 2.78k tok/s in all. With `k8i4`, eight requests with DFlash2 share 32,768 tokens.
+Four prompts arriving together prefill at 2.78k tok/s in all. With `k8i4`, eight requests with DFlash2 share 722,944 tokens.
 
 Images, on 2026-12-30 under native Windows with the launcher's settings (one request, `k8i4` KV, medians of three images a
 size). They need an engine build from 2026-12-30 or later:

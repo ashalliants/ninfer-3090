@@ -363,7 +363,7 @@ pages that grow with the context, so a token costs 13 layers' KV: 5.3 KB with `k
   4,096-token chunks, about 99 MB a slot. A chunk can start inside a page, which takes one page more than the token count alone.
 - **The attention kernels are unchanged.** They see a paged cache whose block table repeats the slot's pages.
 - **It turns itself on** when all the slots' rings are smaller than those layers' KV for the full context, on one GPU
-  with one KV format for all layers. Otherwise, as in a small context or with eight lanes at 32,768 tokens, the paged cache is used.
+  with one KV format for all layers. Otherwise, as in a small context of 32,768 tokens with eight lanes, say, the paged cache is used.
 - Same output, bit for bit ([measurements](../performance/measurement-log.md#muse-glimmer-15-262144-tokens-with-drafting-rtx-3090-2026-12-30)).
 
 ### Several requests
