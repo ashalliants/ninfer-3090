@@ -227,6 +227,13 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     std::call_once(direct_open_, [this] {
         const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
         if (fd < 0) { fail(path_, "open direct"); } // a throw leaves the flag unset: the next read retries
+        // The path may name another file by now; the size checked at opening is the first one's.
+        struct stat first {}, second {};
+        if (::fstat(fd_, &first) != 0 || ::fstat(fd, &second) != 0 || first.st_dev != second.st_dev ||
+            first.st_ino != second.st_ino) {
+            ::close(fd);
+            throw ArtifactError(path_.string() + ": the file was replaced while it was being read");
+        }
         direct_fd_ = fd;
     });
     ssize_t read;

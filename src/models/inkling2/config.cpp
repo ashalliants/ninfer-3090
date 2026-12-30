@@ -72,9 +72,11 @@ TextConfig text(const Json& v) {
     if (c.loop_core_start >= c.loop_core_end || c.loop_core_end > c.num_hidden_layers) {
         throw ArtifactError("the loop core must be a non-empty range of layers");
     }
-    if (c.num_layer_visits != c.num_hidden_layers + (c.loop_num_passes - 1) * c.core_layers()) {
+    if (c.num_layer_visits != c.num_hidden_layers + std::uint64_t(c.loop_num_passes - 1) * c.core_layers()) {
         throw ArtifactError("num_layer_visits differs from the loop schedule");
     }
+    // Passes add visits, each with a KV cache of its own, without adding a tensor the file would have to hold.
+    if (c.num_layer_visits > 1024) { throw ArtifactError("num_layer_visits exceeds 1024"); }
     if (c.unpadded_vocab_size > c.vocab_size) { throw ArtifactError("unpadded_vocab_size exceeds vocab_size"); }
     if (c.heads % c.kv_heads) { throw ArtifactError("query heads are not a multiple of KV heads"); }
     if (c.experts_per_token > c.experts) { throw ArtifactError("selected experts exceed expert count"); }

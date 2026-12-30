@@ -57,9 +57,11 @@ TextConfig text(const Json& v) {
     c.intermediate_size       = dimension(v, "intermediate_size");
     c.skip_loop_final_norm    = as_bool(v.at("skip_loop_final_norm"), "skip_loop_final_norm");
 
-    if (c.num_layer_visits != std::uint32_t(c.num_hidden_layers) * c.num_loops) {
+    if (c.num_layer_visits != std::uint64_t(c.num_hidden_layers) * c.num_loops) {
         throw ArtifactError("num_layer_visits differs from num_hidden_layers * num_loops");
     }
+    // Loops add visits, each with a KV cache of its own, without adding a tensor the file would have to hold.
+    if (c.num_layer_visits > 1024) { throw ArtifactError("num_layer_visits exceeds 1024"); }
     if (c.unpadded_vocab_size > c.vocab_size) { throw ArtifactError("unpadded_vocab_size exceeds vocab_size"); }
     if (c.heads % c.kv_heads) { throw ArtifactError("query heads are not a multiple of KV heads"); }
     if (c.head_dim != 128) { throw ArtifactError("Nanbeige heads must be 128 wide"); }

@@ -249,7 +249,8 @@ std::optional<PleConfig> ple(const Json& value, const TextConfig& out) {
                           .make_ngram_vocab_size_divisible_by = wide(value, "make_ngram_vocab_size_divisible_by"),
                           .seed                               = artifact::require_u64(value.at("seed"), "seed", false)};
     p.conv_dilation = p.ngram.ngram_size;
-    if (p.ngram.ngram_size < 2 || p.embed_dim % p.heads()) { throw ArtifactError("invalid PLE n-gram geometry"); }
+    // In 64 bits, so heads() below cannot have wrapped.
+    if (p.ngram.ngram_size < 2 || p.embed_dim % (std::uint64_t(p.ngram.ngram_size - 1) * p.ngram.heads_per_ngram)) { throw ArtifactError("invalid PLE n-gram geometry"); }
     const NgramHash hash(p.ngram, 0);
     p.table = ngram_table(value.at("ngram_table"), hash.table_rows(), p.head_width());
     return p;
@@ -329,6 +330,10 @@ TextConfig text(const Json& value) {
                             dimension(value, "moe_intermediate_size"),
                             dimension(value, "shared_expert_intermediate_size")};
         if (out.moe->top_k > out.moe->experts) { throw ArtifactError("selected experts exceed expert count"); }
+        // The expert tier numbers every (layer, expert) pair in 32 bits.
+        if (std::uint64_t(out.num_hidden_layers) * out.moe->experts > std::numeric_limits<std::int32_t>::max()) {
+            throw ArtifactError("too many experts");
+        }
     } else {
         for (const auto key : kMoeKeys) {
             if (key != "num_experts" && value.contains(key)) {

@@ -56,6 +56,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_nemochonk_expert_placement_test
   ninfer_nemochonk_load_test
   ninfer_nanbeige_engine_plan_test
+  ninfer_config_limits_test
   ninfer_model_program_test
   ninfer_inkling2_prefill_plan_test
   ninfer_inkling2_prefix_pool_test

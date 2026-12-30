@@ -465,6 +465,8 @@ void invalid_directories() {
     rejects([] { (void)parse_json("{\"a\":[{\"x\":1},{\"y\":1,\"y\":2}]}", "duplicate"); },
             "duplicate JSON key inside an array accepted");
     rejects([] { (void)parse_json("{\"a\":1", "truncated"); }, "truncated JSON accepted");
+    rejects([] { (void)parse_json(std::string(65, '[') + std::string(65, ']'), "deep"); }, "deep JSON accepted");
+    (void)parse_json(std::string(64, '[') + std::string(64, ']'), "deep");
     {
         // The same key in sibling or nested objects is not a duplicate, and the SAX handler must
         // build exactly the tree Json::parse does, for every value type.

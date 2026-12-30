@@ -100,6 +100,8 @@ namespace {
 // 8 MB directory of a 35B artifact took 18 s to parse, on every open of the file. A SAX handler
 // reaches the same result in milliseconds.
 class UniqueKeyDomParser {
+    static constexpr std::size_t kMaximumDepth = 64;
+
 public:
     UniqueKeyDomParser(Json& root, std::string_view label) : root_(root), label_(label) {}
 
@@ -151,6 +153,8 @@ private:
         return true;
     }
     void open(Json container) {
+        // Copying, comparing and writing a tree recurse, so a file must not choose how deep it is.
+        if (open_.size() == kMaximumDepth) { throw ArtifactError(std::string(label_) + ": JSON is nested too deeply"); }
         Json& target = slot();
         target       = std::move(container);
         open_.push_back(&target);
