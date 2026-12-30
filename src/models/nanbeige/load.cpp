@@ -77,7 +77,7 @@ LayerWeights bind_layer(Bindings& b, const TextConfig& c, const std::string& pre
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
     out.token_embedding = b.parameter("text/token_embedding", {c.vocab_size, c.hidden_size});
-    out.output_head     = b.parameter("text/output_head", {c.vocab_size, c.hidden_size});
+    out.output_head     = b.parameter("text/output_head", {c.vocab_size, c.hidden_size}, QType::BF16);
     out.final_norm      = b.parameter("text/final_norm", {c.hidden_size});
     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";

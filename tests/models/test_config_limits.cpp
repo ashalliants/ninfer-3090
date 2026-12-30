@@ -133,6 +133,8 @@ int main() {
     refuses(ds, with(dsv4(), {{"compress_ratios", {0, 4096, 4096}}}), "exceeds 1024", "a huge compress ratio");
     refuses(ds, with(dsv4(), {{"indexer_source_layers", {2}}}), "precedes every index source",
             "a compressing layer that reads a selection nothing made");
+    refuses(ds, with(dsv4(), {{"kv_source_layers", {1, 2}}}), "precedes every index source",
+            "a kv source whose readers have only another group's selection");
 
     const auto q4 = [](const Json& c) {
         ninfer::artifact::Directory directory;

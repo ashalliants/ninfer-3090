@@ -138,9 +138,10 @@ TextConfig text(const Json& value) {
         out.layers.push_back(layer);
     }
     std::int32_t owner = -1;
-    bool indexed       = false; // whether some layer so far selects the compressed rows the later ones read
+    bool indexed       = false; // whether some layer of this kv source's group so far selects the rows the later ones read
     for (std::uint32_t i = 0; i < n; ++i) {
-        indexed = indexed || out.layers[i].index_source;
+        // A selection names rows of its own group's table, so a new group needs one of its own.
+        indexed = out.layers[i].index_source || (indexed && !out.layers[i].kv_source);
         if (out.layers[i].compress_ratio && !indexed) { throw ArtifactError("a compressing layer precedes every index source"); }
         if (out.layers[i].kv_source) { owner = static_cast<std::int32_t>(i); }
         if (out.layers[i].compress_ratio && owner < 0) { throw ArtifactError("a compressing layer precedes every kv source"); }
