@@ -247,14 +247,14 @@ suite.
 
 Full-suite timing, measured 2026-10-06 on the RTX 3090 with the GPU otherwise idle: 159 tests, 768 s
 wall at `-j2`, 8 of them skipped without `NINFER_TEST_ARTIFACT` (the `*_real_test` family). The
-earlier "~70 s / 100 tests" figure is stale. Three op tests account for most of it and are not
-related to engine or scheduler changes: `ninfer_softmax_attention_dflash2_test` (~575 s),
-`ninfer_context_kv_materialize_test` (~258 s) and `ninfer_softmax_attention_test` (~184 s); exclude
-them with `ctest -E` when iterating on something else. `ninfer_softmax_attention_int8_prompt_test`
-(`--int8-prompt-only`, 546 cases, CTest TIMEOUT 1500 s) is a fourth: ~530 s measured 2026-10-13 with
-the FP64 oracle on 12 threads (it was 45-60 min single-threaded), about 3,800 CPU-seconds, so it
-uses most cores while it runs. The 184 s figure above is for the no-argument invocation, which does
-not include it; exclude it with `ctest -E int8_prompt` too. Building only `ninfer_tests` leaves five
+earlier "~70 s / 100 tests" figure is stale. Four op tests account for much of it and are not
+related to engine or scheduler changes; exclude them with `ctest -E` when iterating on something
+else. Measured 2026-12-30 on an idle machine: `ninfer_softmax_attention_int8_prompt_test`
+(`--int8-prompt-only`, 546 cases, CTest TIMEOUT 1500 s) 290 s, `ninfer_softmax_attention_test` 188 s
+and `ninfer_softmax_attention_dflash2_test` 49 s; `ninfer_context_kv_materialize_test` took ~258 s
+on 2026-10-06. The `softmax_attention` tests spend most of their time on the CPU, building long
+caches and the FP64 reference on up to 12 threads, so a busy machine slows them down.
+Building only `ninfer_tests` leaves five
 standalone test programs unbuilt, so `ctest` reports `public_api`, `jinja`, `artifact_materialization`,
 `effective_thinking_budget` and `context_cost_measure` as Not Run, and `chat_templates` and
 `artifact_writer_interop` as Failed (they launch those programs). That is a missing build, not a
