@@ -28,8 +28,10 @@ HOW_TO_PASS = (
 )
 
 # Programs that use the card, by file name without its extension.
-GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer_\w*(bench(es)?|tests?)|nsys|ncu)", re.I)
+GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer-(multi-gpu|tp)-probe|ninfer_\w*(bench(es)?|tests?)|nsys|ncu)", re.I)
 SCRIPT = re.compile(r"\.(ps1|py|sh|bat|cmd)$", re.I)
+# Safe in any checkout of this repository: the first takes the lock for each GPU test, the others run stand-ins.
+OWN_SCRIPTS = ("tools/run-tests.ps1", "tests/tools/test-run-bat.ps1", "tests/release/test-package-release-imports.ps1")
 LAUNCHER = re.compile(r"(^|[\\/])run\.(bat|sh)$", re.I)   # starts the server through a variable
 # A Python script that starts one: it can start processes, and it or its arguments name the program.
 PYTHON_STARTS = re.compile(r"\b(ninfer-serve|ninfer-perplexity|ninfer_bench(es)?|ninfer_tests)\b", re.I)
@@ -40,13 +42,14 @@ FUNCTION = re.compile(r"(?:^|(?<=[\n;]))\s*(?:function\s+([\w:-]+)\s*(?:\([^)]*\
 SCRIPT_COMMENT = re.compile(r"<#.*?#>|\"\"\".*?\"\"\"|\'\'\'.*?\'\'\'|(?:^|(?<=\s))#[^\n]*|^\s*(?:rem\b|::)[^\n]*", re.I | re.S | re.M)
 # In a command, only the helper counts, and only for what it covers.
 LOCK_BLOCK = re.compile(r"(?:^|[;&|\n{(])\s*Invoke-WithGpuLock\b[^{;\n]*\{", re.I)
+ON_WAIT = re.compile(r"\s-O\w*:?\s*\{$", re.I)   # its other block, which runs before the lock is held
 TAKES_LOCK = re.compile(r"^(\$[\w:]+\s*=\s*)?Enter-GpuLock\b", re.I)
 RELEASES_LOCK = re.compile(r"^Exit-GpuLock\b", re.I)
 # CUDA_VISIBLE_DEVICES set for one command (bash), or for the rest of the shell.
 CARD_FOR_ONE = re.compile(r"^(?:(?:env|time)\s+)*(?:\w+=\S*\s+)*CUDA_VISIBLE_DEVICES=(\S*)\s+\S")
 CARD_FOR_REST = re.compile(r"^(?:export\s+(?:\w+=(?:[\"][^\"]*[\"]|\S*)\s+)*|\$env:)CUDA_VISIBLE_DEVICES\s*=\s*(\S*)", re.I)
 HARMLESS_FLAG = re.compile(r"(^|\s)(--help|--version|--list|--print-settings|-h)(\s|$)|\b(ba)?sh\s+-n\s")
-GPU_NAME = re.compile(r"\b(ninfer-serve|ninfer-perplexity|ninfer_\w*(bench(es)?|tests?)|nsys|ncu|ctest)\b", re.I)
+GPU_NAME = re.compile(r"\b(ninfer-serve|ninfer-perplexity|ninfer-(multi-gpu|tp)-probe|ninfer_\w*(bench(es)?|tests?)|nsys|ncu|ctest)\b", re.I)
 KEYWORDS = {"do", "then", "else", "if", "while", "until", "!", "time"}
 WRAPPERS = {"timeout", "nohup", "env", "exec", "command", "start", "start-process", "cmd", "call", "bash", "sh",
             "pwsh", "powershell", "python", "python3", "py"}
@@ -105,6 +108,10 @@ def without_locked_blocks(command):
         opens = any(i == match.end() - 1 and not quoted for i, _, quoted in walk(command))
         if end is None or not opens:
             at = match.end()
+        elif ON_WAIT.search(match.group()):
+            waiting = command[match.end():end - 1]
+            command = f"{command[:match.start()]}\n{waiting}\nInvoke-WithGpuLock {command[end:]}"
+            at = match.start() + len(waiting) + 1
         else:
             command = command[:match.start()] + "\n" + command[end:]
             at = match.start()
@@ -198,11 +205,12 @@ def names_gpu_program(arguments):
 def script_uses_gpu(path, cwd, arguments=()):
     if LAUNCHER.search(path):
         return True
-    if re.search(r"(^|[\\/])(run-tests|test-run-bat|test-package-release-imports)\.ps1$", path, re.I):
-        return False   # the first takes the lock for each GPU test; the others run stand-ins
-    path = re.sub(r"^/([a-zA-Z])/", r"\1:/", path)
+    path = os.path.abspath(os.path.join(cwd, re.sub(r"^/([a-zA-Z])/", r"\1:/", path))).replace("\\", "/")
+    for own in OWN_SCRIPTS:
+        if path.lower().endswith("/" + own) and os.path.isfile(path[:-len(own)] + ".claude/hooks/gpu_lock_guard.py"):
+            return False
     try:
-        with open(os.path.join(cwd, path), encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             text = f.read(1 << 20)
     except OSError:
         return False

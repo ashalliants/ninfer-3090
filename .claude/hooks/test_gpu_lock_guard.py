@@ -22,6 +22,10 @@ BLOCKED = [
     "ctest -L cpu.*",
     "ctest -R build-host",
     "ctest -L cpu --rerun-failed",
+    "build-ninja/tools/ninfer-tp-probe.exe",
+    "Invoke-WithGpuLock -OnWait { ninfer_bench a } -Script { ninfer_bench b }",
+    "Invoke-WithGpuLock -Script { ninfer_bench b } -OnWait { ninfer_bench a }",
+    "Invoke-WithGpuLock -OnWait { echo } -Script { ninfer_bench b }; ninfer_bench c",
     "nsys profile -o x ./ninfer_bench.exe",
     "scripts/run.bat qwen38",
     "ncu.bat --set full build-ninja/bench/ninfer_bench.exe",
@@ -82,6 +86,8 @@ ALLOWED = [
     "ctest --test-dir build-host --output-on-failure",
     "ctest -N -R kv",
     "ctest --rerun-failed -N",
+    "Invoke-WithGpuLock -OnWait { Write-Host 'waiting {' } -Script { if ($a) { ninfer_bench b } }",
+    "Invoke-WithGpuLock -Script { ninfer_bench b } -OnWait { echo waiting }",
     "ctest --test-dir build-ninja -L cpu",
     "ctest --test-dir build-ninja -L '^cpu$' -j 4",
     "ctest --test-dir C:/w/build-host/ -R jinja",
@@ -134,6 +140,18 @@ class GuardTest(unittest.TestCase):
                     f.write(text)
                 self.assertEqual(needs_lock(f"python {name}", d) is not None, blocked, name)
                 self.assertEqual(needs_lock(f"pwsh -ExecutionPolicy Bypass -File {name} -x 1", d) is not None, blocked, name)
+
+    def test_own_scripts(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(os.path.join(d, "tools"))
+            with open(os.path.join(d, "tools", "run-tests.ps1"), "w", encoding="utf-8") as f:
+                f.write("ninfer_bench m\n")
+            self.assertIsNotNone(needs_lock("pwsh tools/run-tests.ps1", d))
+            self.assertIsNotNone(needs_lock(f"pwsh {d}/tools/run-tests.ps1", root))
+            for own in ("tools/run-tests.ps1", "../tools/run-tests.ps1", "tests/tools/test-run-bat.ps1"):
+                self.assertIsNone(needs_lock(f"pwsh {own}", os.path.join(root, "docs") if own[0] == "." else root), own)
+            self.assertIsNone(needs_lock(f"pwsh -File '{root}/tests/release/test-package-release-imports.ps1'", d))
 
     def test_script_arguments(self):
         with tempfile.TemporaryDirectory() as d:
