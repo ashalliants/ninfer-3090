@@ -129,8 +129,23 @@ xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
     return xgrammar::Grammar::FromEBNF(source);
 }
 
+// A request grammar's ExcludeToken(...) means "any other text token", so it excludes the frame too.
+class ExcludeFrameTokens final : public xgrammar::GrammarMutator {
+public:
+    explicit ExcludeFrameTokens(const std::vector<std::int32_t>& frame) : frame_(frame) {}
+
+private:
+    int32_t VisitExcludeToken(const GrammarExpr& expression) final {
+        std::vector<int32_t> ids(expression.begin(), expression.end());
+        ids.insert(ids.end(), frame_.begin(), frame_.end());
+        return builder_->AddExcludeTokenSet(ids);
+    }
+
+    const std::vector<std::int32_t>& frame_;
+};
+
 void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& vocab,
-              const std::vector<std::int32_t>& eos) {
+              const std::vector<std::int32_t>& eos, const std::vector<std::int32_t>& frame) {
     for (int i = 0; i < grammar->NumRules(); ++i) {
         const auto& rule = grammar->GetRule(i);
         if (rule.max_tokens >= 0 || rule.max_chars >= 0 || !rule.capture_name.empty() ||
@@ -149,7 +164,8 @@ void validate(const xgrammar::Grammar& grammar, const std::vector<std::string>& 
         if (expression.type == Type::kToken || expression.type == Type::kExcludeToken) {
             for (int id : expression) {
                 if (id < 0 || static_cast<std::size_t>(id) >= vocab.size() || vocab[id].empty() ||
-                    std::find(eos.begin(), eos.end(), id) != eos.end()) {
+                    std::find(eos.begin(), eos.end(), id) != eos.end() ||
+                    std::find(frame.begin(), frame.end(), id) != frame.end()) {
                     throw std::invalid_argument(
                         "GBNF token references must name ordinary vocabulary tokens");
                 }
@@ -176,13 +192,15 @@ RequestErrorKind constraint_error_kind(OutputConstraintKind kind) {
 
 class GrammarCompiler::Impl {
 public:
-    Impl(std::vector<std::string> vocab_, std::vector<std::int32_t> eos_, std::size_t bytes)
-        : vocab(std::move(vocab_)), eos(std::move(eos_)),
+    Impl(std::vector<std::string> vocab_, std::vector<std::int32_t> eos_, std::size_t bytes,
+         std::vector<std::int32_t> frame_)
+        : vocab(std::move(vocab_)), eos(std::move(eos_)), frame(std::move(frame_)),
           tokenizer(vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab.size()), eos),
           compiler(tokenizer, 1, true, static_cast<std::int64_t>(bytes)) {}
 
     std::vector<std::string> vocab;
     std::vector<std::int32_t> eos;
+    std::vector<std::int32_t> frame;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
 };
@@ -211,8 +229,9 @@ public:
 };
 
 GrammarCompiler::GrammarCompiler(std::vector<std::string> vocab, std::vector<std::int32_t> eos,
-                                 std::size_t bytes)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(eos), bytes)) {}
+                                 std::size_t bytes, std::vector<std::int32_t> frame_tokens)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(eos), bytes,
+                                   std::move(frame_tokens))) {}
 
 GrammarCompiler::~GrammarCompiler() = default;
 
@@ -242,7 +261,8 @@ GrammarCompiler::compile_model(std::string_view identity,
 
 std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint& constraint,
                                                          std::string_view close,
-                                                         std::string_view continuation) {
+                                                         std::string_view continuation,
+                                                         const OutputFrame* frame) {
     const auto error_kind = constraint_error_kind(constraint.kind);
     try {
         auto choices = constraint.choices;
@@ -254,9 +274,11 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
         } else if (!choices.empty()) {
             throw std::invalid_argument("literal alternatives require a choice constraint");
         }
-        std::string key = std::to_string(static_cast<int>(constraint.kind)) + ":" +
-                          std::to_string(close.size()) + ":" + std::string(close) +
-                          constraint.source;
+        std::string key;
+        if (frame)
+            key = "frame:" + std::to_string(frame->identity.size()) + ":" + frame->identity;
+        key += std::to_string(static_cast<int>(constraint.kind)) + ":" +
+               std::to_string(close.size()) + ":" + std::string(close) + constraint.source;
         for (const auto& value : choices) key += std::to_string(value.size()) + ":" + value;
         xgrammar::CompilationCacheAccess access;
         auto compiled = impl_->compiler.CompileCachedGrammar(
@@ -265,8 +287,9 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
                 auto grammar = [&]() -> xgrammar::Grammar {
                     if (constraint.kind == OutputConstraintKind::Grammar) {
                         auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
-                        validate(parsed, impl_->vocab, impl_->eos);
-                        return parsed;
+                        validate(parsed, impl_->vocab, impl_->eos, impl_->frame);
+                        return impl_->frame.empty() ? parsed
+                                                    : ExcludeFrameTokens(impl_->frame).Apply(parsed);
                     } else if (constraint.kind == OutputConstraintKind::Choice) {
                         return choice_grammar(choices);
                     } else if (constraint.kind == OutputConstraintKind::Regex) {
@@ -280,6 +303,7 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
                 }();
                 if (!close.empty())
                     grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
+                if (frame) grammar = frame->wrap(grammar);
                 return grammar;
             },
             &access);

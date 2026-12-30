@@ -5,6 +5,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
 #include "models/qwen3_5/frontend/chat_template.h"
+#include "models/qwen3_5/frontend/glimmer_grammar.h"
 #include "models/qwen3_5/frontend/glimmer_output.h"
 #include "models/qwen3_5/frontend/mistral_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
@@ -1019,8 +1020,10 @@ public:
                 const auto decoded = tokenizer->decoded_token(static_cast<TokenId>(id));
                 if (!decoded.special) { vocab[id] = decoded.bytes; }
             }
+            std::vector<TokenId> frame;
+            if (architecture == Architecture::Glimmer) frame = fi::mark_glimmer_frame(*tokenizer, vocab);
             grammar_compiler = std::make_unique<text::GrammarCompiler>(
-                std::move(vocab), defaults.token_ids, grammar_cache_bytes);
+                std::move(vocab), defaults.token_ids, grammar_cache_bytes, std::move(frame));
         });
         return *grammar_compiler;
     }
@@ -1369,6 +1372,28 @@ std::string Frontend::token_bytes(TokenId token) const {
     return std::string(impl_->tokenizer->decode_token_bytes(token, false));
 }
 
+namespace {
+
+// A constrained reply ends where its grammar does, at the model's own EOS, and is published as text.
+void require_constrainable(const StopPolicy& defaults, const StopPolicy& caller_stop, const OutputOptions& output,
+                           RequestErrorKind kind) {
+    if (defaults.token_ids.empty() || !caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
+        !caller_stop.include_model_defaults || caller_stop.publish_stop_token || output.raw ||
+        output.preserve_special_tokens) {
+        throw RequestError(kind, "constraints require default EOS, text output, no custom stops, and "
+                                 "one output language");
+    }
+}
+
+void require_json_beside_tools(const OutputConstraint& constraint) {
+    if (constraint.kind != OutputConstraintKind::JsonObject && constraint.kind != OutputConstraintKind::JsonSchema) {
+        throw RequestError(text::constraint_error_kind(constraint.kind),
+                           "active tools can be combined with JSON output constraints");
+    }
+}
+
+} // namespace
+
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
                                             const OutputOptions& output,
@@ -1379,17 +1404,14 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
     if (impl_->architecture == Architecture::Glimmer || impl_->architecture == Architecture::NemoChonk) {
-        return make_framed_output_session(prompt, std::move(policy), output, thinking, constraint,
-                                          tool_choice);
+        return make_framed_output_session(prompt, std::move(policy), caller_stop, output, thinking,
+                                          constraint, tool_choice);
     }
     auto tool_contract = fi::select_tool_call_contract(prompt.data_->tool_call_output, tool_choice);
     if (constraint && tool_contract && tool_contract->tools.empty()) tool_contract.reset();
     const bool combined = constraint && tool_contract && !tool_contract->tools.empty();
     if (combined) {
-        if (constraint->kind != OutputConstraintKind::JsonObject &&
-            constraint->kind != OutputConstraintKind::JsonSchema)
-            throw RequestError(text::constraint_error_kind(constraint->kind),
-                               "active tools can be combined with JSON output constraints");
+        require_json_beside_tools(*constraint);
         if (!tool_contract->constrained) {
             auto structured         = std::make_shared<fi::ToolCallOutputContract>(*tool_contract);
             structured->constrained = true;
@@ -1399,14 +1421,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     const bool tool_constraint = tool_contract && tool_contract->constrained;
     std::unique_ptr<text::GrammarSession> matcher;
     if (constraint || tool_constraint) {
-        if (impl_->defaults.token_ids.empty() || !caller_stop.token_ids.empty() ||
-            !caller_stop.strings.empty() || !caller_stop.include_model_defaults ||
-            caller_stop.publish_stop_token || output.raw || output.preserve_special_tokens) {
-            throw RequestError(tool_constraint ? RequestErrorKind::InvalidToolConstraint
-                                               : text::constraint_error_kind(constraint->kind),
-                               "constraints require default EOS, text output, no custom stops, and "
-                               "one output language");
-        }
+        require_constrainable(impl_->defaults, caller_stop, output,
+                              tool_constraint ? RequestErrorKind::InvalidToolConstraint
+                                              : text::constraint_error_kind(constraint->kind));
         try {
             const auto close = prompt.data_->starts_in_reasoning
                                    ? reasoning_close_for(impl_->tokenizer->pipeline())
@@ -1441,34 +1458,51 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
 }
 
 OutputSession Frontend::make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy,
+                                                   const StopPolicy& caller_stop,
                                                    const OutputOptions& output,
                                                    const ThinkingControlOptions& thinking,
                                                    const std::optional<OutputConstraint>& constraint,
                                                    const ToolChoice& tool_choice) const {
-    // Muse Glimmer frames its answer and each tool call as messages opened and closed by special tokens, and
-    // Mistral 5 its reasoning and calls with [THINK]/[/THINK] and [TOOL_CALLS]/[ARGS] tokens. The grammar engine
-    // (over the vocabulary's text) cannot express either, so constrained output is refused. Basic tool
-    // protection is only the server's default for free tool calls, so those requests generate freely and their
-    // calls are parsed and checked against the declarations; a constraint the client asked for (a required or
-    // named tool, parallel_tool_calls false, a strict tool) is refused.
-    const bool glimmer           = impl_->architecture == Architecture::Glimmer;
-    const std::string model_name = glimmer ? "Muse Glimmer" : "Mistral 5";
-    if (constraint) {
+    // Basic tool protection is only the server's default for free tool calls. These formats generate such calls
+    // freely, and their decoders check them against the declarations. A constraint the client asked for (a required
+    // or named tool, parallel_tool_calls false, a strict tool) needs a grammar over the format's control tokens:
+    // Muse Glimmer has one (glimmer_grammar.h), Mistral 5 ([THINK]/[/THINK], [TOOL_CALLS]/[ARGS]) does not.
+    const bool glimmer = impl_->architecture == Architecture::Glimmer;
+    if (constraint && !glimmer) {
         throw RequestError(text::constraint_error_kind(constraint->kind),
-                           model_name + " has no constrained output: " +
-                               (glimmer ? "its answer is a message framed by control tokens"
-                                        : "its reasoning and tool calls are framed by special tokens") +
-                               " the output grammar cannot express");
+                           "Mistral 5 has no constrained output: its reasoning and tool calls are framed by special "
+                           "tokens the output grammar cannot express");
     }
     std::shared_ptr<const fi::ToolCallOutputContract> tools;
     if (tool_choice.mode != ToolChoiceMode::None) {
         ToolChoice free_choice   = tool_choice;
         free_choice.constraints  = ToolConstraintMode::Automatic;
         tools = fi::select_tool_call_contract(prompt.data_->tool_call_output, free_choice);
-        if (tools && tools->constrained) {
+        if (tools && tools->constrained && !glimmer) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                               model_name + " has no constrained tool calls: a required or named tool_choice, "
-                                            "parallel_tool_calls false and strict tools are not supported");
+                               "Mistral 5 has no constrained tool calls: a required or named tool_choice, "
+                               "parallel_tool_calls false and strict tools are not supported");
+        }
+    }
+    if (tools && tools->tools.empty()) tools.reset(); // an empty allowed_tools list: no tool may be called
+    std::unique_ptr<text::GrammarSession> matcher;
+    if (constraint || (tools && tools->constrained)) {
+        const RequestErrorKind kind = tools ? RequestErrorKind::InvalidToolConstraint
+                                            : text::constraint_error_kind(constraint->kind);
+        require_constrainable(impl_->defaults, caller_stop, output, kind);
+        if (tools) {
+            if (constraint) require_json_beside_tools(*constraint);
+            for (const auto& tool : tools->tools) {
+                if (tool.name.size() > output.tool_name_max_length)
+                    throw RequestError(kind, "tool name is outside the output contract: " + tool.name);
+            }
+        }
+        try {
+            matcher = fi::compile_glimmer_grammar(
+                impl_->grammars(), fi::glimmer_reply_start(*impl_->tokenizer, prompt.data_->token_ids),
+                tools.get(), constraint, prompt.data_->continuation_content);
+        } catch (const RequestError&) { throw; } catch (const std::invalid_argument& error) {
+            throw RequestError(kind, error.what());
         }
     }
     if (output.raw) {
@@ -1487,8 +1521,8 @@ OutputSession Frontend::make_framed_output_session(const PreparedPrompt& prompt,
                                                              output.preserve_special_tokens);
     }
     return OutputSession(impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning,
-                         thinking, nullptr, nullptr, {}, prompt.data_->continuation_content, false,
-                         std::move(decoder));
+                         thinking, nullptr, nullptr, std::move(matcher), prompt.data_->continuation_content,
+                         false, std::move(decoder));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

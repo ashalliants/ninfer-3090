@@ -138,6 +138,8 @@ submit 仍同步建立请求并返回 handle，冷编译可能延长这次调用
 
 NInfer 显式提供这些分类。上游 `TokenizerInfo` 对 special token 的默认判断不能代替模型 Frontend 的事实。适配可以通过 vendor 接口接收显式分类；不靠把所有控制 token 当作普通字符串来推断语义。
 
+Muse Glimmer 的消息封装由控制 token 组成。Frontend 为这几个 token 分配以字节 `0xFF` 开头的词表项；UTF-8 文本不含该字节，因此只有模型封装规则能匹配它们，请求的 grammar（包括 `Token(...)` 与 `ExcludeToken(...)`）不能。封装、reasoning 与正文合并为一个 grammar，见 [Glimmer 说明](glimmer-model.md#constrained-output)。
+
 ### 3.4 编译共享与内存
 
 每个 Frontend 持有与当前词表绑定的 compiler/cache。CompiledGrammar 不可变，OutputSession 持有共享引用。

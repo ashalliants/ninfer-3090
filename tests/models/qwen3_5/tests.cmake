@@ -96,38 +96,46 @@ ninfer_add_test(ninfer_mistral5_output_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_grammar ninfer_text ninfer::json)
 
+# A test of the whole Frontend on the host: STANDALONE with the frontend sources, so it builds without the kernels.
+function(ninfer_add_frontend_test name source)
+  set(_ninfer_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
+  ninfer_add_test(${name}
+    STANDALONE
+    SOURCES "${source}"
+            "${_ninfer_frontend}/frontend.cpp" "${_ninfer_frontend}/output_session.cpp"
+            "${_ninfer_frontend}/reasoning_loop.cpp" "${_ninfer_frontend}/chat_template.cpp"
+            "${_ninfer_frontend}/preparation_control.cpp" "${_ninfer_frontend}/bundled_templates.cpp"
+            "${_ninfer_frontend}/prompt_layout.cpp" "${_ninfer_frontend}/digest.cpp" "${_ninfer_frontend}/graft.cpp"
+            "${_ninfer_frontend}/control_vector.cpp" "${_ninfer_frontend}/processor.cpp"
+            "${_ninfer_frontend}/media_cache.cpp" "${_ninfer_frontend}/tool_call_parser.cpp"
+            "${_ninfer_frontend}/glimmer_grammar.cpp" "${_ninfer_frontend}/glimmer_output.cpp" "${_ninfer_frontend}/framed_output.cpp"
+            "${_ninfer_frontend}/mistral_output.cpp" "${_ninfer_frontend}/tool_contract.cpp"
+            "${_ninfer_frontend}/tool_grammar.cpp" "${_ninfer_frontend}/tokenizer.cpp"
+            "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/config.cpp"
+            "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+            "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+    NEEDS_SOURCE_DIR
+    LIBRARIES ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar ninfer_text ninfer_core ninfer_artifact
+              ninfer::json)
+  if(TARGET ${name})
+    include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
+    target_include_directories(${name} PRIVATE "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp")
+    target_include_directories(${name} SYSTEM PRIVATE
+      "${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
+    ninfer_embed_file(${name} "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_6.jinja"
+                      qwen3_6_chat_template)
+    ninfer_embed_file(${name} "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_8.jinja"
+                      qwen3_8_chat_template)
+  endif()
+endfunction()
+
 # The Frontend for NemoChonk (Mistral 5) on the host: prompts against mistral_common's ids, the model card's
 # sampling, and output sessions. Compares with the converted tokenizer only when NINFER_NEMOCHONK_TOKENIZER_DIR
-# names it. STANDALONE with the frontend sources, so it builds without the kernels.
-set(_ninfer_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
-ninfer_add_test(ninfer_nemochonk_frontend_test
-  STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_frontend.cpp"
-          "${_ninfer_frontend}/frontend.cpp" "${_ninfer_frontend}/output_session.cpp"
-          "${_ninfer_frontend}/reasoning_loop.cpp" "${_ninfer_frontend}/chat_template.cpp"
-          "${_ninfer_frontend}/preparation_control.cpp" "${_ninfer_frontend}/bundled_templates.cpp"
-          "${_ninfer_frontend}/prompt_layout.cpp" "${_ninfer_frontend}/digest.cpp" "${_ninfer_frontend}/graft.cpp"
-          "${_ninfer_frontend}/control_vector.cpp" "${_ninfer_frontend}/processor.cpp"
-          "${_ninfer_frontend}/media_cache.cpp" "${_ninfer_frontend}/tool_call_parser.cpp"
-          "${_ninfer_frontend}/glimmer_output.cpp" "${_ninfer_frontend}/framed_output.cpp"
-          "${_ninfer_frontend}/mistral_output.cpp" "${_ninfer_frontend}/tool_contract.cpp"
-          "${_ninfer_frontend}/tool_grammar.cpp" "${_ninfer_frontend}/tokenizer.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/config.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
-          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
-  NEEDS_SOURCE_DIR
-  LIBRARIES ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar ninfer_text ninfer_core ninfer_artifact
-            ninfer::json)
-if(TARGET ninfer_nemochonk_frontend_test)
-  include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
-  target_include_directories(ninfer_nemochonk_frontend_test PRIVATE "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp")
-  target_include_directories(ninfer_nemochonk_frontend_test SYSTEM PRIVATE
-    "${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
-  ninfer_embed_file(ninfer_nemochonk_frontend_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_6.jinja"
-                    qwen3_6_chat_template)
-  ninfer_embed_file(ninfer_nemochonk_frontend_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_8.jinja"
-                    qwen3_8_chat_template)
-endif()
+# names it.
+ninfer_add_frontend_test(ninfer_nemochonk_frontend_test "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_frontend.cpp")
+
+# Muse Glimmer's constrained output (glimmer_grammar.h), through the Frontend and its output session.
+ninfer_add_frontend_test(ninfer_glimmer_constraints_test "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_constraints.cpp")
 
 ninfer_add_test(ninfer_qwen3_5_graft_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graft_loader.cpp"

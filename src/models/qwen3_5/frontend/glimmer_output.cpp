@@ -127,6 +127,10 @@ struct Normalized {
 };
 
 Normalized normalize(std::string_view value, const Contract::Parameter* parameter) {
+    // A strict tool's string (an enum without a type, a reference): the grammar wrote it raw.
+    if (parameter != nullptr && parameter->encoding == Contract::Encoding::RawString) {
+        return {.json = json_string(value)};
+    }
     if (parameter == nullptr || parameter->policy != Contract::NormalizationPolicy::DeclaredTypes) {
         // The checkpoint's response parser: JSON when it parses, the raw text otherwise.
         const std::string_view json = trim(value);
@@ -146,6 +150,27 @@ Normalized normalize(std::string_view value, const Contract::Parameter* paramete
         if (ascii_case_equal(json, "false")) return {.json = "false"};
     }
     return {.disposition = Disposition::Mismatch, .json = json_string(value)};
+}
+
+// Where the value starting at `pos` ends: its first closing tag. A strict tool's JSON value may quote the tag inside
+// a string, so there it is the first one outside a string.
+std::size_t parameter_close(std::string_view body, std::size_t pos, const Contract::Parameter* parameter) {
+    if (parameter == nullptr || parameter->encoding != Contract::Encoding::Json) return body.find(kParamClose, pos);
+    bool quoted = false;
+    for (; pos < body.size(); ++pos) {
+        if (quoted) {
+            if (body[pos] == '\\') {
+                ++pos;
+            } else if (body[pos] == '"') {
+                quoted = false;
+            }
+        } else if (body[pos] == '"') {
+            quoted = true;
+        } else if (body.substr(pos, kParamClose.size()) == kParamClose) {
+            return pos;
+        }
+    }
+    return std::string_view::npos;
 }
 
 const Contract::Tool* find_tool(const Contract* contract, std::string_view name) {
@@ -213,17 +238,16 @@ GlimmerToolCallParse parse_glimmer_tool_calls(std::string_view body, const ToolC
             if (!consume(body, pos, kParamOpen)) return fail(ToolCallParseFallbackReason::MalformedStructure);
             const std::optional<std::string> key = name_attribute(body, pos);
             if (!key || key->empty()) return fail(ToolCallParseFallbackReason::MalformedStructure);
-            const std::size_t close = body.find(kParamClose, pos);
-            if (close == std::string_view::npos) return fail(ToolCallParseFallbackReason::MalformedStructure);
-            const std::string_view value = body.substr(pos, close - pos);
-            pos = close + kParamClose.size();
-
             const Contract::Parameter* parameter = nullptr;
             if (tool != nullptr) {
                 const auto it = std::find_if(tool->parameters.begin(), tool->parameters.end(),
                                              [&](const Contract::Parameter& p) { return p.name == *key; });
                 if (it != tool->parameters.end()) parameter = &*it;
             }
+            const std::size_t close = parameter_close(body, pos, parameter);
+            if (close == std::string_view::npos) return fail(ToolCallParseFallbackReason::MalformedStructure);
+            const std::string_view value = body.substr(pos, close - pos);
+            pos = close + kParamClose.size();
             Normalized normalized = normalize(value, parameter);
             if (tool != nullptr && parameter == nullptr) normalized.disposition = Disposition::Mismatch;
             if (normalized.disposition == Disposition::Omitted) {

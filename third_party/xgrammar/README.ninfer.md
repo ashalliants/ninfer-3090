@@ -33,6 +33,8 @@ The Qwen converter uses canonical tool framing, preserves raw-string assertions 
 exclusion, and emits argument numbers that the protocol JSON adapters can represent. Every
 free-form string argument (no pattern, no length bound) refers to the one shared raw-string rule,
 so its token masks are built once per grammar rather than once per parameter.
+The `glimmer_xml` format (Muse Glimmer) is an NInfer addition with the same rules as the Qwen
+converter and its own tags; its attribute names are escaped.
 The crossing-grammar rule cache also hashes groups of up to 64 mutually recursive rules (for example
 the raw-string automaton that excludes the closing delimiter, and the reasoning-prefix automaton)
 by colour refinement over twice the group size, so equal hashes still mean equal languages. Upstream

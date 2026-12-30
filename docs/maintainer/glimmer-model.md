@@ -533,13 +533,34 @@ reach the client.
 - `<|eot|>` (or `<|end_of_text|>`) ends the request. `<|eom|>` only closes a message.
 - A round may cross any number of channel changes. `PublishedOutput` holds a list of deltas rather than two.
 
+### Constrained output
+
+A constrained request compiles one grammar for the whole reply, message frame included (`glimmer_grammar.h`), so a
+single matcher follows the reasoning, the headers and the answer, and a speculative round may cross between them.
+
+- **Control tokens in a text grammar.** `<|start|>`, `<|message|>` and `<|eom|>` have no text, so the grammar's
+  vocabulary gives each a marker beginning with the byte `0xFF`. UTF-8 never contains that byte, so no text rule can
+  match a marker; only the frame's rules name them. Ordinary tokens holding the byte are forbidden, and a request's
+  GBNF `Token(...)`/`ExcludeToken(...)` cannot select a marked token. `<|eot|>` is the grammar's EOS.
+- **What a reply may be**, after any number of `to=self` messages of free text:
+
+  | Request | Then |
+  | --- | --- |
+  | JSON, grammar, choice or regex | one `to=user` message holding the constrained answer |
+  | the same with JSON, tools active | that answer, or calls |
+  | required or named tool | calls |
+  | strict tools, or `parallel_tool_calls: false`, with `auto` | a free `to=user` answer, or calls; `to=commentary` updates may come first |
+
+- **Calls** are one `<atem:invoke>` per message, as the template asks. A strict tool's arguments follow its schema
+  through XGrammar's `glimmer_xml` format: strings raw, everything else JSON, in declaration order.
+- **A continued answer** is constrained from the start of its text; it cannot be continued with a required call.
+- The server's default "basic" tool protection stays free generation, with calls checked after parsing.
+- A constrained row verifies the drafter's chain, not a [tree](dflash.md#tree-verification).
+
+`ninfer_glimmer_constraints_test` covers this through the Frontend, on the host.
+
 ### Not supported
 
-- **Constrained output.** JSON-schema and grammar constraints are refused. So are required or named
-  `tool_choice`, `parallel_tool_calls: false` and strict tools. The grammar engine works on the
-  vocabulary's text, and Glimmer's message framing is made of special tokens that have no text.
-  The server's default "basic" tool protection is downgraded to free generation, with calls checked
-  after parsing.
 - **Thinking budget and loop guard.** Glimmer has no early-close control sequence, so neither is enforced.
 - **Namespace tools.** The template renders `type: namespace` tools, but the server flattens Responses
   namespaces to `ns__fn` before the frontend sees them.

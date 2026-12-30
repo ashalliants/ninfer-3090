@@ -12,8 +12,9 @@ namespace ninfer::models::qwen3_5::frontend {
 namespace {
 using Json     = nlohmann::ordered_json;
 using Contract = ToolCallOutputContract;
+} // namespace
 
-xgrammar::Grammar arguments(const Contract::Tool& tool) {
+xgrammar::Grammar tool_arguments_grammar(const Contract::Tool& tool, xgrammar::JSONFormat format) {
     try {
         std::string source;
         if (tool.strict)
@@ -22,7 +23,7 @@ xgrammar::Grammar arguments(const Contract::Tool& tool) {
             source = R"({"type":"object","additionalProperties":{"type":"string"}})";
         return xgrammar::JSONSchemaToGrammar(
             source, false, std::nullopt, std::pair<std::string, std::string>{", ", ": "}, false,
-            std::nullopt, false, xgrammar::JSONFormat::kQwenXML, {});
+            std::nullopt, false, format, {});
     } catch (const RequestError& error) {
         throw RequestError(error.kind(), "tool '" + tool.name + "': " + error.what(),
                            "/" + std::to_string(tool.declaration_index) + "/parameters" +
@@ -46,6 +47,7 @@ xgrammar::Grammar arguments(const Contract::Tool& tool) {
     }
 }
 
+namespace {
 xgrammar::Grammar build(const Contract& contract, const std::optional<OutputConstraint>& body) {
     std::optional<xgrammar::Grammar> json;
     if (body) json = text::build_json_grammar(*body);
@@ -59,7 +61,8 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
     for (const auto& tool : contract.tools) {
         const auto body = !tool.strict && basic_arguments
                               ? *basic_arguments
-                              : xgrammar::SubGrammarAdder::Apply(&builder, arguments(tool));
+                              : xgrammar::SubGrammarAdder::Apply(
+                                    &builder, tool_arguments_grammar(tool, xgrammar::JSONFormat::kQwenXML));
         if (!tool.strict) basic_arguments = body;
         choices.push_back(builder.AddSequence(
             {builder.AddByteString("\n<function=" + tool.name + ">\n"), builder.AddRuleRef(body),
@@ -82,10 +85,8 @@ xgrammar::Grammar build(const Contract& contract, const std::optional<OutputCons
 }
 } // namespace
 
-std::unique_ptr<text::GrammarSession>
-compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
-                     std::string_view reasoning_close, std::string_view continuation,
-                     const std::optional<OutputConstraint>& body) {
+std::string tool_grammar_identity(const Contract& contract,
+                                  const std::optional<OutputConstraint>& body) {
     Json identity{{"qwen_tools", Json::array()},
                   {"required", contract.required},
                   {"parallel", contract.parallel}};
@@ -102,7 +103,15 @@ compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
         }
         identity["qwen_tools"].push_back(std::move(entry));
     }
-    return compiler.compile_model(
-        identity.dump(), [&] { return build(contract, body); }, reasoning_close, continuation);
+    return identity.dump();
+}
+
+std::unique_ptr<text::GrammarSession>
+compile_tool_grammar(text::GrammarCompiler& compiler, const Contract& contract,
+                     std::string_view reasoning_close, std::string_view continuation,
+                     const std::optional<OutputConstraint>& body) {
+    return compiler.compile_model(tool_grammar_identity(contract, body),
+                                  [&] { return build(contract, body); }, reasoning_close,
+                                  continuation);
 }
 } // namespace ninfer::models::qwen3_5::frontend

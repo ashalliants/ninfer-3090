@@ -43,15 +43,24 @@ private:
     friend class GrammarCompiler;
 };
 
+// A model's own framing around a constrained answer, for a format whose frame is not text
+// (`reasoning_close` covers a text one). `identity` names it in the compiler's cache.
+struct OutputFrame {
+    std::string identity;
+    std::function<xgrammar::Grammar(const xgrammar::Grammar& answer)> wrap;
+};
+
 class GrammarCompiler {
 public:
     // Empty entries explicitly identify forbidden/special IDs. EOS is supplied separately.
+    // `frame_tokens`: IDs whose entries only a model's frame may name, never a request's grammar.
     GrammarCompiler(std::vector<std::string> vocabulary, std::vector<std::int32_t> eos,
-                    std::size_t cache_bytes);
+                    std::size_t cache_bytes, std::vector<std::int32_t> frame_tokens = {});
     ~GrammarCompiler();
     [[nodiscard]] std::unique_ptr<GrammarSession> compile(const OutputConstraint& constraint,
                                                           std::string_view reasoning_close,
-                                                          std::string_view continuation);
+                                                          std::string_view continuation,
+                                                          const OutputFrame* frame = nullptr);
     // Model-owned composition, built only on a miss in the same bounded compiler cache.
     [[nodiscard]] std::unique_ptr<GrammarSession>
     compile_model(std::string_view identity, const std::function<xgrammar::Grammar()>& build,
