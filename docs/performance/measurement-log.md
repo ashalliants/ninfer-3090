@@ -34,33 +34,36 @@ after, before; both runs are shown.
 
 | New document | Mean first token, before | now | Last first token, before | now |
 |---|---:|---:|---:|---:|
-| 4.0K tokens | 4.5 / 4.5 s | **1.9 / 2.0 s** | 4.6 / 4.6 s | 2.1 / 2.0 s |
-| 7.9K tokens | 7.1 / 7.1 s | **3.4 / 3.4 s** | 9.1 / 9.1 s | 3.6 / 3.6 s |
-| 15.8K tokens | 17.1 / 16.7 s | **6.7 / 6.7 s** | 18.7 / 18.9 s | 6.9 / 6.9 s |
+| 4.0K tokens | 4.4 / 4.5 s | **1.9 / 1.9 s** | 4.5 / 4.6 s | 2.0 / 2.0 s |
+| 7.9K tokens | 7.7 / 7.1 s | **3.4 / 3.4 s** | 9.0 / 9.2 s | 3.6 / 3.6 s |
+| 15.8K tokens | 17.0 / 16.6 s | **6.6 / 6.6 s** | 18.6 / 18.8 s | 6.8 / 6.9 s |
 
-- **All four bursts** (the 7.9K size ran twice): 42.0 and 42.4 s before, 16.7 and 16.6 s now; 106,719 prompt tokens read
+- **All four bursts** (the 7.9K size ran twice): 41.6 and 42.1 s before, 16.4 and 16.7 s now; 106,719 prompt tokens read
   before, 36,127 now.
-- **Nothing shared:** one request alone waits 3.0-3.1 s for its first token either way. A burst that shares only the system prompt does the
-  same reading and finishes within 5% either way (7.5 s before, 7.2 s now), but its mean first token moved with the order the requests
-  were admitted in: 4.7 / 4.8 s before, 5.8 / 5.4 s now. Six such bursts in a separate run, on an earlier build of the change and without
-  the document bursts before them, averaged 4.80 / 4.89 s before and 4.79 / 5.05 s after.
-- **Text.** Greedy answers were identical in 16 of 17 requests. The other differs because a prompt read in different steps
-  rounds slightly differently, as with any cached prefix.
+- **Nothing shared:** one request alone waits 3.0 s for its first token either way. A burst that shares only the system prompt does the
+  same reading and finishes within 5% either way (7.4 / 7.5 s before, 7.2 / 7.1 s now), but its mean first token moved with the order the
+  requests were admitted in: 4.7 / 4.8 s before, 5.1 / 5.3 s now. Six such bursts in a separate run, on an earlier build of the change
+  and without the document bursts before them, averaged 4.80 / 4.89 s before and 4.79 / 5.05 s after.
+- **Text.** Greedy answers were identical in all four runs for 16 of 17 requests. A prompt read in different steps rounds slightly
+  differently, as with any cached prefix.
 
 **Many users at once.** `tools/bench/run_hosted_workload.py --preset bursty-32 --tenants 16 --duration-s 300`, with `--max-context 262144
 --kv-capacity 262144 --max-concurrency 8` and the other flags as above. One run each, on a saturated server, so read the times as indicative:
 
 | | Before | Now |
 |---|---:|---:|
-| Prompt tokens read by the 15 fan-out requests | 131,746 | **70,038** |
-| Their first token, mean | 24.8 s | **19.5 s** |
-| Every request's first token, median / mean | 19.2 / 24.5 s | **10.3 / 18.3 s** |
+| Prompt tokens read by the 15 fan-out requests | 127,779 | **47,645** |
+| Their first token, median / mean | 31.2 / 31.2 s | 25.6 / 31.1 s |
+| Every request's first token, median / mean | 30.2 / 36.0 s | **23.8 / 31.4 s** |
+| Every request's first token, 95th percentile | 78.5 s | 79.2 s |
 
-Three of the 15 still read a document one of their siblings read: they were waiting in the queue, and by the time they were looked at the first was past the
-point where they part.
+- **Repeats:** one of the 15 still read a document that one of its siblings read; an earlier build, which did not look at requests stuck
+  behind a slow one in the queue, had three.
+- **Spread between sessions:** the same pair with that earlier build, on the same day, ran faster on both sides: every request's first token went from
+  a median of 19.2 s to 10.3 s, and the fan-out requests' mean from 24.8 s to 19.5 s. Trust the token counts more than the times.
 
-**Throttling:** power cap only, except single 2 s samples with the software thermal flag: one in the second "before" burst run and one
-in each many-user run.
+**Throttling:** mostly the power cap. Some 2 s samples showed the software thermal flag: two in the second "now" burst run, one in the second
+"before" burst run, and two (before) and three (now) in the many-user runs.
 
 ## DFlash2 graph memory: several times the context with several lanes (RTX 3090, 2026-12-30)
 
