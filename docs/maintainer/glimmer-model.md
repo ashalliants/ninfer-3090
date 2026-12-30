@@ -76,7 +76,8 @@ work as they do for Qwen.
 - The tower does not fit beside DFlash2 at a useful context when resident (32,768 tokens miss by 1.7 GiB), so the
   launcher profile uses overlay. Overlay and resident gave the same answers to six greedy requests at a
   6,144-token context, where both fit.
-- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With BF16 KV, before
+- Cost: [encode times](../performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30). The tower's matrices have their own
+  tile table (`ops/linear/bf16/shapes/glimmer_vision.cu`) above 128 patches; the V100 keeps the general route. With BF16 KV, before
   the sliding KV ring, one lane kept 65,536 tokens; with two and four, vision took 1,024 tokens of the shared context.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).

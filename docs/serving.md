@@ -455,7 +455,7 @@ Muse Glimmer 1.5 takes images the same way, from an artifact with
 [its vision tower](weight-conversion.md#muse-glimmer-15-images), in user messages and tool results. An image
 takes up to 4,096 tokens (3.2 megapixels); larger ones are scaled down. It takes no video: send frames as images.
 Its tower is 3.6 GiB, so use overlay residency on a 24 GB card, as the tuned settings do. A 1280x720 image adds
-about 0.9 s before the first token ([measurements](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24));
+about 0.5 s of encoding before the first token ([measurements](performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30));
 `--vision-max-merged` makes images smaller and faster.
 
 ## Endpoints

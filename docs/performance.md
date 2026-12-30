@@ -148,10 +148,10 @@ Commands, ranges and every earlier result are behind the links.
 ### Muse Glimmer 1.5 30B
 
 RTX 3090 only, 315 W, WSL, with the `bf16` cache: **162.5** tok/s over eight chats, **253.1** on code and 49.2 without drafting.
-Reading a new 1280x720 image takes 0.85 s, on Windows, and text speed doesn't change with images on.
+Reading a new 1280x720 image takes 0.48 s, on Windows, and text speed doesn't change with images on.
 [Conditions](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-tree-verification-for-dflash2-2026-12-21) ·
 [several requests](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20) ·
-[images](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24) ·
+[images](performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30) ·
 [prompts](performance/measurement-log.md#muse-glimmer-15-an-int8-attention-kernel-for-k8i4-prompts-rtx-3090-2026-12-30) ·
 [context](performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)
 
