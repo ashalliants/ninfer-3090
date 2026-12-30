@@ -21,6 +21,7 @@ BLOCKED = [
     "ctest -L 'cpu|gpu'",
     "ctest -L cpu.*",
     "ctest -R build-host",
+    "ctest -L cpu --rerun-failed",
     "nsys profile -o x ./ninfer_bench.exe",
     "scripts/run.bat qwen38",
     "ncu.bat --set full build-ninja/bench/ninfer_bench.exe",
@@ -80,6 +81,7 @@ ALLOWED = [
     "$p = Get-Process ninfer-serve",
     "ctest --test-dir build-host --output-on-failure",
     "ctest -N -R kv",
+    "ctest --rerun-failed -N",
     "ctest --test-dir build-ninja -L cpu",
     "ctest --test-dir build-ninja -L '^cpu$' -j 4",
     "ctest --test-dir C:/w/build-host/ -R jinja",
@@ -152,6 +154,21 @@ class GuardTest(unittest.TestCase):
                 self.assertIsNotNone(needs_lock(f"pwsh -File ab.ps1 {program}", d), program)
                 self.assertIsNotNone(needs_lock(f"python runs.py {program}", d), program)
                 self.assertIsNone(needs_lock(f"pwsh -File held.ps1 {program}", d), program)
+            # Taking the lock for something else doesn't cover the program it was given.
+            hold = "Invoke-WithGpuLock { Write-Host 'preflight' }\n"
+            for name, text, blocked in (
+                ("a.ps1", hold + "& $args[0]\n", True),
+                ("b.ps1", hold + "Start-Process -Wait -FilePath $Exe\n", True),
+                ("c.ps1", hold + "[Diagnostics.Process]::Start($Exe)\n", True),
+                ("d.ps1", "function Go { & \"$Exe\" m }\n" + hold + "Go\n", True),
+                ("e.ps1", "function Go { & $Exe m }\n$n = 1\n$n += 1\nInvoke-WithGpuLock { Go }\n$n\n& $PSScriptRoot/x.ps1\n", False),
+                ("f.ps1", "$l = Enter-GpuLock\n$p = Start-Process $Exe\nExit-GpuLock $l\n$p.Id\n", False),
+                ("g.sh", "pwsh -c 'Invoke-WithGpuLock { echo }'\n\"$@\"\n", True),
+                ("h.sh", "pwsh -c 'Invoke-WithGpuLock { echo }'\nexec $1 m\n", True),
+            ):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+                self.assertEqual(needs_lock(f"pwsh -File {name} b/ninfer-serve", d) is not None, blocked, name)
             for build in ("-Targets ninfer-serve,ninfer_bench", "-Target ninfer_tests", "-Regex ninfer_a_test"):
                 self.assertIsNone(needs_lock(f"pwsh -File ab.ps1 {build}", d), build)
 

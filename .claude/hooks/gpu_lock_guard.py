@@ -54,6 +54,10 @@ WRAPPERS = {"timeout", "nohup", "env", "exec", "command", "start", "start-proces
 PROGRAM_OPTION = re.compile(r"-(f|file|filepath)$", re.I)
 VALUE_OPTIONS = {"-s", "-k", "-u", "-x", "-w", "-executionpolicy", "-ep", "-workingdirectory", "-argumentlist",
                  "-windowstyle", "-verb", "-redirectstandardoutput", "-redirectstandarderror", "-redirectstandardinput"}
+# How a PowerShell script starts a program held in a variable. In a shell or batch script, $x or %1 at the start does.
+GIVEN, ANY_VARIABLE = "the-program-it-was-given", "$"
+STARTS_VARIABLE = re.compile(r"(?<![&>])&\s*(?=['\"]?\$(?!PSScriptRoot))|\b(?:Start-Process|saps|Invoke-Expression|iex)\b(?=[^\n;|]*\$)"
+                             r"|\[[\w.]*Process\]::Start\b", re.I)
 UNREADABLE = "a GPU program in a command this check cannot parse"
 
 
@@ -170,10 +174,11 @@ def program_and_rest(segment):
 
 def runs_gpu_tests(tokens):
     """Whether a ctest call can run a gpu test: not when it only lists, or is held to the cpu label."""
+    if any(token == "-N" or token.startswith("--show-only") for token in tokens):
+        return False
+    rerun = "--rerun-failed" in tokens   # makes ctest ignore the label
     for token, value in zip(tokens, tokens[1:] + [""]):
-        if token == "-N" or token.startswith("--show-only"):
-            return False
-        if token in ("-L", "--label-regex") and value in ("cpu", "^cpu$"):
+        if token in ("-L", "--label-regex") and value in ("cpu", "^cpu$") and not rerun:
             return False      # several -L must all match, so one exact cpu is enough
         if token == "--test-dir" and base_name(value.rstrip("\\/")) == "build-host":
             return False
@@ -207,10 +212,17 @@ def script_uses_gpu(path, cwd, arguments=()):
         named = PYTHON_STARTS.search(text) or names_gpu_program(list(arguments))
         return bool(named and PYTHON_SPAWNS.search(code)) and not PYTHON_LOCKS.search(code)
     text = code
-    if names_gpu_program(list(arguments)) and not re.search(r"Invoke-WithGpuLock\b|Enter-GpuLock\b", code, re.I):
-        return True        # given the program to run
-    # A function that starts a GPU program is one itself: what matters is where it is called.
     starters, at = set(), 0
+    if names_gpu_program(list(arguments)):
+        if not re.search(r"Invoke-WithGpuLock\b|Enter-GpuLock\b", code, re.I):
+            return True
+        # It takes the lock: every start of a program held in a variable has to be under it.
+        if not path.lower().endswith(".ps1"):
+            starters.add(ANY_VARIABLE)
+        else:
+            starters.add(GIVEN)
+            text = STARTS_VARIABLE.sub(f"\n{GIVEN} ", text)
+    # A function that starts a GPU program is one itself: what matters is where it is called.
     while match := FUNCTION.search(text, at):
         end = block_end(text, match.end())
         if end is None:
@@ -248,6 +260,8 @@ def needs_lock(command, cwd=".", scripts=True, starters=()):
             continue
         if name == "ctest" and runs_gpu_tests(tokens):
             return "ctest"
+        if ANY_VARIABLE in starters and re.match(r"%[\w*~]|\$[\w@*{]", name):
+            return name
         if GPU_PROGRAM.fullmatch(name) or name in starters or re.sub(r"^\$\{?|\}$", "", name) in variables and name[0] == "$":
             return name
         if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd, tokens[1:]):
