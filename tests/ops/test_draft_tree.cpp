@@ -965,6 +965,257 @@ int run_attention_case(std::uint32_t window, std::vector<int> contexts, std::uin
     return failures;
 }
 
+// ---- the 27B's rk4v4 cache and recurrent records -----------------------------------------------
+
+// The four planes of an rk4v4 [256, 4 KV heads] cache.
+struct Rk4v4Planes {
+    static constexpr int kD = 256, kHkv = 4, kPage = kPagedKVPageSize;
+    std::vector<std::uint8_t> k, v;
+    std::vector<std::uint16_t> ks, vs;
+    DeviceBuffer d_k, d_v, d_ks, d_vs;
+
+    Rk4v4Planes(Random& random, int pages)
+        : k(rows(pages) * 128), v(rows(pages) * 128), ks(rows(pages) * 4), vs(rows(pages) * 8) {
+        const auto scale = [&](int exponent) {
+            return static_cast<std::uint16_t>((exponent << 10) | (random.next() & 0x3ff));
+        };
+        for (auto& x : k) x = static_cast<std::uint8_t>(random.next());
+        for (auto& x : v) {
+            x = static_cast<std::uint8_t>(((random.below(15) - 7) & 15) | (((random.below(15) - 7) & 15) << 4));
+        }
+        for (auto& x : ks) x = scale(8);  // 2^-7 * [1, 2): the append's range for unit rows
+        for (auto& x : vs) x = scale(12); // 2^-3 * [1, 2)
+        upload();
+    }
+
+    static std::size_t rows(int pages) { return static_cast<std::size_t>(pages) * kHkv * kPage; }
+
+    void upload() {
+        d_k  = to_device(k);
+        d_v  = to_device(v);
+        d_ks = to_device(ks);
+        d_vs = to_device(vs);
+    }
+
+    void bind(PagedKVBatchLayerView& view, const Tensor& tables, int pages) const {
+        view.k_pages       = Tensor(d_k.p, DType::U8, {128, kPage, kHkv, pages});
+        view.v_pages       = Tensor(d_v.p, DType::U8, {128, kPage, kHkv, pages});
+        view.k_scale_pages = Tensor(d_ks.p, DType::FP16, {4, kPage, kHkv, pages});
+        view.v_scale_pages = Tensor(d_vs.p, DType::FP16, {8, kPage, kHkv, pages});
+        view.block_tables  = tables;
+        view.head_dim      = kD;
+        view.num_kv_heads  = kHkv;
+        view.storage       = KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    }
+
+    void read_back() {
+        k  = from_device<std::uint8_t>(d_k, k.size());
+        v  = from_device<std::uint8_t>(d_v, v.size());
+        ks = from_device<std::uint16_t>(d_ks, ks.size());
+        vs = from_device<std::uint16_t>(d_vs, vs.size());
+    }
+};
+
+// A tree round over an rk4v4 cache against the chains it stands for. For every column of one row the
+// chain of its ancestors runs as an ordinary call over a copy of the cache: the outputs must agree
+// (the keys are summed in another order, so closely, not bit for bit), and once kv_cache_compact_tree
+// has moved the branch, so must the cache's rows, exactly. The queries point at the block's keys, so
+// a wrong mask moves an output far past the tolerance at any context.
+int run_rk4v4_tree_case(std::vector<int> contexts, int width, std::uint64_t seed) {
+    constexpr int kD = 256, kHq = 24, kHkv = 4, kPage = kPagedKVPageSize;
+    const int batch   = static_cast<int>(contexts.size());
+    std::string label = "causal_softmax_attention tree [256,24,4] rk4v4 W=" + std::to_string(width) + " contexts=";
+    for (int b = 0; b < batch; ++b) label += (b ? "," : "") + std::to_string(contexts[b]);
+    Random random(seed);
+    const int longest       = *std::max_element(contexts.begin(), contexts.end()) + width;
+    const int logical_pages = (longest + kPage - 1) / kPage + 1, physical = logical_pages * batch;
+    std::vector<int> tables(physical);
+    std::iota(tables.begin(), tables.end(), 0);
+    for (int i = physical - 1; i > 0; --i) std::swap(tables[i], tables[random.below(i + 1)]);
+    const auto d_tables = to_device(tables);
+    const Tensor t_tables(d_tables.p, DType::I32, {logical_pages, batch});
+    const Rk4v4Planes before(random, physical);
+
+    const std::size_t qs = static_cast<std::size_t>(kD) * kHq, kvs = static_cast<std::size_t>(kD) * kHkv;
+    auto q       = bf16_values(random, qs * width * batch, -0.3f, 0.3f);
+    const auto k = bf16_values(random, kvs * width * batch, -1.5f, 1.5f);
+    const auto v = bf16_values(random, kvs * width * batch, -1.0f, 1.0f);
+    for (int b = 0; b < batch; ++b)
+        for (int j = 0; j < width; ++j)
+            for (int h = 0; h < kHq; ++h)
+                for (int d = 0; d < kD; ++d)
+                    for (int i = 0; i < width; ++i)
+                        q[(static_cast<std::size_t>(b * width + j) * kHq + h) * kD + d] +=
+                            0.6f * k[(static_cast<std::size_t>(b * width + i) * kHkv + h / 6) * kD + d];
+    round_to_bf16(q);
+    std::vector<unsigned long long> masks(width * batch), sequential(width * batch);
+    for (int b = 0; b < batch; ++b)
+        for (int j = 0; j < width; ++j) {
+            masks[b * width + j] = j == 0 ? 1ull : masks[b * width + random.below(j)] | (1ull << j);
+            sequential[b * width + j] = (2ull << j) - 1ull;
+        }
+
+    int device = 0, sms = 0;
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
+    cuda_check(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device), "SM count");
+    const ops::AttentionHeadGeometry geometry{kD, kHq, kHkv};
+    const auto attend = [&](Rk4v4Planes& planes, const std::vector<float>& q_in, const std::vector<float>& k_in,
+                            const std::vector<float>& v_in, const std::vector<int>& rows,
+                            const std::vector<int>& valid, const std::vector<unsigned long long>* mask) {
+        const int n = static_cast<int>(rows.size());
+        std::vector<int> positions(width * n);
+        for (int b = 0; b < n; ++b)
+            for (int j = 0; j < width; ++j) positions[b * width + j] = contexts[rows[b]] + j;
+        auto d_q = to_device_bf16(q_in), d_k = to_device_bf16(k_in), d_v = to_device_bf16(v_in);
+        auto d_positions = to_device(positions), d_rows = to_device(rows), d_valid = to_device(valid);
+        DeviceBuffer d_masks, d_out(qs * width * n * 2);
+        if (mask) d_masks = to_device(*mask);
+        const ops::CausalAttentionExecutionEnvelope envelope{1, static_cast<std::uint32_t>(longest), mask != nullptr};
+        DeviceBuffer storage(std::max<std::size_t>(
+            256, ops::causal_softmax_attention_workspace_capacity_bytes(
+                     geometry, KvCacheStorage::RotatedLloyd4KeyInt4Value, envelope, n, width, width, {nullptr, sms})));
+        WorkspaceArena workspace(DeviceSpan{storage.p, storage.bytes});
+        PagedKVBatchLayerView cache{};
+        planes.bind(cache, t_tables, physical);
+        Tensor out(d_out.p, DType::BF16, {kD, kHq, width, n});
+        ops::causal_softmax_attention(
+            Tensor(d_q.p, DType::BF16, {kD, kHq, width, n}), Tensor(d_k.p, DType::BF16, {kD, kHkv, width, n}),
+            Tensor(d_v.p, DType::BF16, {kD, kHkv, width, n}), Tensor(d_positions.p, DType::I32, {width, n}),
+            Tensor(d_valid.p, DType::I32, {n}), Tensor(d_rows.p, DType::I32, {n}), geometry, 1.0f / 16.0f,
+            ops::CausalAttentionWindow{},
+            ops::CausalAttentionTree{mask ? Tensor(d_masks.p, DType::I64, {width, n}) : Tensor{}}, cache, envelope,
+            workspace, out, {nullptr, sms});
+        cuda_synchronize();
+        return from_device_bf16(d_out, qs * width * n);
+    };
+    const auto copy_planes = [&] {
+        Rk4v4Planes copy = [&] { Random unused(1); return Rk4v4Planes(unused, 1); }();
+        copy.k = before.k;
+        copy.v = before.v;
+        copy.ks = before.ks;
+        copy.vs = before.vs;
+        copy.upload();
+        return copy;
+    };
+    std::vector<int> all_rows(batch), all_valid(batch, width);
+    std::iota(all_rows.begin(), all_rows.end(), 0);
+    int failures = 0;
+
+    // A sequential tree is the chain: the same bits wherever the chain takes the same route.
+    if (longest > 160) {
+        auto a = copy_planes(), b = copy_planes();
+        if (attend(a, q, k, v, all_rows, all_valid, &sequential) != attend(b, q, k, v, all_rows, all_valid, nullptr))
+            failures += fail(label, "sequential masks differ from the chain");
+    }
+
+    double worst = 0;
+    for (int row = 0; row < batch; ++row)
+        for (int column = 0; column < width; ++column) {
+            auto tree_planes = copy_planes();
+            const auto tree  = attend(tree_planes, q, k, v, all_rows, all_valid, &masks);
+            std::vector<int> path;
+            for (int i = 0; i < width; ++i)
+                if ((masks[row * width + column] >> i) & 1ull) path.push_back(i);
+            const int depth = static_cast<int>(path.size());
+            std::vector<float> cq(qs * width), ck(kvs * width), cv(kvs * width);
+            for (int i = 0; i < depth; ++i) {
+                const std::size_t from = static_cast<std::size_t>(row) * width + path[i];
+                std::copy_n(&q[from * qs], qs, &cq[i * qs]);
+                std::copy_n(&k[from * kvs], kvs, &ck[i * kvs]);
+                std::copy_n(&v[from * kvs], kvs, &cv[i * kvs]);
+            }
+            auto chain_planes = copy_planes();
+            const auto chain  = attend(chain_planes, cq, ck, cv, {row}, {depth}, nullptr);
+            double error = 0, norm = 0;
+            for (std::size_t e = 0; e < qs; ++e) {
+                const double want = chain[(depth - 1) * qs + e];
+                const double got  = tree[(static_cast<std::size_t>(row) * width + column) * qs + e];
+                error += (got - want) * (got - want);
+                norm += want * want;
+            }
+            worst = std::max(worst, std::sqrt(error / std::max(norm, 1e-30)));
+
+            // The branch moved to the chain's places.
+            for (int i = depth; i < width; ++i) path.push_back(i);
+            auto d_path = to_device(path), d_base = to_device(std::vector<int>{contexts[row]}),
+                 d_row = to_device(std::vector<int>{row});
+            PagedKVBatchLayerView view{};
+            tree_planes.bind(view, t_tables, physical);
+            ops::kv_cache_compact_tree(std::span(&view, 1), Tensor(d_path.p, DType::I32, {width, 1}),
+                                       Tensor(d_base.p, DType::I32, {1}), Tensor(d_row.p, DType::I32, {1}), nullptr);
+            cuda_synchronize();
+            tree_planes.read_back();
+            chain_planes.read_back();
+            const auto same = [&](const auto& a, const auto& b) {
+                const std::size_t unit = a.size() / Rk4v4Planes::rows(physical);
+                for (int i = 0; i < depth; ++i)
+                    for (int h = 0; h < kHkv; ++h) {
+                        const int position = contexts[row] + i;
+                        const int page     = tables[row * logical_pages + position / kPage];
+                        const std::size_t at =
+                            ((static_cast<std::size_t>(page) * kHkv + h) * kPage + position % kPage) * unit;
+                        if (!std::equal(&a[at], &a[at] + unit, &b[at])) return false;
+                    }
+                return true;
+            };
+            if (!same(tree_planes.k, chain_planes.k) || !same(tree_planes.v, chain_planes.v) ||
+                !same(tree_planes.ks, chain_planes.ks) || !same(tree_planes.vs, chain_planes.vs))
+                failures += fail(label, "compacted cache rows of column " + std::to_string(column) + " differ");
+        }
+    if (!(worst < 4.0e-3)) failures += fail(label, "relative L2 " + std::to_string(worst));
+    std::cout << (failures ? "FAIL " : "PASS ") << label << " worst relative L2 " << worst << '\n';
+    return failures;
+}
+
+int run_replay_compact_case(std::uint64_t seed) {
+    const std::string label = "gdn_replay_compact_tree seed=" + std::to_string(seed);
+    constexpr int layers = 3, capacity = 4, batch = 2, width = 8;
+    Random random(seed);
+    LayoutBuilder builder;
+    const auto layout = plan_gdn_replay_records(builder, {.layers          = layers,
+                                                          .record_capacity = capacity,
+                                                          .width           = width,
+                                                          .conv_channels   = 10240,
+                                                          .qk_heads        = 16,
+                                                          .value_heads     = 48,
+                                                          .key_dim         = 128,
+                                                          .value_dim       = 128});
+    DeviceBuffer backing(builder.finish());
+    const GdnReplayRecords records(DeviceSpan{backing.p, backing.bytes}, layout);
+    std::vector<int> path;
+    for (int b = 0; b < batch; ++b) {
+        const auto p = increasing_path(random, width);
+        path.insert(path.end(), p.begin(), p.end());
+    }
+    const Tensor* const planes[] = {&records.conv, &records.key, &records.value, &records.gate};
+    std::vector<std::vector<std::uint16_t>> want;
+    for (const Tensor* plane : planes) {
+        std::vector<std::uint16_t> bits(plane->bytes() / 2);
+        for (auto& x : bits) x = static_cast<std::uint16_t>(random.next());
+        cuda_check(cudaMemcpy(plane->data, bits.data(), plane->bytes(), cudaMemcpyHostToDevice), "upload");
+        const std::size_t column = bits.size() / (layers * capacity * width);
+        for (int l = 0; l < layers; ++l)
+            for (int b = 0; b < batch; ++b)
+                for (int i = 1; i < width; ++i) {
+                    const std::size_t row = static_cast<std::size_t>(l * capacity + b) * width;
+                    const int from        = path[b * width + i];
+                    if (from != i) std::copy_n(&bits[(row + from) * column], column, &bits[(row + i) * column]);
+                }
+        want.push_back(std::move(bits));
+    }
+    const auto d_path = to_device(path);
+    ops::gdn_replay_compact_tree(records, Tensor(d_path.p, DType::I32, {width, batch}), nullptr);
+    cuda_synchronize();
+    int failures = 0;
+    for (std::size_t p = 0; p < want.size(); ++p) {
+        std::vector<std::uint16_t> got(want[p].size());
+        cuda_check(cudaMemcpy(got.data(), planes[p]->data, planes[p]->bytes(), cudaMemcpyDeviceToHost), "download");
+        failures += verify_exact((label + " plane " + std::to_string(p)).c_str(), got, want[p]);
+    }
+    std::cout << (failures ? "FAIL " : "PASS ") << label << '\n';
+    return failures;
+}
+
 int run_all() {
     int failures = 0;
     for (std::uint64_t seed = 1; seed <= 4; ++seed) {
@@ -993,6 +1244,23 @@ int run_all() {
     failures += run_attention_case(2048, {2100, 5}, 8, true);
     // Up to 8 columns the V100 has a k8i4 kernel of its own, without tree masks.
     failures += run_attention_case(0, {20}, 9, true, 8);
+    failures += run_replay_compact_case(1);
+    failures += run_replay_compact_case(2);
+    // Every kernel shape of the rk4v4 tree route: widths 4 to 8, and at the widest each key band.
+    if (ops::causal_softmax_attention_tree_supported({256, 24, 4}, KvCacheStorage::RotatedLloyd4KeyInt4Value, 8)) {
+        failures += run_rk4v4_tree_case({20}, 8, 21);
+        failures += run_rk4v4_tree_case({140}, 8, 22);
+        failures += run_rk4v4_tree_case({700}, 8, 23);
+        failures += run_rk4v4_tree_case({3001}, 8, 24);
+        failures += run_rk4v4_tree_case({9000}, 8, 25);
+        failures += run_rk4v4_tree_case({60, 1500}, 8, 26);
+        failures += run_rk4v4_tree_case({200}, 4, 27);
+        failures += run_rk4v4_tree_case({1100, 90}, 4, 28);
+        failures += run_rk4v4_tree_case({200}, 5, 29);
+        failures += run_rk4v4_tree_case({1100, 90}, 5, 30);
+        failures += run_rk4v4_tree_case({200}, 6, 31);
+        failures += run_rk4v4_tree_case({200}, 7, 32);
+    }
     return failures;
 }
 

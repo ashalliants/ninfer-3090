@@ -159,6 +159,7 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
         input.k += static_cast<std::int64_t>(kCausalHeadDim) * Geometry::KVHeads * column_base;
         input.v += static_cast<std::int64_t>(kCausalHeadDim) * Geometry::KVHeads * column_base;
     }
+    if constexpr (CacheInput::tree) { input.ancestor_masks += column_base; }
     const int table_row = table_rows == nullptr ? 0 : table_rows[batch];
     const std::int32_t* block_table =
         block_tables + static_cast<std::int64_t>(table_row) * table_stride;
@@ -834,6 +835,20 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
             causal_small_t_tc_row_to_qt<Geometry>(row1, TokenTile, kv_head, q_head1, token1);
             const int qabs0 = (row0 < RowCount) ? pos[token0] : -1;
             const int qabs1 = (row1 < RowCount) ? pos[token1] : -1;
+            // Whether a query row sees a key: every key up to its own, or in a tree the keys before
+            // the block (its first position is first_pos) and its marked columns.
+            unsigned long long marked0 = 0, marked1 = 0;
+            if constexpr (CacheInput::tree) {
+                if (row0 < RowCount) { marked0 = input.ancestor_masks[token0]; }
+                if (row1 < RowCount) { marked1 = input.ancestor_masks[token1]; }
+            }
+            const auto sees = [&](int key, int qabs, unsigned long long marked) {
+                if constexpr (CacheInput::tree) {
+                    return key < first_pos || ((marked >> (key - first_pos)) & 1ULL) != 0;
+                } else {
+                    return key <= qabs;
+                }
+            };
             float bm0 = -CUDART_INF_F, bm1 = -CUDART_INF_F;
 #pragma unroll
             for (int nt = 0; nt < QKNt; ++nt) {
@@ -842,19 +857,19 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
                 const int key0 = k0 + col0;
                 const int key1 = k0 + col1;
                 score[nt][0] =
-                    (row0 < RowCount && key0 >= split_start && key0 < split_end && key0 <= qabs0)
+                    (row0 < RowCount && key0 >= split_start && key0 < split_end && sees(key0, qabs0, marked0))
                         ? score[nt][0] * scale
                         : -CUDART_INF_F;
                 score[nt][1] =
-                    (row0 < RowCount && key1 >= split_start && key1 < split_end && key1 <= qabs0)
+                    (row0 < RowCount && key1 >= split_start && key1 < split_end && sees(key1, qabs0, marked0))
                         ? score[nt][1] * scale
                         : -CUDART_INF_F;
                 score[nt][2] =
-                    (row1 < RowCount && key0 >= split_start && key0 < split_end && key0 <= qabs1)
+                    (row1 < RowCount && key0 >= split_start && key0 < split_end && sees(key0, qabs1, marked1))
                         ? score[nt][2] * scale
                         : -CUDART_INF_F;
                 score[nt][3] =
-                    (row1 < RowCount && key1 >= split_start && key1 < split_end && key1 <= qabs1)
+                    (row1 < RowCount && key1 >= split_start && key1 < split_end && sees(key1, qabs1, marked1))
                         ? score[nt][3] * scale
                         : -CUDART_INF_F;
                 bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));

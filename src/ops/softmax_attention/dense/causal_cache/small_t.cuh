@@ -21,12 +21,24 @@ inline constexpr int kCausalHeadDim = 256;
 
 struct CausalAppendInput {
     static constexpr bool writes_cache = true;
+    static constexpr bool tree         = false;
     const __nv_bfloat16* k;
     const __nv_bfloat16* v;
 };
 
+// An append whose columns are a draft tree's (CausalAttentionTree): column j attends the keys before
+// the block and the block columns ancestor_masks [W,B] marks.
+struct CausalTreeAppendInput {
+    static constexpr bool writes_cache = true;
+    static constexpr bool tree         = true;
+    const __nv_bfloat16* k;
+    const __nv_bfloat16* v;
+    const unsigned long long* ancestor_masks;
+};
+
 struct CausalCachedInput {
     static constexpr bool writes_cache = false;
+    static constexpr bool tree         = false;
 };
 
 template <typename Geometry>

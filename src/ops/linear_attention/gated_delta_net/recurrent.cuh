@@ -9,6 +9,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail::gated_delta_net {
 
@@ -83,18 +84,21 @@ __device__ __forceinline__ RawQkLane load_raw_qk_lane(const __nv_bfloat16* base,
     return out;
 }
 
+// Returns the factor the lane was scaled by.
 template <bool Normalize>
-__device__ __forceinline__ void normalize_qk_lane(float (&value)[kQkPerLane], int lane) {
+__device__ __forceinline__ float normalize_qk_lane(float (&value)[kQkPerLane], int lane) {
+    float inv = 1.0f;
     if constexpr (Normalize) {
         float sum = 0.0f;
 #pragma unroll
         for (int i = 0; i < kQkPerLane; ++i) { sum += value[i] * value[i]; }
-        sum       = warp_reduce_sum(sum);
-        float inv = lane == 0 ? rsqrtf(sum + kQkL2NormEps) : 0.0f;
-        inv       = __shfl_sync(kFullWarpMask, inv, 0);
+        sum = warp_reduce_sum(sum);
+        inv = lane == 0 ? rsqrtf(sum + kQkL2NormEps) : 0.0f;
+        inv = __shfl_sync(kFullWarpMask, inv, 0);
 #pragma unroll
         for (int i = 0; i < kQkPerLane; ++i) { value[i] *= inv; }
     }
+    return inv;
 }
 
 __device__ __forceinline__ RawValueLane load_value_lane(const __nv_bfloat16* base, int lane,
@@ -119,9 +123,17 @@ __device__ __forceinline__ RawGatePair load_record_gate(const uint2* gate, std::
     return {bits, __uint_as_float(bits.x), __uint_as_float(bits.y)};
 }
 
+// What one transition did to a warp's state rows: state[r] = alpha * state[r] + delta[r] * key.
+struct GdnUpdate {
+    float alpha;
+    float delta[kDvPerWarp];
+};
+
+// `applied`, when given, receives the transition's update.
 __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
                                                      const float (&key)[kQkPerLane], float v_local,
-                                                     float g, float beta) {
+                                                     float g, float beta,
+                                                     GdnUpdate* applied = nullptr) {
 #if defined(NINFER_SM70)
     const float alpha = expf(g);
     float p[kDvPerWarp];
@@ -151,6 +163,7 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         const float delta = __shfl_sync(0xffffffff, delta_lane, 8 * r, kWarpSize);
+        if (applied != nullptr) { applied->delta[r] = delta; }
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = fmaf(delta, key[c], alpha * state[r][c]); }
     }
@@ -166,11 +179,31 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
 
         const float v_r   = __shfl_sync(0xffffffff, v_local, r, kWarpSize);
         const float delta = beta * (v_r - alpha * partial);
+        if (applied != nullptr) { applied->delta[r] = delta; }
 
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
     }
 #endif
+    if (applied != nullptr) { applied->alpha = alpha; }
+}
+
+// Applies a transition's update again, with apply_gdn_transition's arithmetic, so a state rebuilt
+// from the same start is the same bits.
+__device__ __forceinline__ void replay_gdn_update(float (&state)[kDvPerWarp][kQkPerLane],
+                                                  const float (&key)[kQkPerLane],
+                                                  const GdnUpdate& update) {
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) {
+#if defined(NINFER_SM70)
+            state[r][c] = fmaf(update.delta[r], key[c], update.alpha * state[r][c]);
+#else
+            state[r][c] = update.alpha * state[r][c] + update.delta[r] * key[c];
+#endif
+        }
+    }
 }
 
 template <bool Normalize>
@@ -775,10 +808,29 @@ __device__ __forceinline__ RawQkLane staged_qk_lane(const __nv_bfloat16 (&row)[k
     return out;
 }
 
-template <bool Masked, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked>
+// Draft-tree windows: what each column's transition did, per warp, so a column can start from any
+// earlier column's state instead of its neighbour's.
+struct RecordTreeUpdate {
+    GdnUpdate update;
+    float key_scale; // the key's normalization factor
+};
+
+struct RecordTreeStage {
+    RecordTreeUpdate applied[kRecordMaxTokens][kNumWarps];
+};
+
+struct RecordNoTreeStage {};
+
+// Tree: ancestor_masks I64 [T,B] is a draft tree's topology (CausalAttentionTree): column n's
+// recurrence follows the columns of its mask, not the n columns before it. A column whose parent is
+// the previous column continues the running state; any other rebuilds its parent's from the initial
+// one by replaying its ancestors' updates. A sequential mask never rebuilds.
+template <bool Masked, class StateT, GdnHeadMap Map = GdnHeadMap::Blocked, bool Tree = false>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
-    recurrent_record_kernel(RecordAccess<Masked, StateT, Map> access) {
+    recurrent_record_kernel(RecordAccess<Masked, StateT, Map> access,
+                            const unsigned long long* ancestor_masks) {
     __shared__ RecordStage stage;
+    __shared__ std::conditional_t<Tree, RecordTreeStage, RecordNoTreeStage> tree_stage;
     const RecurrentCoordinates coord = access.coordinates();
     const std::int32_t valid         = access.active_columns(coord);
     const int tid                    = coord.warp * kWarpSize + coord.lane;
@@ -804,6 +856,15 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     }
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
+    float initial[Tree ? kDvPerWarp : 1][kQkPerLane];
+    if constexpr (Tree) {
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { initial[r][c] = state[r][c]; }
+        }
+        ancestor_masks += static_cast<std::int64_t>(coord.batch) * access.width;
+    }
     cp_commit();
     cp_wait<0>();
     __syncthreads();
@@ -811,8 +872,26 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     // run_recurrent_sequence<true, RecordEffects> over the staged inputs, operation for operation.
     RawQkLane key = staged_qk_lane(stage.key[0], coord.dqk_base);
     RecordEffects::observe_key(access, coord, 0, key);
-    normalize_qk_lane<true>(key.value, coord.lane);
+    float key_scale = normalize_qk_lane<true>(key.value, coord.lane);
     for (std::int32_t token = 0; token < valid; ++token) {
+        if constexpr (Tree) {
+            unsigned long long ancestors = ancestor_masks[token] & ((1ULL << token) - 1ULL);
+            if (token > 0 && ((ancestors >> (token - 1)) & 1ULL) == 0) {
+#pragma unroll
+                for (int r = 0; r < kDvPerWarp; ++r) {
+#pragma unroll
+                    for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = initial[r][c]; }
+                }
+                for (; ancestors != 0; ancestors &= ancestors - 1ULL) {
+                    const int column = __ffsll(static_cast<long long>(ancestors)) - 1;
+                    const RecordTreeUpdate& applied = tree_stage.applied[column][coord.warp];
+                    RawQkLane earlier = staged_qk_lane(stage.key[column], coord.dqk_base);
+#pragma unroll
+                    for (int c = 0; c < kQkPerLane; ++c) { earlier.value[c] *= applied.key_scale; }
+                    replay_gdn_update(state, earlier.value, applied.update);
+                }
+            }
+        }
         const float g    = stage.g[token];
         const float beta = stage.beta[token];
         const RawGatePair gate{make_uint2(__float_as_uint(g), __float_as_uint(beta)), g, beta};
@@ -823,12 +902,21 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         }
         RecordEffects::observe_value_gate(access, coord, token, value, gate);
 
-        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        if constexpr (Tree) {
+            GdnUpdate update;
+            apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta, &update);
+            if (coord.lane == 0) {
+                tree_stage.applied[token][coord.warp] = RecordTreeUpdate{update, key_scale};
+            }
+            __syncwarp(); // a later column's lanes read it
+        } else {
+            apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        }
 
         if (token + 1 < valid) {
             key = staged_qk_lane(stage.key[token + 1], coord.dqk_base);
             RecordEffects::observe_key(access, coord, token + 1, key);
-            normalize_qk_lane<true>(key.value, coord.lane);
+            key_scale = normalize_qk_lane<true>(key.value, coord.lane);
         }
 
         RawQkLane query = staged_qk_lane(stage.query[token], coord.dqk_base);

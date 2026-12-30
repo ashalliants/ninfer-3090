@@ -253,6 +253,98 @@ std::vector<std::int32_t> ragged(std::int32_t width, std::int32_t batch) {
     return valid;
 }
 
+// A draft tree's masks (ancestor_masks): every column's q, k and v are, bit for bit, those of the last
+// column of the chain of its ancestors, and the record holds the projections in column order.
+int run_tree_case(DevicePackedWeight& qk, DevicePackedWeight& value_z, std::int32_t width,
+                  std::int32_t batch, std::uint32_t seed) {
+    constexpr std::int32_t kHidden = 5120, kValueRows = 6144, kChannels = 10240, kSlots = 4;
+    const std::string label   = "tree T=" + std::to_string(width) + " B=" + std::to_string(batch);
+    const std::size_t columns = static_cast<std::size_t>(width) * batch;
+    const std::vector<float> x = make_bf16_activation(kHidden, width * batch, seed);
+    const auto conv_bits  = make_bf16_bits(static_cast<std::size_t>(kChannels) * 4, seed + 1, -0.02F, 0.02F);
+    const auto state_bits = make_bf16_bits(static_cast<std::size_t>(kChannels) * 3 * kSlots, seed + 2, -0.05F, 0.05F);
+    auto d_conv = to_device(conv_bits);
+    auto d_state = to_device(state_bits);
+    std::vector<unsigned long long> masks(columns);
+    std::uint32_t draw = seed;
+    for (std::size_t c = 0; c < columns; ++c) {
+        const std::int32_t n = static_cast<std::int32_t>(c % width);
+        draw                 = draw * 1664525U + 1013904223U;
+        masks[c]             = n == 0 ? 1ULL : masks[c - n + (draw >> 8) % n] | (1ULL << n);
+    }
+    struct Outputs {
+        std::vector<std::uint16_t> q, k, v, record;
+    };
+    const auto run = [&](const std::vector<float>& x_in, const std::vector<std::int32_t>& slot_in,
+                         const std::vector<std::int32_t>& valid_in,
+                         const std::vector<unsigned long long>* mask_in) {
+        const auto rows     = static_cast<std::int32_t>(slot_in.size());
+        const std::size_t n = static_cast<std::size_t>(width) * rows;
+        auto d_x = to_device_bf16(x_in);
+        auto d_slots = to_device(slot_in);
+        auto d_valid = to_device(valid_in);
+        DeviceBuffer d_masks, d_q(n * kQueryRows * 2), d_k(n * kKeyRows * 2), d_v(n * kValueRows * 2),
+            d_z(n * kValueRows * 2), d_record(n * kChannels * 2);
+        if (mask_in != nullptr) { d_masks = to_device(*mask_in); }
+        WorkspaceArena workspace(std::max<std::size_t>(
+            256, ops::gdn_input_proj_conv_record_workspace_capacity_bytes(kQueryRows, kKeyRows, kValueRows, rows,
+                                                                          width, width)));
+        Tensor q(d_q.p, DType::BF16, {kQueryRows, width, rows}), k(d_k.p, DType::BF16, {kKeyRows, width, rows});
+        Tensor v(d_v.p, DType::BF16, {kValueRows, width, rows}), z(d_z.p, DType::BF16, {kValueRows, width, rows});
+        Tensor record(d_record.p, DType::BF16, {kChannels, width, rows});
+        ops::gdn_input_proj_conv_record(
+            Tensor(d_x.p, DType::BF16, {kHidden, width, rows}), qk.view(), value_z.view(),
+            Tensor(d_conv.p, DType::BF16, {kChannels, 4}), Tensor(d_state.p, DType::BF16, {kChannels, 3, kSlots}),
+            Tensor(d_valid.p, DType::I32, {rows}), Tensor(d_slots.p, DType::I32, {rows}), record, q, k, v, z,
+            ops::LinearPolicy::A16Only, workspace, nullptr,
+            mask_in != nullptr ? Tensor(d_masks.p, DType::I64, {width, rows}) : Tensor{});
+        cuda_synchronize();
+        return Outputs{from_device<std::uint16_t>(d_q, n * kQueryRows), from_device<std::uint16_t>(d_k, n * kKeyRows),
+                       from_device<std::uint16_t>(d_v, n * kValueRows), from_device<std::uint16_t>(d_record, n * kChannels)};
+    };
+    std::vector<std::int32_t> slots(batch);
+    for (std::int32_t b = 0; b < batch; ++b) { slots[b] = (b * 3 + 1) % kSlots; }
+    const Outputs tree = run(x, slots, std::vector<std::int32_t>(batch, width), &masks);
+    int failures       = 0;
+    // As many chains a call as the tree has rows: the projection rounds differently at another W * B.
+    for (std::size_t first = 0; first < columns; first += batch) {
+        const std::size_t count = batch;
+        std::vector<float> chain_x(count * width * kHidden);
+        std::vector<std::int32_t> chain_slots(count), depth(count);
+        std::vector<std::size_t> source(count * width);
+        for (std::size_t c = 0; c < count; ++c) {
+            const std::size_t column = first + c, row = column / width;
+            chain_slots[c] = slots[row];
+            for (std::int32_t i = 0; i < width; ++i) {
+                if (((masks[column] >> i) & 1ULL) == 0) { continue; }
+                source[c * width + depth[c]] = row * width + i;
+                std::copy_n(&x[(row * width + i) * kHidden], kHidden, &chain_x[(c * width + depth[c]) * kHidden]);
+                ++depth[c];
+            }
+        }
+        const Outputs chain = run(chain_x, chain_slots, depth, nullptr);
+        const auto same     = [&](const std::vector<std::uint16_t>& a, std::size_t at,
+                              const std::vector<std::uint16_t>& b, std::size_t bt, std::size_t rows) {
+            return std::equal(&a[at * rows], &a[at * rows] + rows, &b[bt * rows]);
+        };
+        for (std::size_t c = 0; c < count; ++c) {
+            const std::size_t last = c * width + depth[c] - 1, column = first + c;
+            if (!same(chain.q, last, tree.q, column, kQueryRows) || !same(chain.k, last, tree.k, column, kKeyRows) ||
+                !same(chain.v, last, tree.v, column, kValueRows)) {
+                std::cerr << label << ": column " << column << " is not its branch's chain\n";
+                ++failures;
+            }
+            for (std::int32_t i = 0; i < depth[c]; ++i) {
+                if (!same(chain.record, c * width + i, tree.record, source[c * width + i], kChannels)) {
+                    std::cerr << label << ": the record of column " << source[c * width + i] << " differs\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 int run_q4_q5() {
     constexpr std::int32_t kHidden    = 5120;
     constexpr std::int32_t kValueRows = 6144;
@@ -294,6 +386,10 @@ int run_q4_q5() {
         failures += run(width, 8, ragged(width, 8), 1450U + width);
     }
     failures += run(5, 3, {5, 3, 1}, 1491U);
+    failures += run_tree_case(qk, value_z, 8, 1, 1501U);
+    failures += run_tree_case(qk, value_z, 8, 3, 1511U);
+    failures += run_tree_case(qk, value_z, 4, 1, 1521U);
+    failures += run_tree_case(qk, value_z, 16, 2, 1531U);
     failures += run(4, 4, {4, 3, 2, 1}, 1492U);
     // R7-review trial: the batched organisation whose aggregate column count is 8, which is inside the
     // range the fused template covers when the request is read from the flattened token axis. The dense
