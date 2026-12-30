@@ -42,6 +42,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 # powershell -File (build.bat) hands `a,b` over as one string, not a list.
 if ($Target) { $Target = @($Target -split ',') }
+if ($Test -and $Target) { throw '-Test runs the whole suite, so it needs everything built: leave out -Target.' }
 if (-not $BuildDir) { $BuildDir = Join-Path $RepoRoot 'build-ninja' }
 
 # The packager ships bench\ninfer_bench.exe alongside the CLI and the server, but
@@ -119,8 +120,8 @@ try {
 
     $buildArgs = @('--build', $BuildDir)
     # A release is exactly these three products; building `all` also compiles tools the archive
-    # does not ship.
-    if (-not $Target -and $Package) { $Target = @('ninfer', 'ninfer-serve', 'ninfer_bench') }
+    # does not ship. -Test needs `all`.
+    if (-not $Target -and $Package -and -not $Test) { $Target = @('ninfer', 'ninfer-serve', 'ninfer_bench') }
     if ($Target) { $buildArgs += @('--target') + $Target }
     cmake @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
