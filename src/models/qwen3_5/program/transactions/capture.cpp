@@ -11,6 +11,18 @@ namespace {
 bool has_role(const CaptureGroup& group, runtime::CheckpointRole role) {
     return std::find(group.roles.begin(), group.roles.end(), role) != group.roles.end();
 }
+
+// Adds a SharedPrefix capture to `groups`, which are in frontier order, at or after `first`.
+void add_shared_role(std::vector<CaptureGroup>& groups, std::size_t first, const CaptureGroup& group) {
+    const auto it = std::lower_bound(
+        groups.begin() + static_cast<std::ptrdiff_t>(first), groups.end(), group.frontier,
+        [](const CaptureGroup& entry, std::uint32_t frontier) { return entry.frontier < frontier; });
+    if (it == groups.end() || it->frontier != group.frontier) {
+        groups.insert(it, group);
+    } else if (!has_role(*it, runtime::CheckpointRole::SharedPrefix)) {
+        it->roles.push_back(runtime::CheckpointRole::SharedPrefix);
+    }
+}
 } // namespace
 
 CaptureReservation::~CaptureReservation() {
@@ -140,6 +152,33 @@ bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestCont
     if (!reserve_capture_destination(sequence.lane, frontier)) { return false; }
     // A Host destination is written by a copy of the frozen state after the frontier call.
     return !request.capture_reservation->host.has_value();
+}
+
+std::optional<std::uint32_t> ProgramImpl::add_shared_capture(RequestBasePlan& base,
+                                                             SequenceHandle sequence,
+                                                             std::uint32_t common) {
+    if (!valid_sequence(sequence)) { throw std::logic_error("capture has a stale lane"); }
+    auto* const plan = base.impl_.get();
+    auto& request    = requests[ContractAccess::lane(sequence).value];
+    const std::uint32_t frontier = common - common % kPagedKVPageSize;
+    // A lossy request's prefill may leave tokens out, so its state is not the prompt's. A chunk
+    // running in slices was sized for the captures planned when it began.
+    if (!plan || request.base.get() != plan || !plan->capture_backing || plan->lossy ||
+        request.lifecycle != Lifecycle::Prefilling || !request.prefill || request.recovery ||
+        request.prefill->slice.index != 0 || request.capture_pending || request.capture_prefilled ||
+        frontier <= request.prefill->cursor || !plan->accepts_capture(frontier)) {
+        return std::nullopt;
+    }
+    auto group = plan->capture_group(frontier);
+    group.roles.push_back(runtime::CheckpointRole::SharedPrefix);
+    // The next capture may already hold its destination; it is reserved again in its turn.
+    if (request.capture_reservation && request.capture_reservation->frontier >= frontier) {
+        request.capture_reservation.reset();
+    }
+    add_shared_role(request.capture_groups, request.next_capture, group);
+    // The plan lists it too, so the next sibling finds the point instead of asking for its own.
+    add_shared_role(plan->capture_groups, 0, group);
+    return frontier;
 }
 
 std::optional<CapturePreparation> ProgramImpl::prepare_capture(SequenceHandle handle) {

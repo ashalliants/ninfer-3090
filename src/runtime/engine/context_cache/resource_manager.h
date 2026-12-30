@@ -606,6 +606,12 @@ public:
         }
     }
 
+    // A live request wants the prefix of `base` at `frontier`, which it has not prefilled itself.
+    void observe_demand(const Base& base, std::uint32_t frontier, std::uint64_t request_id) {
+        if (!enabled_) { return; }
+        if (const auto key = base.prefix_shortlist_key(frontier)) { remember_demand(*key, request_id); }
+    }
+
     [[nodiscard]] Admission capture_admission(Program&, OwnerToken owner, const Base& base,
                                               std::uint32_t frontier,
                                               bool inherit_private = true) {

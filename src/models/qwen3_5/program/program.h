@@ -671,6 +671,12 @@ public:
     [[nodiscard]] bool start_capture(SequenceHandle sequence);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
     [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence);
+    // Adds a SharedPrefix capture to `sequence`, whose prompt (`base`) is still being prefilled, at
+    // the last KV page boundary within the prompt's first `common` tokens: requests that part from
+    // it a few tokens apart mostly share one checkpoint, and publishing it copies no tail page.
+    // Returns the frontier, or nullopt when prefill has passed it or cannot stop there.
+    [[nodiscard]] std::optional<std::uint32_t>
+    add_shared_capture(RequestBasePlan& base, SequenceHandle sequence, std::uint32_t common);
     void skip_capture(SequenceHandle sequence);
     // Finite physical actions, each including every optional holder needed for its release.
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,

@@ -86,6 +86,11 @@ struct PreparedPrompt {
     // context cache does, so the cache adopts the request as an owner (ResourceManager::publish
     // takes a checkpoint only from an owner).
     bool capture_shared = false;
+    // The plan publishes its continuation but captures nothing itself, as an ordinary prompt whose
+    // shared part ends at no planned boundary: only add_shared_capture can capture it.
+    bool publish = false;
+    // The client makes every cache write decision (explicit cache mode).
+    bool explicit_cache = false;
 };
 
 struct LossyPlan {
@@ -151,6 +156,8 @@ public:
             capture_frontier_                = shared_tokens_;
             summary_.publish_continuation    = true;
         }
+        if (prompt.publish) { summary_.publish_continuation = true; }
+        summary_.automatic_shared_prefixes = !prompt.explicit_cache;
     }
     RequestBasePlan(std::uint64_t id, std::uint32_t prompt_tokens, std::uint32_t output_tokens) {
         id_                         = id;
@@ -173,6 +180,7 @@ public:
         return capture_frontiers();
     }
     [[nodiscard]] std::uint32_t capture_frontier() const noexcept { return capture_frontier_; }
+    void set_capture_frontier(std::uint32_t frontier) noexcept { capture_frontier_ = frontier; }
     [[nodiscard]] std::optional<Key> prefix_shortlist_key(std::uint32_t frontier) const noexcept {
         if (frontier > summary_.prompt_tokens) { return std::nullopt; }
         if (shared_group_ != 0 && frontier <= shared_tokens_) {
@@ -1008,6 +1016,20 @@ public:
         return true;
     }
     [[nodiscard]] bool capture_is_input(SequenceHandle) const { return false; }
+    // As the real Program's, for a plan with no capture of its own (the fake plan holds one).
+    [[nodiscard]] std::optional<std::uint32_t>
+    add_shared_capture(RequestBasePlan& base, SequenceHandle sequence, std::uint32_t common) {
+        constexpr std::uint32_t kPage = 64;
+        const std::uint32_t frontier  = common - common % kPage;
+        Lane& lane                    = lanes_[sequence.lane];
+        if (!valid(sequence) || lane.slice_index != 0 || lane.capture_pending ||
+            base.capture_frontier() != 0 || frontier <= lane.cursor) {
+            return std::nullopt;
+        }
+        base.set_capture_frontier(frontier);
+        lane.base_plan.set_capture_frontier(frontier);
+        return frontier;
+    }
     // With set_state_slots: a prefilling lane without a capture reservation takes a free slot for
     // one, as the real Program's reserve_capture_destination does each time the Engine prepares the
     // lane's next prefill step. With the pool full it goes without (the real one reclaims or

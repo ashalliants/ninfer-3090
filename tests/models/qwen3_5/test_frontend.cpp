@@ -2313,6 +2313,9 @@ int test_history_boundary_before_final_user_message() {
                       "a lone user message produced a history boundary");
     const auto off = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
                               {ChatRole::User, "the first question"}}, false);
+    failures += check(a.context_cache.automatic_shared_prefixes &&
+                          !FrontendFactory::inspect(off).context_cache.automatic_shared_prefixes,
+                      "the prepared prompt lost whether the engine may add shared prefixes");
     failures += check(!structural(FrontendFactory::inspect(off)) &&
                           FrontendFactory::inspect(off).token_ids == a.token_ids,
                       "the history boundary appeared without engine boundaries, or changed the tokens");

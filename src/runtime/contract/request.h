@@ -63,6 +63,9 @@ struct RequestPlanSummary {
     std::uint32_t effective_output_tokens = 0;
     FinishReason effective_limit_reason   = FinishReason::None;
     bool publish_continuation             = true;
+    // Whether the engine may publish shared prefixes the client did not ask for
+    // (ContextCacheHints::allow_engine_automatic_shared_prefixes).
+    bool automatic_shared_prefixes        = true;
 };
 
 } // namespace ninfer::runtime

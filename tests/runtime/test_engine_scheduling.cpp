@@ -3872,6 +3872,175 @@ void test_prefill_batch_starts_a_members_capture_after_its_begin() {
             "the batched member's capture was skipped\n" + rig.dump());
 }
 
+// ---- siblings that share a prompt part no capture was planned for ----
+
+// Request `id` starts with document `group`: 5,000 tokens that end at no planned capture.
+constexpr std::uint32_t kDocumentTokens = 5000;
+constexpr std::uint32_t kDocumentPage   = 4992; // the last KV page boundary within them
+
+fake::PreparedPrompt document_request(std::uint64_t id, std::uint64_t group = 3,
+                                      std::uint32_t shared = kDocumentTokens) {
+    fake::PreparedPrompt prompt{6000, id};
+    prompt.shared_group  = group;
+    prompt.shared_tokens = shared;
+    prompt.publish       = true;
+    return prompt;
+}
+
+void test_siblings_share_a_document_that_ends_at_no_marker() {
+    // Three requests with one document arrive together. The first prefills it and publishes a
+    // checkpoint where the others part from it; they wait and prefill only their own tokens.
+    Rig rig({.chunk = 1024, .lanes = 4, .context_cache = true});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    std::vector<Result> results;
+    results.push_back(rig.run_prompt(document_request(1), 4));
+    require(rig.wait_held(), "the first sibling never started its prefill\n" + rig.dump());
+    results.push_back(rig.run_prompt(document_request(2), 4));
+    results.push_back(rig.run_prompt(document_request(3), 4));
+    // Another conversation is not held up by the wait.
+    results.push_back(rig.run(9, 200, 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a request did not finish\n" + rig.dump());
+    }
+    const auto captured = rig.events_of(1, Event::Kind::Capture);
+    require(captured.size() == 1 && captured.front().position == kDocumentPage &&
+                rig.count(Event::Kind::Capture) == 1,
+            "the document was not captured once where the siblings part\n" + rig.dump());
+    const PrefillTally tally = prefill_tally(rig);
+    require(tally.total.at(1) == 6000 && tally.total.at(2) == 6000 - kDocumentPage &&
+                tally.total.at(3) == 6000 - kDocumentPage && tally.total.at(9) == 200,
+            "a sibling prefilled the document again\n" + rig.dump());
+}
+
+void test_a_short_common_part_is_not_captured() {
+    // 1,000 shared tokens are under the least a wait must save: nobody waits, nothing is captured.
+    Rig rig({.chunk = 1024, .lanes = 2, .context_cache = true});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    auto first = rig.run_prompt(document_request(1, 3, 1000), 4);
+    require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+    auto second = rig.run_prompt(document_request(2, 3, 1000), 4);
+    rig.release();
+    require(finished(first) && finished(second), "a request did not finish\n" + rig.dump());
+    const PrefillTally tally = prefill_tally(rig);
+    require(rig.count(Event::Kind::Capture) == 0 && tally.total.at(2) == 6000,
+            "a short common part was captured\n" + rig.dump());
+}
+
+void test_a_sibling_that_comes_too_late_prefills_for_itself() {
+    // The first request has prefilled past the document when the second arrives.
+    Rig rig({.chunk = 1024, .lanes = 2, .context_cache = true});
+    rig.hold_at([](const Event& e) {
+        return e.kind == Event::Kind::Prefill && e.request == 1 && e.position >= kDocumentTokens;
+    });
+    auto first = rig.run_prompt(document_request(1), 4);
+    require(rig.wait_held(), "the first request never reached its last chunk\n" + rig.dump());
+    auto second = rig.run_prompt(document_request(2), 4);
+    rig.release();
+    require(finished(first) && finished(second), "a request did not finish\n" + rig.dump());
+    require(rig.count(Event::Kind::Capture) == 0 && prefill_tally(rig).total.at(2) == 6000,
+            "a prefix the first request had passed was captured\n" + rig.dump());
+}
+
+// Request 5 heads the queue and needs many reclaim steps, one per worker cycle, so admission does not
+// reach request 2 behind it while request 1 reads their document. Request 2 waits for it all the same.
+void check_sibling_behind_a_slow_head(bool arrives_late) {
+    Rig rig({.chunk = 1024, .lanes = 3, .context_cache = true});
+    rig.hold_at([&](const Event& e) {
+        return e.kind == Event::Kind::Prefill && e.request == (arrives_late ? 1U : 9U);
+    });
+    // From the first unit after request 1's bind on, so that only request 5 needs them.
+    rig.program().before_unit = [&rig, armed = false, gate = rig.program().before_unit](const Event& e) mutable {
+        if (!armed && !rig.events_of(1, Event::Kind::Bind).empty()) {
+            armed = true;
+            rig.program().set_admission_reclaim_steps(40);
+        }
+        gate(e);
+    };
+    std::vector<Result> results;
+    if (!arrives_late) {
+        results.push_back(rig.run(9, 100, 200));
+        require(rig.wait_held(), "the resident never started its prefill\n" + rig.dump());
+    }
+    results.push_back(rig.run_prompt(document_request(1), 4));
+    if (arrives_late) {
+        require(rig.wait_held(), "the first sibling never started its prefill\n" + rig.dump());
+    }
+    results.push_back(rig.run(5, 100, 4));
+    results.push_back(rig.run_prompt(document_request(2), 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a request did not finish\n" + rig.dump());
+    }
+    const PrefillTally tally = prefill_tally(rig);
+    require(tally.total.at(1) == 6000 && tally.total.at(2) == 6000 - kDocumentPage,
+            "the queued sibling prefilled the document again\n" + rig.dump());
+}
+
+void test_a_queued_sibling_behind_a_slow_head_shares() { check_sibling_behind_a_slow_head(false); }
+
+void test_a_sibling_arriving_behind_a_slow_head_shares() { check_sibling_behind_a_slow_head(true); }
+
+void test_explicit_cache_mode_gets_no_added_capture() {
+    // A client that makes every cache write decision gets no checkpoint it did not ask for,
+    // whichever of the two siblings it is.
+    for (const std::uint64_t explicit_id : {1ULL, 2ULL}) {
+        Rig rig({.chunk = 1024, .lanes = 2, .context_cache = true});
+        rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+        const auto prompt = [&](std::uint64_t id) {
+            auto out           = document_request(id);
+            out.explicit_cache = id == explicit_id;
+            return out;
+        };
+        auto first = rig.run_prompt(prompt(1), 4);
+        require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+        auto second = rig.run_prompt(prompt(2), 4);
+        rig.release();
+        require(finished(first) && finished(second), "a request did not finish\n" + rig.dump());
+        require(rig.count(Event::Kind::Capture) == 0 && prefill_tally(rig).total.at(2) == 6000,
+                "a capture was added in explicit cache mode\n" + rig.dump());
+    }
+}
+
+void test_a_sibling_wait_outlasts_a_slow_rotation() {
+    // Two unrelated long prompts take turns with the first request, so the document takes longer
+    // than predicted. The wait goes on, because the first request keeps advancing.
+    Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(500),
+             .context_cache = true});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    std::vector<Result> results;
+    results.push_back(rig.run_prompt(document_request(1), 4));
+    require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+    results.push_back(rig.run(8, 6000, 4));
+    results.push_back(rig.run(9, 6000, 4));
+    results.push_back(rig.run_prompt(document_request(2), 4));
+    rig.release();
+    for (const Result& result : results) {
+        require(finished(result), "a request did not finish\n" + rig.dump());
+    }
+    require(prefill_tally(rig).total.at(2) == 6000 - kDocumentPage,
+            "the waiting sibling gave up and prefilled the document again\n" + rig.dump());
+}
+
+void test_a_waiting_sibling_survives_the_first_being_cancelled() {
+    // The first request is cancelled before it reaches the capture: the waiter prefills instead,
+    // which needs none of the first one's work. The slow chunks leave time for the cancellation, which
+    // the caller's thread polls for, to arrive before the capture.
+    Rig rig({.chunk = 1024, .lanes = 3, .prefill_sleep = std::chrono::milliseconds(50),
+             .context_cache = true});
+    rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto first  = rig.run_prompt(document_request(1), 4, cancel);
+    require(rig.wait_held(), "the first request never started its prefill\n" + rig.dump());
+    auto second = rig.run_prompt(document_request(2), 4);
+    cancel->store(true);
+    rig.release();
+    drain(first, std::chrono::seconds(20));
+    require(finished(second), "the waiting sibling never ran\n" + rig.dump());
+    require(rig.events_of(1, Event::Kind::Capture).empty() && prefill_tally(rig).total.at(2) == 6000,
+            "the waiting sibling did not prefill its whole prompt\n" + rig.dump());
+}
+
 void test_prefill_batch_keeps_to_its_token_budget() {
     // 500 tokens hold two 200-token prompts, never three.
     Rig rig({.chunk = 1024, .lanes = 4, .prefill_sleep = std::chrono::milliseconds(20),
@@ -4038,6 +4207,18 @@ int main(int argc, char** argv) {
         test_prefill_batch_admits_a_burst_into_a_full_state_pool);
     run("prefill batch starts a member's capture after its Begin",
         test_prefill_batch_starts_a_members_capture_after_its_begin);
+    run("siblings share a document that ends at no marker",
+        test_siblings_share_a_document_that_ends_at_no_marker);
+    run("a short common part is not captured", test_a_short_common_part_is_not_captured);
+    run("a sibling that comes too late prefills for itself",
+        test_a_sibling_that_comes_too_late_prefills_for_itself);
+    run("a queued sibling behind a slow head shares", test_a_queued_sibling_behind_a_slow_head_shares);
+    run("a sibling arriving behind a slow head shares",
+        test_a_sibling_arriving_behind_a_slow_head_shares);
+    run("explicit cache mode gets no added capture", test_explicit_cache_mode_gets_no_added_capture);
+    run("a sibling wait outlasts a slow rotation", test_a_sibling_wait_outlasts_a_slow_rotation);
+    run("a waiting sibling survives the first being cancelled",
+        test_a_waiting_sibling_survives_the_first_being_cancelled);
     run("prefill batch keeps to its token budget", test_prefill_batch_keeps_to_its_token_budget);
     run("a long prompt joins a batch only for its last chunk",
         test_a_long_prompt_joins_a_batch_only_for_its_last_chunk);
