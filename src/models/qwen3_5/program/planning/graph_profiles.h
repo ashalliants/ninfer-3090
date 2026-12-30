@@ -117,6 +117,28 @@ dflash_graph_profiles(SpeculativeBackend backend, std::uint32_t capacity,
                       std::uint32_t draft_window, std::uint32_t batch_size,
                       const MtpGraphAttention& attention);
 
+// Whether this build's cards take the measured DFlash2 charge below: the RTX 30 and 40 series. The V100
+// and sm_80 (GA100) have not been measured.
+// NINFER_SM8X_COMPAT alone covers both of those as well.
+#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM70) && !defined(NINFER_SM80)
+inline constexpr bool kMeasuredDflash2Graphs = true;
+#else
+inline constexpr bool kMeasuredDflash2Graphs = false;
+#endif
+// The device memory a DFlash program reserves for its CUDA graphs: `per_class_bytes`, the older sum
+// that charges every topology class for the driver storage they share, or less where the graphs have
+// been measured, which is DFlash2 on a dense model. Measured on the RTX 3090 (2026-12-30,
+// docs/performance/measurement-log.md) as the process's own device memory around every capture: a
+// class costs 6 to 10 MiB with its share of the finish graphs, whatever its context, width, batch or
+// KV format, and the shared storage about 2 MiB a family. Each class is charged about twice its cost
+// (again for its `adapted` LoRA twin), and 512 MiB once covers the shared storage and what Windows
+// takes back near a full card: its budget for the process fell by 463 MiB during some captures, and
+// one lane decoded 3-5% slower with under about 450 MiB of the card free.
+[[nodiscard]] std::size_t measured_dflash_graph_allowance(SpeculativeBackend backend, bool moe,
+                                                          std::size_t per_class_bytes,
+                                                          std::size_t classes,
+                                                          bool adapted) noexcept;
+
 [[nodiscard]] execution::MtpCausalAttentionEnvelopes
 mtp_causal_attention_envelopes(std::uint32_t max_frontier, std::uint32_t k, std::uint32_t capacity);
 [[nodiscard]] execution::MtpCausalAttentionEnvelopes

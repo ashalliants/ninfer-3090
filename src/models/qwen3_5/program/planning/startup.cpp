@@ -1590,6 +1590,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                 "MTP copy graph allowance");
             }
         } else {
+            std::size_t class_count    = 0;
             const auto class_allowance = [&](const SpeculativeRoundShape& shape,
                                              std::uint32_t batch_size) {
                 const std::uint32_t verify_drafts = shape.verify_drafts;
@@ -1619,6 +1620,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                         return (final_visible <= 4096 ? 64ULL : 192ULL) * kMiB;
                     },
                     "DFlash graph allowance");
+                class_count += topology_classes(profiles);
                 return with_adapted(base, topology_classes(profiles));
             };
             // Each round family captures its own executables. Forward retains the draft's
@@ -1634,6 +1636,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "DFlash exact-b graph allowance");
                 }
             }
+            impl->graph_allowance_bytes = measured_dflash_graph_allowance(
+                impl->speculative_backend,
+                std::holds_alternative<MoeConfig>(impl->parameters->model.config().text.ffn),
+                impl->graph_allowance_bytes, class_count, lora);
         }
     }
 

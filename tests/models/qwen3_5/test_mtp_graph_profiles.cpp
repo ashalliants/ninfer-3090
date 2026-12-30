@@ -376,7 +376,45 @@ void check_served_decode(std::uint32_t capacity, std::uint32_t width,
 }
 } // namespace
 
+// The DFlash graph reserve: the measured charge for DFlash2 on a dense model, never above the older
+// sum, and the older sum everywhere else.
+int check_graph_allowance() {
+    int failures = 0;
+    using ninfer::SpeculativeBackend;
+    using ninfer::models::qwen3_5::detail::kMeasuredDflash2Graphs;
+    using ninfer::models::qwen3_5::detail::measured_dflash_graph_allowance;
+    constexpr std::size_t kMiB = 1024U * 1024U;
+    const auto expect = [&](const char* what, std::size_t got, std::size_t want) {
+        if (got != want) {
+            std::cerr << "graph allowance, " << what << ": " << got / kMiB << " MiB, expected "
+                      << want / kMiB << '\n';
+            ++failures;
+        }
+    };
+    const auto measured = [](std::size_t mib, std::size_t older) {
+        return (kMeasuredDflash2Graphs ? mib : older) * kMiB;
+    };
+    // The 27B at 131K: two lanes, six classes of each of two families a lane.
+    expect("dense DFlash2",
+           measured_dflash_graph_allowance(SpeculativeBackend::DFlash2, false, 1856 * kMiB, 24, false),
+           measured(896, 1856));
+    expect("with adapters",
+           measured_dflash_graph_allowance(SpeculativeBackend::DFlash2, false, 2240 * kMiB, 24, true),
+           measured(1280, 2240));
+    expect("capped at the older sum",
+           measured_dflash_graph_allowance(SpeculativeBackend::DFlash2, false, 392 * kMiB, 4, false),
+           392 * kMiB);
+    expect("MoE",
+           measured_dflash_graph_allowance(SpeculativeBackend::DFlash2, true, 1856 * kMiB, 24, false),
+           1856 * kMiB);
+    expect("DFlash",
+           measured_dflash_graph_allowance(SpeculativeBackend::DFlash, false, 1856 * kMiB, 24, false),
+           1856 * kMiB);
+    return failures;
+}
+
 int main() {
+    if (check_graph_allowance() != 0) { return 1; }
     // Every window the MTP decode frame admits, and one past it, so a cap raise that outgrows the
     // verify route table is caught here rather than by a failed graph update at startup.
     constexpr std::uint32_t kSweptDraftWindows =

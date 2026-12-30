@@ -41,6 +41,10 @@ endif()
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   add_compile_definitions(NINFER_SM70=1)
 endif()
+# GA100 (sm_80) shares the RTX 30 series' code paths, but nothing measured on that series' cards.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "80")
+  add_compile_definitions(NINFER_SM80=1)
+endif()
 
 # --- Global settings ---------------------------------------------------------
 option(NINFER_BUILD_APPS "Build the NInfer CLI, server and perplexity evaluator" ON)
