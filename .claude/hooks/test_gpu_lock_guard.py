@@ -35,13 +35,16 @@ BLOCKED = [
     "CUDA_VISIBLE_DEVICES=0 ./ninfer_bench.exe m",
     "pwsh -NoProfile -Command \"cd x; ./ninfer-serve.exe m\"",
     "bash -c './ninfer_bench.exe m'",
+    "build-ninja/bench/ninfer_benches.exe ninfer_kv_bench",
+    "Invoke-WithGpuLock { ninfer_bench --label '{' }; ninfer_bench other",
+    "Invoke-WithGpuLock { ninfer_bench a",
+    "$f = [IO.File]::Open('notes.txt', 'Open'); ninfer_bench a",
 ]
 ALLOWED = [
     ". tools/gpu-lock.ps1; Invoke-WithGpuLock { build-ninja/apps/ninfer-serve.exe m }",
     "pwsh tools/run-tests.ps1 -GpuOnly -Regex kv",
     ". tools/gpu-lock.ps1\nInvoke-WithGpuLock {\n  if ($a) { ninfer_bench a }\n  ninfer_bench b\n}",
     "$l = Enter-GpuLock; try { ninfer_bench a } finally { Exit-GpuLock $l }",
-    "$lock = [IO.File]::Open($p, 'OpenOrCreate', 'ReadWrite', 'None'); ninfer_bench a; $lock.Dispose()",
     "pwsh -Command '. tools/gpu-lock.ps1; Invoke-WithGpuLock { ./ninfer_bench.exe m }'",
     "export CUDA_VISIBLE_DEVICES=-1; ctest -R jinja && ctest -R api",
     "env CUDA_VISIBLE_DEVICES=-1 ctest -R jinja",
@@ -85,7 +88,9 @@ class GuardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for name, text, blocked in (
                 ("ab.py", start, True),
-                ("locked.py", start + "# caller holds ninfer-gpu.lock\n", False),
+                ("comment.py", start + "# caller holds ninfer-gpu.lock\n", True),
+                ("locked.py", start.replace("Popen(", "Popen(['pwsh', '-c', 'Invoke-WithGpuLock {}'] + "), False),
+                ("byhand.ps1", "$p = 'ninfer-gpu.lock'\n$l = [IO.File]::Open($p)\n& build\\ninfer_bench.exe m\n", False),
                 ("run.ps1", "$x = 1\n& build\\ninfer_bench.exe m\n", True),
                 ("build.ps1", "cmake --build b --target ninfer-serve\n", False),
             ):

@@ -27,17 +27,19 @@ HOW_TO_PASS = (
 )
 
 # Programs that use the card, by file name without its extension.
-GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer_\w*(bench|tests?)|nsys|ncu)", re.I)
+GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer_\w*(bench(es)?|tests?)|nsys|ncu)", re.I)
 SCRIPT = re.compile(r"\.(ps1|py|sh|bat|cmd)$", re.I)
 LAUNCHER = re.compile(r"(^|[\\/])run\.(bat|sh)$", re.I)   # starts the server through a variable
 # A Python script that starts one: it names the program file and starts processes.
-PYTHON_STARTS = re.compile(r"(ninfer-serve|ninfer-perplexity|ninfer_bench|ninfer_tests)[\w-]*\.exe", re.I)
-# A script that takes the lock itself. A script is judged as a whole: this says it knows about the lock.
-LOCKED_SCRIPT = re.compile(r"Invoke-WithGpuLock|Enter-GpuLock|gpu-lock\.ps1|ninfer-gpu\.lock|run-tests\.ps1", re.I)
-# In a command, only holding the lock counts, not mentioning it.
+PYTHON_STARTS = re.compile(r"(ninfer-serve|ninfer-perplexity|ninfer_bench(es)?|ninfer_tests)[\w-]*\.exe", re.I)
+# What takes the lock in a script, comments aside: the helper's functions, or the lock file opened by hand.
+# Where in the script it is held is not worked out.
+SCRIPT_LOCKS = re.compile(r"Invoke-WithGpuLock\b|Enter-GpuLock\b|\bopen\b.*ninfer-gpu\.lock|ninfer-gpu\.lock.*\bopen\b", re.I | re.S)
+SCRIPT_COMMENT = re.compile(r"<#.*?#>|\"\"\".*?\"\"\"|\'\'\'.*?\'\'\'|(?:^|(?<=\s))#[^\n]*|^\s*(?:rem\b|::)[^\n]*", re.I | re.S | re.M)
+# In a command, only the helper counts, and only for what it covers.
 LOCK_BLOCK = re.compile(r"(?:^|[;&|\n{(])\s*Invoke-WithGpuLock\b[^{;\n]*\{", re.I)
-TAKES_LOCK = re.compile(r"^(\$[\w:]+\s*=\s*)?(Enter-GpuLock\b|\[(System\.)?IO\.File\]::Open$)", re.I)
-RELEASES_LOCK = re.compile(r"^Exit-GpuLock\b|\.Dispose$", re.I)
+TAKES_LOCK = re.compile(r"^(\$[\w:]+\s*=\s*)?Enter-GpuLock\b", re.I)
+RELEASES_LOCK = re.compile(r"^Exit-GpuLock\b", re.I)
 # CUDA_VISIBLE_DEVICES set for one command (bash), or for the rest of the shell.
 CARD_FOR_ONE = re.compile(r"^(?:(?:env|time)\s+)*(?:\w+=\S*\s+)*CUDA_VISIBLE_DEVICES=(\S*)\s+\S")
 CARD_FOR_REST = re.compile(r"^(?:export\s+(?:\w+=(?:[\"][^\"]*[\"]|\S*)\s+)*|\$env:)CUDA_VISIBLE_DEVICES\s*=\s*(\S*)", re.I)
@@ -46,14 +48,32 @@ WRAPPERS = {"timeout", "time", "nohup", "env", "exec", "command", "start", "star
             "pwsh", "powershell", "python", "python3", "py", "do", "then", "else", "if", "while", "until", "!"}
 
 
+def block_end(command, start):
+    """Just past the brace that closes the one before start, skipping quoted text; None if it never closes."""
+    depth, quote = 1, None
+    for i in range(start, len(command)):
+        ch = command[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "{}":
+            depth += 1 if ch == "{" else -1
+            if not depth:
+                return i + 1
+    return None
+
+
 def without_locked_blocks(command):
-    """The command with the body of every Invoke-WithGpuLock { ... } removed."""
-    while match := LOCK_BLOCK.search(command):
-        depth, end = 1, match.end()
-        while end < len(command) and depth:
-            depth += {"{": 1, "}": -1}.get(command[end], 0)
-            end += 1
-        command = command[:match.start()] + "\n" + command[end:]
+    """The command with the body of every Invoke-WithGpuLock { ... } removed. One that never closes stays."""
+    at = 0
+    while match := LOCK_BLOCK.search(command, at):
+        end = block_end(command, match.end())
+        if end is None:
+            at = match.end()
+        else:
+            command = command[:match.start()] + "\n" + command[end:]
+            at = match.start()
     return command
 
 
@@ -123,7 +143,7 @@ def script_uses_gpu(path, cwd):
             text = f.read(1 << 20)
     except OSError:
         return False
-    if LOCKED_SCRIPT.search(text):
+    if SCRIPT_LOCKS.search(SCRIPT_COMMENT.sub("", text)):
         return False
     if path.lower().endswith(".py"):
         return bool(PYTHON_STARTS.search(text)) and "subprocess" in text
