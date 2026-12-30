@@ -168,12 +168,16 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
     }
 }
 
+bool gdn_projection_takes_tree(const GdnParameters& parameters) noexcept {
+    return std::holds_alternative<ops::PairedProjectionWeights>(parameters.projection);
+}
+
 void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters,
                            const GdnConfig& config, const Tensor& conv_states,
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                           InputBasis basis) {
+                           InputBasis basis, const Tensor& ancestor_masks) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
@@ -182,8 +186,12 @@ void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::gdn_input_proj_conv_record(x, pair->first, pair->second, parameters.convolution,
                                         conv_states, valid_columns, initial_slots, conv_record,
-                                        query, key, value, z, pair->policy, scratch, stream);
+                                        query, key, value, z, pair->policy, scratch, stream,
+                                        ancestor_masks);
     } else {
+        if (ancestor_masks.data != nullptr) {
+            throw std::logic_error("GDN projection: this format records no draft tree");
+        }
         const auto& single = std::get<LinearParameters>(parameters.projection);
         ops::gdn_input_proj_conv_record(x, single.weight, parameters.convolution, conv_states,
                                         valid_columns, initial_slots, conv_record, query, key,

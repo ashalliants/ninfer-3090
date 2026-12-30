@@ -113,12 +113,19 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
  * pairwise non-overlapping. Valid outputs must be bit-identical to the normalized recurrent
  * execution from the same FP32 initial state and represented inputs; no independent FP64
  * comparison is needed to establish this record/snapshot equivalence.
+ *
+ * ancestor_masks, when given, is a draft tree's topology: device I64 [T,B] as CausalAttentionTree
+ * defines it (bit i of [j,b]: column i is an ancestor of column j, or j itself). Column j then
+ * continues the recurrence of its ancestors, and its out is bit-identical to the last column of the
+ * chain of its marked columns; the records are the same copies, in column order. It needs
+ * valid_columns and the blocked map.
  */
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    const Tensor& ssm_states, const Tensor& valid_columns,
                                    const Tensor& initial_state_slots, Tensor& key_record,
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream, GdnHeadMap map = GdnHeadMap::Blocked);
+                                   cudaStream_t stream, GdnHeadMap map = GdnHeadMap::Blocked,
+                                   const Tensor& ancestor_masks = {});
 
 } // namespace ninfer::ops

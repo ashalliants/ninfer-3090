@@ -19,6 +19,9 @@ inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys = 262144;
 struct CausalAttentionExecutionEnvelope {
     std::uint32_t min_visible_keys = 0;
     std::uint32_t max_visible_keys = 0;
+    // The call carries CausalAttentionTree masks. A [256,24,4] profile's route depends on it, so its
+    // workspace and launch-shape queries need it too; the [128,32,2] profile ignores it.
+    bool tree = false;
 };
 
 /**
@@ -40,7 +43,8 @@ struct CausalAttentionWindow {
  * positions[0,b] plus its marked block columns, and a sliding window is measured from its tree
  * position positions[0,b] + popcount(mask) - 1. Registered for the BF16 and k8i4 caches of
  * the [128,32,2] profile at grouped widths (W <= 64, and W <= 16 for k8i4 where the V100's flash
- * kernel is on); every other pairing throws.
+ * kernel is on), and for the pairings causal_softmax_attention_tree_supported names, whose envelope
+ * sets `tree` and whose rows have valid_columns; every other pairing throws.
  */
 struct CausalAttentionTree {
     Tensor ancestor_masks;
@@ -299,6 +303,14 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     AttentionHeadGeometry geometry, KvCacheStorage cache_storage, CausalAttentionWindow window,
     CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t min_tokens,
     std::int32_t max_tokens, DeviceExecutionView execution);
+
+/**
+ * Whether the quantized-cache routes take CausalAttentionTree masks at W columns: the rk4v4 cache of
+ * the [256,24,4] profile at W in [4,8], on the cards whose small-T kernels run INT8 tensor cores.
+ */
+[[nodiscard]] bool causal_softmax_attention_tree_supported(AttentionHeadGeometry geometry,
+                                                           KvCacheStorage cache_storage,
+                                                           std::int32_t width) noexcept;
 
 /**
  * How one causal_softmax_attention call executes at an exact W, B, head geometry, cache dtype,

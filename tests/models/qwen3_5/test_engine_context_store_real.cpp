@@ -419,7 +419,8 @@ int exercise_hydration(const char* artifact, const fs::path& root, const Control
 // An image does not depend on how the model is split into pipeline stages: a session written by a
 // two-stage Engine (both stages on device 0) is restored by a single-device one, and the reverse,
 // and each continues exactly as the single-device control. Uncentred, with a control of its own: KV
-// value centring runs on one GPU only, and sessions stored with and without it never match.
+// value centring runs on one GPU only, and sessions stored with and without it never match. Without
+// draft trees too: they also run on one device only, and a chain can part from them at a near-tie.
 int exercise_stages(const char* artifact, const fs::path& root) {
     if (kSpec == Spec::DFlash2Ngram) {
         // Copy rounds widen a round past the drafter's width, which pipeline stages do not run.
@@ -428,6 +429,7 @@ int exercise_stages(const char* artifact, const fs::path& root) {
     }
     auto single           = store_engine_options(artifact);
     single.kv_value_means = "off";
+    single.speculative.draft_tree = ninfer::SpeculativeOptions::DraftTree::Off;
     auto split            = single;
     split.devices         = {0, 0};
     Control control;

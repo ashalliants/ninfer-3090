@@ -188,6 +188,11 @@ at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that 
 The other figures are their authors' own, from different machines, quants and power limits. Method
 and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26).
 
+**Draft trees (2026-12-30).** With DFlash2 on an RTX 3090, NInfer now checks the drafter's best tree of
+seven tokens each round instead of one chain, by default. The eight chat prompts above run at **136.1 tok/s**, and
+questions after a 120,000-token context at **103.4 tok/s** (90.9 without trees). Code and file edits are
+unchanged. [Measurements](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-draft-trees-for-dflash2-rtx-3090-2026-12-30).
+
 **Against llama.cpp.** Decode speed on one RTX 3090, one stream, greedy, 8K context. The llama.cpp
 figures are not ours: they are Hsiu-Chi Tsai's
 [published measurements](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090)

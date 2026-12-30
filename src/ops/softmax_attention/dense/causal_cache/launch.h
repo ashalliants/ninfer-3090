@@ -25,6 +25,7 @@ enum class CausalAttentionRoute { SmallT, ChunkedSmallT, Prompt, Bf16 };
 struct CausalSmallTInvocation {
     const Tensor* valid_columns = nullptr;
     const Tensor* table_rows    = nullptr;
+    const Tensor* ancestor_masks = nullptr; // a draft tree's (causal_tree_small_t)
     std::int32_t full_width     = 0;
     std::int32_t column_begin   = 0;
     std::int32_t width          = 0;
@@ -73,6 +74,10 @@ bool causal_sm70_verify_hmma_enabled() noexcept;
 bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
                              std::uint32_t keys) noexcept;
 
+// Whether the small-T route has draft-tree masks for this call: the 27B's rk4v4 cache at 4 to 8
+// columns. An envelope with `tree` set always takes that route.
+bool causal_tree_small_t(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage) noexcept;
+
 CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t width,
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope);
@@ -84,7 +89,7 @@ void causal_attention_small_t_launch(
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
     std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-    Tensor& out, cudaStream_t stream);
+    Tensor& out, cudaStream_t stream, const Tensor& ancestor_masks = {});
 
 void causal_attention_cached_small_t_launch(const Tensor& q, const Tensor& positions, float scale,
                                             const PagedKVLayerView& cache,

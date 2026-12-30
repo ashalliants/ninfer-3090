@@ -261,6 +261,13 @@ ninfer_add_test(ninfer_qwen3_5_dflash2_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dflash2_real.cpp"
   LIBRARIES ninfer_engine
   TEST_ARGS 7 1 1 2 int8 0 1)
+# The same with an rk4v4 cache, where Qwen3.8-27B's rounds verify draft trees (--draft-tree auto):
+# with CUDA Graph replay, and eagerly.
+ninfer_test_command(ninfer_qwen3_5_dflash2_real_command ninfer_qwen3_5_dflash2_real_test)
+add_test(NAME ninfer_qwen3_5_dflash2_tree_real_test
+  COMMAND ${ninfer_qwen3_5_dflash2_real_command} 7 1 1 2 rk4v4 0 1)
+add_test(NAME ninfer_qwen3_5_dflash2_tree_eager_real_test
+  COMMAND ${ninfer_qwen3_5_dflash2_real_command} 7 0 1 2 rk4v4 0 1)
 
 # Adaptive draft window (--adaptive-draft-tokens 3) through the Engine: both neural round widths run
 # with CUDA Graph replay (argument 1) and eagerly (argument 0), a new request starts on the
@@ -474,6 +481,8 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_glimmer_vision_real_test
   ninfer_qwen3_5_vision_overlay_real_test
   ninfer_qwen3_5_dflash2_real_test
+  ninfer_qwen3_5_dflash2_tree_real_test
+  ninfer_qwen3_5_dflash2_tree_eager_real_test
   ninfer_qwen3_5_adaptive_draft_real_test
   ninfer_qwen3_5_adaptive_draft_eager_real_test
   ninfer_qwen3_5_mtp_batch_window_real_test

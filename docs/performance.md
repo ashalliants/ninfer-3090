@@ -17,7 +17,7 @@ Tokens per second while the answer is being written. A token is about three quar
 
 | Model | RTX 3090<br>chat | RTX 3090<br>code | Tesla V100<br>chat | Tesla V100<br>code |
 |---|---:|---:|---:|---:|
-| [**Qwen3.8-27B**](#qwen38-27b) (recommended) | **133** | **194** | 103 | 147 |
+| [**Qwen3.8-27B**](#qwen38-27b) (recommended) | **136** | **194** | 103 | 147 |
 | [**Qwen4-35B-A3B**](#qwen4-35b-a3b) | **269** | **246** | 156 | 163 |
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | 271-286 | — | 192 | 253 |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | 162 | 253 | — | — |
@@ -99,16 +99,17 @@ Commands, ranges and every earlier result are behind the links.
 | Tokens per second | RTX 3090 | Tesla V100 |
 |---|---:|---:|
 | Writing code | **194.6** | 147.0 |
-| Chat | 133.2 | 103.5 |
+| Chat | 136.1 | 103.5 |
 | Returning a file with edits | **384.4** | — |
 | Structured JSON | — | 190.0 |
 | No drafting | 47.7 | 45.0 |
-| Deep in a long context | 94.0 at 98K | 69.5 at 43K · 56.7 at 172K |
+| Deep in a long context | 103.4 at 120K | 69.5 at 43K · 56.7 at 172K |
 | 4 requests, short prompts, reading included | 248.9 | — |
 
-- **3090:** 315 W, Windows, launcher defaults (DFlash2 with n-gram copies). The 477 tok/s with 8 requests used MTP at
+- **3090:** 315 W, Windows, launcher defaults (DFlash2 with draft trees and n-gram copies). The 477 tok/s with 8 requests used MTP at
   350 W; at 315 W it is 421. From three requests up, the launcher switches to MTP by itself.
-  [Conditions](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26) ·
+  Conditions: [chat and long context](performance/measurement-log.md#qwen38-27b-draft-trees-for-dflash2-rtx-3090-2026-12-30) ·
+  [the rest](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26) ·
   [several requests](performance/measurement-log.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)
 - **V100:** 200 W, DFlash2. For stories and non-English text use MTP there: 71-78 tok/s against 41-69.
   [Conditions](tesla-v100.md#qwen38-27b)
@@ -221,7 +222,7 @@ Each line was checked against what other projects had published by that date.
 
 | Engine | One request, drafting | No drafting | Several requests | Long context | Power |
 |---|---:|---:|---:|---:|---:|
-| **NInfer** | 133 chat · 194 code | 47.7 | 320 with 4 · 421 with 8 | 94 at 98K | 315 W |
+| **NInfer** | 136 chat · 194 code | 47.7 | 320 with 4 · 421 with 8 | 103 at 120K | 315 W |
 | [llama.cpp](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), tuned by open-jet | 88 short prompts | 43.8 | 137 with 4 | 55 at 102K | 480 W |
 | [llama.cpp](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090), tuned by thc1006 | 66 | 41.6 | — | — | 420 W |
 | [HyperQwen](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) (vLLM) | 131 chat, the same prompts as ours | — | 286 with 4 · 407 with 8 | — | 250 W |

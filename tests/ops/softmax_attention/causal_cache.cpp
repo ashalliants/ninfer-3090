@@ -24,6 +24,8 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -572,22 +574,29 @@ float decode_e4m3fn(std::uint8_t code) {
 }
 
 std::uint8_t encode_e4m3fn_rne_satfinite(float value) {
+    // The positive finite codes, in ascending order of the value they stand for. A long-context
+    // fixture encodes hundreds of millions of values, so the nearest code is found by bisection
+    // over this table rather than by decoding every code for every value.
+    static const std::array<float, 0x7f> magnitudes = [] {
+        std::array<float, 0x7f> table{};
+        for (std::size_t code = 0; code < table.size(); ++code) {
+            table[code] = decode_e4m3fn_positive(static_cast<std::uint8_t>(code));
+        }
+        return table;
+    }();
     const bool negative   = std::signbit(value);
     const float magnitude = std::abs(value);
     std::uint8_t selected = 0x7eU;
     if (magnitude < 448.0f) {
-        for (std::uint8_t upper = 1; upper <= 0x7eU; ++upper) {
-            const float upper_value = decode_e4m3fn_positive(upper);
-            if (upper_value < magnitude) continue;
-            const std::uint8_t lower = static_cast<std::uint8_t>(upper - 1);
-            const float lower_value  = decode_e4m3fn_positive(lower);
-            const float lower_error  = magnitude - lower_value;
-            const float upper_error  = upper_value - magnitude;
-            selected                 = lower_error < upper_error   ? lower
-                                       : upper_error < lower_error ? upper
-                                                                   : ((lower & 1U) == 0U ? lower : upper);
-            break;
-        }
+        const auto upper = static_cast<std::uint8_t>(
+            std::lower_bound(magnitudes.begin() + 1, magnitudes.end(), magnitude) -
+            magnitudes.begin());
+        const std::uint8_t lower = static_cast<std::uint8_t>(upper - 1);
+        const float lower_error  = magnitude - magnitudes[lower];
+        const float upper_error  = magnitudes[upper] - magnitude;
+        selected                 = lower_error < upper_error   ? lower
+                                   : upper_error < lower_error ? upper
+                                                               : ((lower & 1U) == 0U ? lower : upper);
     }
     return static_cast<std::uint8_t>(selected | (negative ? 0x80U : 0U));
 }
@@ -977,6 +986,39 @@ void apply_v_step(const Geometry& geometry, std::int32_t logical_capacity,
     round_to_bf16(logical_v);
 }
 
+// The K and V values a cache starts from. Each has its own seeded generator, so they are drawn on
+// two threads.
+std::pair<std::vector<float>, std::vector<float>> make_logical_kv(std::size_t elements,
+                                                                  std::uint32_t seed,
+                                                                  float v_amplitude) {
+    std::pair<std::vector<float>, std::vector<float>> kv;
+    {
+        const std::jthread keys([&] { kv.first = make_bf16_values(elements, seed, -0.25f, 0.25f); });
+        kv.second = make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
+    }
+    return kv;
+}
+
+// Runs row(head, position) for every row of a cache. The rows are independent and each writes only
+// its own codes, scales and represented values, so they are shared between the oracle's workers.
+template <typename Row>
+void for_each_cache_row(const Geometry& geometry, std::int32_t logical_capacity, Row row) {
+    const std::int64_t rows = static_cast<std::int64_t>(geometry.kv_heads) * logical_capacity;
+    const auto run_rows     = [&](std::int64_t first, std::int64_t last) {
+        for (std::int64_t index = first; index < last; ++index) {
+            row(static_cast<std::int32_t>(index / logical_capacity),
+                static_cast<std::int32_t>(index % logical_capacity));
+        }
+    };
+    const std::int64_t workers = oracle_worker_count();
+    std::vector<std::jthread> threads;
+    threads.reserve(static_cast<std::size_t>(workers - 1));
+    for (std::int64_t worker = 1; worker < workers; ++worker) {
+        threads.emplace_back(run_rows, rows * worker / workers, rows * (worker + 1) / workers);
+    }
+    run_rows(0, rows / workers);
+}
+
 // CachePlan overload: covers this fork's four originally-registered profiles, including rk8v4
 // (kPlanRk8v4), which the public KvCacheStorage enum did not distinguish from plain INT8 before
 // this fork added RotatedInt8KeyInt4ValueGroup64. cache.storage is still populated here (from
@@ -989,9 +1031,7 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     const PagedKVStorageLayout profile = paged_kv_storage_layout(storage, kHeadDim);
     const std::int32_t logical_capacity = align_up_page(max_context);
     const std::size_t elements          = cache_elements(geometry, logical_capacity);
-    std::vector<float> logical_k        = make_bf16_values(elements, seed, -0.25f, 0.25f);
-    std::vector<float> logical_v =
-        make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
+    auto [logical_k, logical_v]         = make_logical_kv(elements, seed, v_amplitude);
     apply_v_step(geometry, logical_capacity, logical_v, v_step_key, v_step_gain);
 
     HostCache cache{.geometry         = geometry,
@@ -1017,21 +1057,19 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     if (plan.dtype == DType::FP8_E4M3FN) {
         cache.k_fp8.assign(elements, 0);
         cache.v_fp8.assign(elements, 0);
-        for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-            for (std::int32_t position = 0; position < logical_capacity; ++position) {
-                const std::size_t code = cache_index(geometry, logical_capacity, head, position, 0);
-                const std::size_t scale =
-                    fp8_scale_index(geometry, logical_capacity, head, position);
-                encode_rotated_fp8_key_row(logical_k, code, cache.k_fp8, code, cache.k_scale, scale,
-                                           cache.logical_k_quantized, code);
-                std::array<float, kHeadDim> v_row{};
-                for (std::int32_t d = 0; d < kHeadDim; ++d) {
-                    v_row[static_cast<std::size_t>(d)] =
-                        logical_v[code + static_cast<std::size_t>(d)];
-                }
-                encode_fp8_row(v_row, cache.v_fp8, code, cache.v_scale, scale);
+        for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+            const std::size_t code = cache_index(geometry, logical_capacity, head, position, 0);
+            const std::size_t scale =
+                fp8_scale_index(geometry, logical_capacity, head, position);
+            encode_rotated_fp8_key_row(logical_k, code, cache.k_fp8, code, cache.k_scale, scale,
+                                       cache.logical_k_quantized, code);
+            std::array<float, kHeadDim> v_row{};
+            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                v_row[static_cast<std::size_t>(d)] =
+                    logical_v[code + static_cast<std::size_t>(d)];
             }
-        }
+            encode_fp8_row(v_row, cache.v_fp8, code, cache.v_scale, scale);
+        });
         return cache;
     }
 
@@ -1045,46 +1083,44 @@ HostCache make_cache(const Geometry& geometry, const CachePlan& plan, std::int32
     } else {
         cache.v_i8.assign(elements, 0);
     }
-    for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-        for (std::int32_t position = 0; position < logical_capacity; ++position) {
-            const std::size_t code  = cache_index(geometry, logical_capacity, head, position, 0);
-            const std::size_t scale = scale_index(geometry, logical_capacity, head, position, 0);
-            if (plan.packed_keys) {
-                encode_rotated_lloyd4_key_row(
-                    logical_k, code, cache.k_packed,
-                    packed_cache_index(geometry, logical_capacity, head, position, 0),
-                    cache.k_scale, scale, cache.logical_k_quantized, code);
-            } else {
-                encode_rotated_key_row(logical_k, code, cache.k_i8, code, cache.k_scale, scale,
-                                       cache.logical_k_quantized, code);
+    for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+        const std::size_t code  = cache_index(geometry, logical_capacity, head, position, 0);
+        const std::size_t scale = scale_index(geometry, logical_capacity, head, position, 0);
+        if (plan.packed_keys) {
+            encode_rotated_lloyd4_key_row(
+                logical_k, code, cache.k_packed,
+                packed_cache_index(geometry, logical_capacity, head, position, 0),
+                cache.k_scale, scale, cache.logical_k_quantized, code);
+        } else {
+            encode_rotated_key_row(logical_k, code, cache.k_i8, code, cache.k_scale, scale,
+                                   cache.logical_k_quantized, code);
+        }
+        if (cache.packed_values()) {
+            for (std::int32_t group = 0; group < kRk8ValueGroups; ++group) {
+                const std::int32_t d = group * kRk8ValueGroup;
+                const std::size_t group_code =
+                    cache_index(geometry, logical_capacity, head, position, d);
+                const std::size_t group_packed =
+                    packed_cache_index(geometry, logical_capacity, head, position,
+                                       group * (kRk8ValueGroup / 2));
+                const std::size_t group_scale =
+                    plane_scale_index(geometry, logical_capacity, head, position, group,
+                                      profile.value.scale_leading_extent);
+                encode_group_i4(logical_v, group_code, cache.v_packed, group_packed,
+                                cache.v_scale, group_scale);
             }
-            if (cache.packed_values()) {
-                for (std::int32_t group = 0; group < kRk8ValueGroups; ++group) {
-                    const std::int32_t d = group * kRk8ValueGroup;
-                    const std::size_t group_code =
-                        cache_index(geometry, logical_capacity, head, position, d);
-                    const std::size_t group_packed =
-                        packed_cache_index(geometry, logical_capacity, head, position,
-                                           group * (kRk8ValueGroup / 2));
-                    const std::size_t group_scale =
-                        plane_scale_index(geometry, logical_capacity, head, position, group,
-                                          profile.value.scale_leading_extent);
-                    encode_group_i4(logical_v, group_code, cache.v_packed, group_packed,
-                                    cache.v_scale, group_scale);
-                }
-            } else {
-                for (std::int32_t group = 0; group < kQuantGroups; ++group) {
-                    const std::int32_t d = group * kQuantGroup;
-                    const std::size_t group_code =
-                        cache_index(geometry, logical_capacity, head, position, d);
-                    const std::size_t group_scale =
-                        scale_index(geometry, logical_capacity, head, position, group);
-                    encode_group(logical_v, group_code, cache.v_i8, group_code, cache.v_scale,
-                                group_scale);
-                }
+        } else {
+            for (std::int32_t group = 0; group < kQuantGroups; ++group) {
+                const std::int32_t d = group * kQuantGroup;
+                const std::size_t group_code =
+                    cache_index(geometry, logical_capacity, head, position, d);
+                const std::size_t group_scale =
+                    scale_index(geometry, logical_capacity, head, position, group);
+                encode_group(logical_v, group_code, cache.v_i8, group_code, cache.v_scale,
+                            group_scale);
             }
         }
-    }
+    });
     return cache;
 }
 
@@ -1104,9 +1140,7 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
                           v_step_gain);
     const std::int32_t logical_capacity = align_up_page(max_context);
     const std::size_t elements          = cache_elements(geometry, logical_capacity);
-    std::vector<float> logical_k        = make_bf16_values(elements, seed, -0.25f, 0.25f);
-    std::vector<float> logical_v =
-        make_bf16_values(elements, seed + 1u, -v_amplitude, v_amplitude);
+    auto [logical_k, logical_v]         = make_logical_kv(elements, seed, v_amplitude);
     apply_v_step(geometry, logical_capacity, logical_v, v_step_key, v_step_gain);
 
     if (storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value) {
@@ -1125,22 +1159,20 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
             cache.v_nvfp4_scale.assign(scale_elements, 0);
             cache.rotated_k_quantized.assign(elements, 0.0f);
             cache.rotated_v_quantized.assign(elements, 0.0f);
-            for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-                for (std::int32_t position = 0; position < logical_capacity; ++position) {
-                    const std::size_t source =
-                        cache_index(geometry, logical_capacity, head, position, 0);
-                    const std::size_t code = logical_plane_index(
-                        kNvfp4CodeBytes, geometry, logical_capacity, head, position, 0);
-                    const std::size_t scale = logical_plane_index(
-                        kNvfp4QuantGroups, geometry, logical_capacity, head, position, 0);
-                    encode_nvfp4_rotated_row(logical_k, source, cache.k_nvfp4, code,
-                                             cache.k_nvfp4_scale, scale, cache.rotated_k_quantized,
-                                             source);
-                    encode_nvfp4_rotated_row(logical_v, source, cache.v_nvfp4, code,
-                                             cache.v_nvfp4_scale, scale, cache.rotated_v_quantized,
-                                             source);
-                }
-            }
+            for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+                const std::size_t source =
+                    cache_index(geometry, logical_capacity, head, position, 0);
+                const std::size_t code = logical_plane_index(
+                    kNvfp4CodeBytes, geometry, logical_capacity, head, position, 0);
+                const std::size_t scale = logical_plane_index(
+                    kNvfp4QuantGroups, geometry, logical_capacity, head, position, 0);
+                encode_nvfp4_rotated_row(logical_k, source, cache.k_nvfp4, code,
+                                         cache.k_nvfp4_scale, scale, cache.rotated_k_quantized,
+                                         source);
+                encode_nvfp4_rotated_row(logical_v, source, cache.v_nvfp4, code,
+                                         cache.v_nvfp4_scale, scale, cache.rotated_v_quantized,
+                                         source);
+            });
             return cache;
         }
 
@@ -1155,23 +1187,21 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
         cache.v_nvfp4_scale.assign(v_scales, 0);
         cache.rotated_k_quantized.assign(elements, 0.0f);
         cache.rotated_v_quantized.assign(elements, 0.0f);
-        for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-            for (std::int32_t position = 0; position < logical_capacity; ++position) {
-                const std::size_t source =
-                    cache_index(geometry, logical_capacity, head, position, 0);
-                const std::size_t k_scale =
-                    fp8_scale_index(geometry, logical_capacity, head, position);
-                const std::size_t v_code  = logical_plane_index(kNvfp4CodeBytes, geometry,
-                                                                logical_capacity, head, position, 0);
-                const std::size_t v_scale = logical_plane_index(
-                    kNvfp4QuantGroups, geometry, logical_capacity, head, position, 0);
-                encode_fp8_rotated_row(logical_k, source, cache.k_fp8, source, cache.k_scale,
-                                       k_scale, cache.rotated_k_quantized, source);
-                encode_nvfp4_rotated_row(logical_v, source, cache.v_nvfp4, v_code,
-                                         cache.v_nvfp4_scale, v_scale, cache.rotated_v_quantized,
-                                         source);
-            }
-        }
+        for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+            const std::size_t source =
+                cache_index(geometry, logical_capacity, head, position, 0);
+            const std::size_t k_scale =
+                fp8_scale_index(geometry, logical_capacity, head, position);
+            const std::size_t v_code  = logical_plane_index(kNvfp4CodeBytes, geometry,
+                                                            logical_capacity, head, position, 0);
+            const std::size_t v_scale = logical_plane_index(
+                kNvfp4QuantGroups, geometry, logical_capacity, head, position, 0);
+            encode_fp8_rotated_row(logical_k, source, cache.k_fp8, source, cache.k_scale,
+                                   k_scale, cache.rotated_k_quantized, source);
+            encode_nvfp4_rotated_row(logical_v, source, cache.v_nvfp4, v_code,
+                                     cache.v_nvfp4_scale, v_scale, cache.rotated_v_quantized,
+                                     source);
+        });
         return cache;
     }
 
@@ -1202,44 +1232,40 @@ HostCache make_cache(const Geometry& geometry, KvCacheStorage storage, std::int3
     if (storage == KvCacheStorage::Fp8E4M3Row256) {
         cache.k_fp8.assign(elements, 0);
         cache.v_fp8.assign(elements, 0);
-        for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-            for (std::int32_t position = 0; position < logical_capacity; ++position) {
-                const std::size_t code = cache_index(geometry, logical_capacity, head, position, 0);
-                const std::size_t scale =
-                    fp8_scale_index(geometry, logical_capacity, head, position);
-                encode_rotated_fp8_key_row(logical_k, code, cache.k_fp8, code, cache.k_scale, scale,
-                                           cache.logical_k_quantized, code);
-                std::array<float, kHeadDim> v_row{};
-                for (std::int32_t d = 0; d < kHeadDim; ++d) {
-                    v_row[static_cast<std::size_t>(d)] =
-                        logical_v[code + static_cast<std::size_t>(d)];
-                }
-                encode_fp8_row(v_row, cache.v_fp8, code, cache.v_scale, scale);
+        for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+            const std::size_t code = cache_index(geometry, logical_capacity, head, position, 0);
+            const std::size_t scale =
+                fp8_scale_index(geometry, logical_capacity, head, position);
+            encode_rotated_fp8_key_row(logical_k, code, cache.k_fp8, code, cache.k_scale, scale,
+                                       cache.logical_k_quantized, code);
+            std::array<float, kHeadDim> v_row{};
+            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                v_row[static_cast<std::size_t>(d)] =
+                    logical_v[code + static_cast<std::size_t>(d)];
             }
-        }
+            encode_fp8_row(v_row, cache.v_fp8, code, cache.v_scale, scale);
+        });
         return cache;
     }
 
     // storage == KvCacheStorage::Int8Group64 (rk8v4 is never selected via this overload).
     cache.k_i8.assign(elements, 0);
     cache.v_i8.assign(elements, 0);
-    for (std::int32_t head = 0; head < geometry.kv_heads; ++head) {
-        for (std::int32_t position = 0; position < logical_capacity; ++position) {
-            const std::size_t code  = cache_index(geometry, logical_capacity, head, position, 0);
-            const std::size_t scale = scale_index(geometry, logical_capacity, head, position, 0);
-            encode_rotated_key_row(logical_k, code, cache.k_i8, code, cache.k_scale, scale,
-                                   cache.logical_k_quantized, code);
-            for (std::int32_t group = 0; group < kQuantGroups; ++group) {
-                const std::int32_t d = group * kQuantGroup;
-                const std::size_t group_code =
-                    cache_index(geometry, logical_capacity, head, position, d);
-                const std::size_t group_scale =
-                    scale_index(geometry, logical_capacity, head, position, group);
-                encode_group(logical_v, group_code, cache.v_i8, group_code, cache.v_scale,
-                            group_scale);
-            }
+    for_each_cache_row(geometry, logical_capacity, [&](std::int32_t head, std::int32_t position) {
+        const std::size_t code  = cache_index(geometry, logical_capacity, head, position, 0);
+        const std::size_t scale = scale_index(geometry, logical_capacity, head, position, 0);
+        encode_rotated_key_row(logical_k, code, cache.k_i8, code, cache.k_scale, scale,
+                               cache.logical_k_quantized, code);
+        for (std::int32_t group = 0; group < kQuantGroups; ++group) {
+            const std::int32_t d = group * kQuantGroup;
+            const std::size_t group_code =
+                cache_index(geometry, logical_capacity, head, position, d);
+            const std::size_t group_scale =
+                scale_index(geometry, logical_capacity, head, position, group);
+            encode_group(logical_v, group_code, cache.v_i8, group_code, cache.v_scale,
+                        group_scale);
         }
-    }
+    });
     return cache;
 }
 

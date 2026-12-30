@@ -188,8 +188,9 @@ struct SpeculativeOptions {
     // drafter's candidate lattice, as many nodes as the chain had drafts, instead of the one path the selector
     // walked, and accepts the longest branch the target agrees with. The verify width and cost stay the same;
     // more drafts survive. Output keeps the target's own distribution. Relaxed drafting and n-gram copy rounds keep the chain.
-    // Auto turns it on where it is supported (Muse Glimmer, DFlash2, a BF16 or k8i4 KV cache, one device); On refuses
-    // to start elsewhere; Off keeps the chain everywhere.
+    // Auto turns it on where it is supported (DFlash2 on one device: Muse Glimmer with a BF16 or k8i4 KV cache,
+    // Qwen3.8-27B with rk4v4 and 3 to 7 drafts except on sm_70); On refuses to start elsewhere; Off keeps the chain
+    // everywhere.
     enum class DraftTree : std::uint8_t { Auto, On, Off };
     DraftTree draft_tree = DraftTree::Auto;
     // MTP drafts per round by how many requests decode together (--mtp-batch-drafts): entry i is the round's drafts

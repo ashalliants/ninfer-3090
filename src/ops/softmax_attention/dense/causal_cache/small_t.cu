@@ -346,7 +346,20 @@ void causal_attention_small_t_launch_for(const Tensor& q, bool append_input, con
     if (invocation.width > kMaxTokens) {
         throw std::invalid_argument("unsupported query-row tile");
     }
-    slices[invocation.width - 1](SmallTI8SliceArgs{
+    SmallTI8SliceFn slice = slices[invocation.width - 1];
+    if (invocation.ancestor_masks != nullptr) {
+        if (!append_input || invocation.valid_columns == nullptr || invocation.column_begin != 0 ||
+            invocation.width != invocation.full_width ||
+            !causal_tree_small_t(Geometry::QHeads, invocation.width, cache.storage)) {
+            throw std::invalid_argument("causal_attention_small_t_launch: unsupported tree call");
+        }
+        static constexpr SmallTI8SliceFn kG24TreeSlices[] = {
+            causal_small_t_i8_g24_tree_t4, causal_small_t_i8_g24_tree_t5,
+            causal_small_t_i8_g24_tree_t6, causal_small_t_i8_g24_tree_t7,
+            causal_small_t_i8_g24_tree_t8};
+        slice = kG24TreeSlices[invocation.width - 4];
+    }
+    slice(SmallTI8SliceArgs{
         .q                     = q,
         .append_input          = append_input,
         .append_k              = append_k,
@@ -406,7 +419,7 @@ void causal_attention_small_t_launch(
     const Tensor& valid_columns, const Tensor& table_rows, float scale, PagedKVBatchLayerView cache,
     CausalAttentionExecutionEnvelope envelope, std::int32_t column_begin, std::int32_t width,
     std::int32_t multiprocessor_count, Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-    Tensor& out, cudaStream_t stream) {
+    Tensor& out, cudaStream_t stream, const Tensor& ancestor_masks) {
     if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         causal_attention_small_t_k8v4_launch(q, k, v, pos, valid_columns, table_rows, scale, cache,
                                              envelope, column_begin, width, multiprocessor_count,
@@ -428,6 +441,7 @@ void causal_attention_small_t_launch(
     const CausalSmallTInvocation invocation{
         .valid_columns        = valid_columns.data == nullptr ? nullptr : &valid_columns,
         .table_rows           = &table_rows,
+        .ancestor_masks       = ancestor_masks.data == nullptr ? nullptr : &ancestor_masks,
         .full_width           = q.ne[2],
         .column_begin         = column_begin,
         .width                = width,
