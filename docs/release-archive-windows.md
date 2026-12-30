@@ -12,7 +12,8 @@ changed.
 ## Requirements
 
 - Windows 11 x64
-- GeForce RTX 3090 (or 3090 Ti) with a recent NVIDIA driver
+- GeForce RTX 3090 (or 3090 Ti) with a recent NVIDIA driver. An RTX 4090 uses this archive too, but current releases have not been
+  tested on one
 - Microsoft Visual C++ 2022 runtime
 
 Everything else is in the archive: the FFmpeg and libcurl DLLs, and NVIDIA's cuBLAS runtime
