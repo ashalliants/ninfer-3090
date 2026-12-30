@@ -33,7 +33,7 @@ Tokens per second on **one card**. Most people read at 5 to 10.
 
 | Model | | RTX 3090 (24 GB) | Tesla V100 (32 GB) |
 |---|---|---:|---:|
-| **Qwen3.8-27B**<br>best all-rounder | writing code<br>chat<br>8 requests at once | **194**<br>133<br>**477** in total | 147<br>103<br>— |
+| **Qwen3.8-27B**<br>best all-rounder | writing code<br>chat<br>8 requests at once | **194**<br>136<br>**477** in total | 147<br>103<br>— |
 | **Qwen4-35B-A3B**<br>newest mixture of experts | mixed prompts | **269** | 156 |
 | **Qwen3.6-35B-A3B**<br>quick, and shares well | chat<br>reading your prompt | 271-286<br>**8,848** | 192<br>3,984 |
 | **Muse Glimmer 1.5 30B**<br>Meta's dense model | writing code<br>chat | **253**<br>162 | — |
@@ -47,7 +47,7 @@ Our own measurements, on those physical cards. **—** means not measured yet.
 
 | | NInfer | llama.cpp | |
 |---|---:|---:|---:|
-| Qwen3.8-27B, chat, RTX 3090 | **133** | [66](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090) to [88](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md) | **1.5-2.0x** |
+| Qwen3.8-27B, chat, RTX 3090 | **136** | [66](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090) to [88](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md) | **1.5-2.0x** |
 | Qwen4-35B-A3B, RTX 3090 | **248** | [148](https://github.com/UnsignedChad/qwen4-freetoken-mtp) | **1.6x** |
 | Qwen3.6-35B-A3B, Tesla V100, same card and prompts | **192** | 140 | **1.3x** |
 

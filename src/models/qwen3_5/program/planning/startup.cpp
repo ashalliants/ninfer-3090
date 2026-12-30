@@ -57,20 +57,44 @@ bool lookup_cache(Storage storage) {
     return false;
 }
 
-// DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
-// attention route is Muse Glimmer's BF16 or k8i4 cache, and its cache compaction runs on one device.
+// Whether every layer of a Qwen3.5-family target verifies `drafts` drafts as a tree: its attention
+// has a tree route at that width and cache, and its recurrent layers record a tree.
+bool target_verifies_tree(const execution::Parameters& parameters, KvCacheStorage storage,
+                          std::uint32_t drafts) {
+    const TextConfig& text = parameters.model.config().text;
+    if (!text.attention ||
+        !ops::causal_softmax_attention_tree_supported({dimension(text.attention->head_dim),
+                                                       dimension(text.attention->num_attention_heads),
+                                                       dimension(text.attention->num_key_value_heads)},
+                                                      storage, static_cast<std::int32_t>(drafts) + 1)) {
+        return false;
+    }
+    return std::ranges::all_of(parameters.text.layers, [](const execution::BlockParameters& block) {
+        const auto* gdn = std::get_if<execution::GdnParameters>(&block.mixer);
+        return gdn == nullptr || execution::gdn_projection_takes_tree(*gdn);
+    });
+}
+
+// DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): Muse Glimmer
+// with a BF16 or k8i4 cache at any width, and Qwen3.8-27B with an rk4v4 cache at 3 to 7 drafts, on one
+// device (the cache compaction's).
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
     using Mode       = SpeculativeOptions::DraftTree;
     const Mode mode  = options.speculative.draft_tree;
     if (mode == Mode::Off) { return false; }
+    const std::uint32_t adaptive = options.speculative.adaptive_draft_tokens;
+    const bool target_supported =
+        parameters.model.config().text.glimmer
+            ? options.kv_cache == KvCacheStorage::BFloat16 ||
+                  options.kv_cache == KvCacheStorage::Int8KeyInt4Value
+            : target_verifies_tree(parameters, options.kv_cache, options.speculative.draft_tokens) &&
+                  (adaptive == 0 || target_verifies_tree(parameters, options.kv_cache, adaptive));
     const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
-                           parameters.model.config().text.glimmer &&
-                           options.devices.size() <= 1 && options.kv_layers.empty() &&
-                           (options.kv_cache == KvCacheStorage::BFloat16 ||
-                            options.kv_cache == KvCacheStorage::Int8KeyInt4Value);
+                           options.devices.size() <= 1 && options.kv_layers.empty() && target_supported;
     if (mode == Mode::On && !supported) {
-        throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
-                                    "or k8i4 KV cache and one device");
+        throw std::invalid_argument(
+            "--draft-tree on needs --spec dflash2 on one device, and either Muse Glimmer with the bf16 "
+            "or k8i4 KV cache or Qwen3.8-27B with the rk4v4 KV cache and 3 to 7 draft tokens");
     }
     return supported;
 }
@@ -1055,11 +1079,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     const auto round_drafts      = static_cast<std::int32_t>(shape.verify_drafts);
                     const std::int32_t columns   = round_drafts + 1;
                     const std::int32_t aggregate = columns * batch;
+                    auto envelope = text_envelope;
+                    envelope.tree = plan.draft_tree && shape.kind == SpeculativeRoundKind::Neural;
                     WorkspaceLayoutBuilder target;
                     matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
                     target_body(target, aggregate, aggregate, qwen3_5::TextPhase::Verify,
-                                GdnWorkspacePath::ReplayRecord, batch, columns, columns,
-                                text_envelope);
+                                GdnWorkspacePath::ReplayRecord, batch, columns, columns, envelope);
                     const std::size_t accept =
                         draft->dflash2.has_value()
                             ? ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(

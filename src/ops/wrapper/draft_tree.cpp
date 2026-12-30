@@ -149,15 +149,32 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     detail::KvCompactTreeArgs args{};
     const Tensor& tables = layers.front().block_tables;
     const KvCacheStorage storage = layers.front().storage;
-    const bool k8i4              = storage == KvCacheStorage::Int8KeyInt4Value;
-    if (!k8i4 && storage != KvCacheStorage::BFloat16) refuse(op, "the cache must be BF16 or k8i4");
+    detail::KvCompactStorage compact{};
+    switch (storage) {
+    case KvCacheStorage::BFloat16:
+        compact = detail::KvCompactStorage::Bf16D128;
+        break;
+    case KvCacheStorage::Int8KeyInt4Value:
+        compact = detail::KvCompactStorage::K8i4D128;
+        break;
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        compact = detail::KvCompactStorage::Rk4v4D256;
+        break;
+    default:
+        refuse(op, "the cache must be BF16, k8i4 or rk4v4");
+    }
+    const bool rk4v4         = compact == detail::KvCompactStorage::Rk4v4D256;
+    const bool scaled        = storage != KvCacheStorage::BFloat16;
+    const std::int32_t dim   = rk4v4 ? 256 : 128;
+    const std::int32_t heads = rk4v4 ? 4 : 2;
     for (std::size_t l = 0; l < layers.size(); ++l) {
         const auto& layer = layers[l];
-        if (layer.storage != storage || layer.head_dim != 128 || layer.num_kv_heads != 2 ||
+        if (layer.storage != storage || layer.head_dim != dim || layer.num_kv_heads != heads ||
             layer.block_tables.data != tables.data || layer.k_pages.data == nullptr ||
             layer.v_pages.data == nullptr ||
-            (k8i4 && (layer.k_scale_pages.data == nullptr || layer.v_scale_pages.data == nullptr))) {
-            refuse(op, "every layer must be a [128, 2 heads] cache of one storage over one table matrix");
+            (scaled && (layer.k_scale_pages.data == nullptr || layer.v_scale_pages.data == nullptr))) {
+            refuse(op, "every layer must be a [128, 2 heads] BF16 or k8i4 cache, or a [256, 4 heads] "
+                       "rk4v4 one, of one storage over one table matrix");
         }
         args.keys[l]         = layer.k_pages.data;
         args.values[l]       = layer.v_pages.data;
@@ -170,7 +187,34 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     args.path           = static_cast<const std::int32_t*>(path.data);
     args.table_stride   = tables.ne[0];
     args.width          = width;
-    detail::kv_cache_compact_tree_launch(args, k8i4, static_cast<int>(layers.size()), batch, stream);
+    detail::kv_cache_compact_tree_launch(args, compact, static_cast<int>(layers.size()), batch, stream);
+}
+
+void gdn_replay_compact_tree(const GdnReplayRecords& records, const Tensor& path,
+                             cudaStream_t stream) {
+    constexpr const char* op        = "gdn_replay_compact_tree";
+    const GdnReplayRecordSpec& spec = records.spec;
+    const std::int32_t batch        = path.ne[1];
+    require_batch(batch, op);
+    if (spec.layers < 1 || batch > spec.record_capacity) refuse(op, "path has more rows than the records");
+    require_matrix(path, DType::I32, spec.width, batch, op, "path");
+    const Tensor* const planes[] = {&records.conv, &records.key, &records.value, &records.gate};
+    const std::int64_t columns = static_cast<std::int64_t>(spec.layers) * spec.record_capacity * spec.width;
+    detail::ReplayCompactTreeArgs args{};
+    for (int p = 0; p < detail::kReplayCompactPlanes; ++p) {
+        const Tensor& plane            = *planes[p];
+        const std::int64_t column_bytes = static_cast<std::int64_t>(plane.bytes()) / columns;
+        if (plane.data == nullptr || !plane.is_contiguous() || column_bytes % 16 != 0 ||
+            reinterpret_cast<std::uintptr_t>(plane.data) % 16 != 0) {
+            refuse(op, "record planes must be contiguous with 16-byte columns");
+        }
+        args.planes[p]       = plane.data;
+        args.column_units[p] = static_cast<std::int32_t>(column_bytes / 16);
+    }
+    args.path            = static_cast<const std::int32_t*>(path.data);
+    args.width           = spec.width;
+    args.record_capacity = spec.record_capacity;
+    detail::gdn_replay_compact_tree_launch(args, spec.layers, batch, stream);
 }
 
 } // namespace ninfer::ops

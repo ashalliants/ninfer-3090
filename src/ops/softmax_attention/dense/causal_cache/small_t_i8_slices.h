@@ -47,6 +47,14 @@ void causal_small_t_i8_g24_t6(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g24_t7(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g24_t8(const SmallTI8SliceArgs& args);
 
+// The same with draft-tree masks (invocation.ancestor_masks), for an rk4v4 cache:
+// causal_tree_small_t's widths.
+void causal_small_t_i8_g24_tree_t4(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g24_tree_t5(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g24_tree_t6(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g24_tree_t7(const SmallTI8SliceArgs& args);
+void causal_small_t_i8_g24_tree_t8(const SmallTI8SliceArgs& args);
+
 // 35B-A3B geometry (CausalD256H16Kv2): query-row tiles 1..6.
 void causal_small_t_i8_g16_t1(const SmallTI8SliceArgs& args);
 void causal_small_t_i8_g16_t2(const SmallTI8SliceArgs& args);

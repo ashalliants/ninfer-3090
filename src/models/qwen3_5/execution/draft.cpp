@@ -833,7 +833,9 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 .feature_sink    = &sink,
             };
             if (phase == SpeculativePhase::Forward) {
-                target_verify_forward(state.execution, card, verify, target_envelope);
+                auto envelope = target_envelope;
+                envelope.tree = tree;
+                target_verify_forward(state.execution, card, verify, envelope);
                 return;
             }
             if (tree) {
@@ -871,6 +873,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 if (!ringed.empty()) {
                     ops::kv_cache_compact_tree(ringed, path, frontiers, state_destinations,
                                                state.execution.device.stream);
+                }
+                if (state.execution.replay_records != nullptr) {
+                    ops::gdn_replay_compact_tree(*state.execution.replay_records, path,
+                                                 state.execution.device.stream);
                 }
             }
             target_accept(state.execution, state.continuation_hidden_store, verify);

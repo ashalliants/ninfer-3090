@@ -311,14 +311,14 @@ EngineOptions refuse_off_route_dspark_options(EngineOptions options, ModelProgra
     return options;
 }
 // --draft-tree on is refused, not ignored, off the one route that builds draft trees: generation on the Qwen3.5
-// Program with --spec dflash2 (its planner then refuses a model or setup other than Muse Glimmer's, see
+// Program with --spec dflash2 (its planner then refuses a model or setup that cannot verify trees, see
 // draft_tree_enabled). Like the check above, this runs before normalize_engine_options clears a scoring Engine's
 // speculative options.
 EngineOptions refuse_off_route_draft_tree(EngineOptions options, ModelProgram program) {
     if (options.speculative.draft_tree != SpeculativeOptions::DraftTree::On) { return options; }
     if (options.purpose != EnginePurpose::Generation || options.speculative.backend != SpeculativeBackend::DFlash2 ||
         program != ModelProgram::Qwen3_5) {
-        throw std::invalid_argument("--draft-tree on needs Muse Glimmer generation with --spec dflash2");
+        throw std::invalid_argument("--draft-tree on needs Muse Glimmer or Qwen3.8-27B generation with --spec dflash2");
     }
     return options;
 }

@@ -677,10 +677,24 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
 #if defined(NINFER_SM8X_COMPAT)
 namespace detail {
 
+bool causal_tree_small_t(std::int32_t q_heads, std::int32_t width,
+                         KvCacheStorage storage) noexcept {
+    // Volta runs a verify as chunks or on its own tensor-core kernel, neither with masks.
+    return kCardProfile.int8_verify_chunk_tokens == 0 && q_heads == 24 && width >= 4 && width <= 8 &&
+           storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+}
+
 CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t width,
                                                     std::int32_t batch_size, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     if (storage == KvCacheStorage::BFloat16) return CausalAttentionRoute::Bf16;
+    if (envelope.tree) {
+        if (!causal_tree_small_t(q_heads, width, storage)) {
+            throw std::invalid_argument(
+                "causal_softmax_attention: no tree route for this width and KV cache");
+        }
+        return CausalAttentionRoute::SmallT;
+    }
     const bool int8_family = is_int8_family_kv_format(storage);
     if (int8_family && batch_size == 1 &&
         envelope.max_visible_keys <= int8_family_prompt_keys(q_heads, width, storage)) {
@@ -887,6 +901,20 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
 #endif
 }
 
+bool causal_softmax_attention_tree_supported(AttentionHeadGeometry geometry,
+                                             KvCacheStorage cache_storage,
+                                             std::int32_t width) noexcept {
+#if defined(NINFER_SM8X_COMPAT)
+    return geometry.head_dim == 256 && geometry.kv_heads == 4 &&
+           detail::causal_tree_small_t(geometry.query_heads, width, cache_storage);
+#else
+    (void)geometry;
+    (void)cache_storage;
+    (void)width;
+    return false;
+#endif
+}
+
 CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
     AttentionHeadGeometry geometry, KvCacheStorage cache_storage,
     CausalAttentionExecutionEnvelope envelope, std::int32_t batch_size, std::int32_t tokens,
@@ -1074,13 +1102,17 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 
     const Tensor& masks = tree.ancestor_masks;
     if (masks.data != nullptr) {
-        const bool tree_storage = cache.storage == KvCacheStorage::BFloat16 ||
-                                  cache.storage == KvCacheStorage::Int8KeyInt4Value;
-        if (!tree_storage || geometry.head_dim != 128 || width > 64 ||
-            masks.dtype != DType::I64 || !masks.is_contiguous() || masks.ne[0] != width ||
-            masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
+        const bool d128_tree = geometry.head_dim == 128 && width <= 64 &&
+                               (cache.storage == KvCacheStorage::BFloat16 ||
+                                cache.storage == KvCacheStorage::Int8KeyInt4Value);
+        const bool d256_tree = causal_softmax_attention_tree_supported(geometry, cache.storage, width) &&
+                               envelope.tree && valid_columns.data != nullptr;
+        if ((!d128_tree && !d256_tree) || masks.dtype != DType::I64 || !masks.is_contiguous() ||
+            masks.ne[0] != width || masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
             throw std::invalid_argument(
-                "causal_softmax_attention: tree masks need a BF16 or k8i4 [128,32,2] cache, I64 [W,B], W <= 64");
+                "causal_softmax_attention: tree masks are I64 [W,B] and need a BF16 or k8i4 [128,32,2] "
+                "cache with W <= 64, or an rk4v4 [256,24,4] cache with W in [4,8], valid columns and "
+                "a tree envelope");
         }
         // The flash kernel has no tree masks. BF16 keeps clear of it up to 64 columns, k8i4 only up to 16.
         if (takes_volta_flash(q.ne[1], window, width, batch, cache.storage)) {
@@ -1130,7 +1162,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
         detail::causal_attention_small_t_launch(
             q, k, v, positions, valid_columns, kv_table_rows, scale, cache, envelope, 0, width,
-            execution.multiprocessor_count, partial.acc, partial.m, partial.l, out, stream);
+            execution.multiprocessor_count, partial.acc, partial.m, partial.l, out, stream, masks);
         return;
     }
     detail::causal_attention_prompt_launch(q, k, v, positions, valid_columns, kv_table_rows, scale,

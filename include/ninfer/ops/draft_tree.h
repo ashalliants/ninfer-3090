@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/gdn_replay_records.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sampling.h"
@@ -144,12 +145,24 @@ void draft_tree_compact_columns(const Tensor& path, const Tensor& rows, Tensor& 
  *
  * The same move for the cache rows the round appended: for every layer, row b and i = 1..W-1 in
  * order with path[i,b] != i, the K and V rows at position base_positions[b] + path[i,b] move to
- * base_positions[b] + i, through block-table row kv_table_rows[b]. Every layer is a BF16 or every
- * layer a k8i4 cache (whose scales move with their codes) of the same head geometry (D = 128, 2 KV
- * heads) and table matrix, all on one device; at most 64 layers. path I32 [W,B], base_positions/kv_table_rows I32 [B]. No workspace.
+ * base_positions[b] + i, through block-table row kv_table_rows[b]. The layers share one storage and
+ * head geometry (BF16 or k8i4 with D = 128 and 2 KV heads, or rk4v4 with D = 256 and 4; scales move
+ * with their codes) and one table matrix, all on one device; at most 64 layers. path I32 [W,B],
+ * base_positions/kv_table_rows I32 [B]. No workspace.
  */
 void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const Tensor& path,
                            const Tensor& base_positions, const Tensor& kv_table_rows,
                            cudaStream_t stream);
+
+/**
+ * Op: gdn_replay_compact_tree
+ *
+ * The same move for a round's ReplaySSM records (core/gdn_replay_records.h): in every plane, layer
+ * and row b, column i takes column path[i,b] for i = 1..W-1 in order when they differ, so
+ * gdn_replay_fold commits the path as it would a chain. path I32 [W,B] with W the records' width and
+ * B at most their row capacity. No workspace.
+ */
+void gdn_replay_compact_tree(const GdnReplayRecords& records, const Tensor& path,
+                             cudaStream_t stream);
 
 } // namespace ninfer::ops

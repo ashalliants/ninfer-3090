@@ -286,6 +286,11 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
 /**
  * Policy-bearing two-parent record, as the snapshot of the same form: records stay bit-identical
  * to a snapshot run under the same policy.
+ *
+ * ancestor_masks, when given, is a draft tree's topology: device I64 [T,B] as CausalAttentionTree
+ * defines it. A column's convolution then reads its three nearest ancestors' projections (the source
+ * history before those) instead of the three columns before it, so its outputs are bit-identical to
+ * the last column of the chain of its marked columns. conv_record stays in column order.
  */
 void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Weight& value_z_weight, const Tensor& conv_weight,
@@ -293,7 +298,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                 LinearPolicy policy, WorkspaceArena& workspace,
-                                cudaStream_t stream);
+                                cudaStream_t stream, const Tensor& ancestor_masks = {});
 
 /**
  * Single-parent record-producing form. Registered parents are Q8_G32_FP16 [12288,2048], NVFP4
