@@ -15,8 +15,10 @@ set -euo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 [[ -f "$repo_root/VERSION" ]] || { printf 'Missing %s\n' "$repo_root/VERSION" >&2; exit 1; }
-# Only the line ending is dropped: the build reads the first line as it is, so anything else is refused below.
-release_tag="$(<"$repo_root/VERSION")"
+# Exactly one line ending is dropped: the archive carries the file as it is, so anything else is refused below.
+release_tag="$(cat -- "$repo_root/VERSION"; printf x)"   # the x keeps the shell from dropping blank lines
+release_tag="${release_tag%x}"
+release_tag="${release_tag%$'\n'}"
 release_tag="${release_tag%$'\r'}"
 [[ -n "$release_tag" ]] || { printf '%s is empty\n' "$repo_root/VERSION" >&2; exit 1; }
 # The tag names files and directories that are deleted and rewritten below, so it may hold no path.

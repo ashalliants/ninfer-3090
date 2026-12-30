@@ -18,7 +18,9 @@ work=/mnt/c/ninfer-release
 [[ -x "$ps" ]] || { echo "powershell.exe not found at $ps: not WSL on Windows?" >&2; exit 1; }
 [[ -z "$(git -C "$repo" status --porcelain --untracked-files=no)" ]] || { echo "Tracked changes in $repo: commit them first." >&2; exit 1; }
 commit="$(git -C "$repo" rev-parse HEAD)"
-version="$(<"$repo/VERSION")"
+version="$(cat -- "$repo/VERSION"; printf x)"   # exactly one line ending is dropped (see package-release.sh)
+version="${version%x}"
+version="${version%$'\n'}"
 version="${version%$'\r'}"
 # It is written into the PowerShell script below.
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || {

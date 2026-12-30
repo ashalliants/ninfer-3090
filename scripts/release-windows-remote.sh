@@ -64,7 +64,9 @@ ssh "${ssh_opts[@]}" "$host" powershell -NoProfile -NonInteractive -ExecutionPol
 echo "==> Pulling the archive back to $repo_root/dist"
 mkdir -p "$repo_root/dist"
 # Only this release's pair: the box keeps earlier archives in dist/, and the pull must not mix versions.
-release_tag="$(git -C "$repo_root" show "$commit:VERSION")"
+release_tag="$(git -C "$repo_root" show "$commit:VERSION" && printf x)"   # exactly one line ending is dropped (see package-release.sh)
+release_tag="${release_tag%x}"
+release_tag="${release_tag%$'\n'}"
 release_tag="${release_tag%$'\r'}"
 # It names the remote and local files copied below.
 [[ "$release_tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]] || {

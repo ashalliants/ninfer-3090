@@ -946,7 +946,7 @@ for target in rtx3090 v100; do
   [[ "$("${out}ninfer" --version)" == 'ninfer 9.9.9' ]] || pkg_fail "$target: the fallback ninfer is the wrong binary"
 done
 # VERSION names what the packager deletes and writes, so a path in it is refused before anything is touched.
-for tag in '9.9.9-x/../../../victim' '../9.9.9' '9.9.9-' "9.9.9-a'b" '9.9.9 -test' $'9.9.9\n-test'; do
+for tag in '9.9.9-x/../../../victim' '../9.9.9' '9.9.9-' "9.9.9-a'b" '9.9.9 -test' $'9.9.9\n-test' $'9.9.9-test\n'; do
   printf '%s\n' "$tag" > "$pkg/VERSION"
   if NINFER_BUILD_ROOT="$tmp/pkgtree-multi" "$pkg/scripts/package-release.sh" >/dev/null 2>"$tmp/pkg.err"; then
     pkg_fail "VERSION '$tag' was packaged"

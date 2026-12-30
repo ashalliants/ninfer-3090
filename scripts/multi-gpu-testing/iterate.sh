@@ -27,9 +27,16 @@ url="$("$vastai" ssh-url "$instance" 2>/dev/null | sed 's|ssh://root@||')"
 port="${url##*:}"
 addr="${url%%:*}"
 
+# Only a box whose host key is known is talked to. Nothing here rents it, so the key is recorded by hand, once.
+if ! ssh-keygen -F "vast-$instance" >/dev/null 2>&1; then
+  echo "The host key of instance $instance is not known yet. Show it in the instance's own terminal on vast.ai:" >&2
+  echo "  cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub" >&2
+  echo "then add it to ~/.ssh/known_hosts as one line:  vast-$instance <what it printed>" >&2
+  exit 1
+fi
+
 run() {
-  # accept-new: the box's key is remembered on first use, under the instance id, and a different one refused.
-  ssh -i ~/.ssh/id_rsa -o StrictHostKeyChecking=accept-new -o HostKeyAlias="vast-$instance" \
+  ssh -i ~/.ssh/id_rsa -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o HostKeyAlias="vast-$instance" \
       -o ConnectTimeout=25 -o BatchMode=yes -p "$port" "root@$addr" "$@"
 }
 
