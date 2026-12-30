@@ -26,18 +26,41 @@ HOW_TO_PASS = (
     "command. Don't work around this check: another session may be measuring."
 )
 
-# Programs that use the card, by file name without .exe.
-GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve\S*|ninfer-perplexity|ninfer_\w*(bench|tests?)|nsys|ncu)", re.I)
+# Programs that use the card, by file name without its extension.
+GPU_PROGRAM = re.compile(r"(ninfer|ninfer-serve[\w.-]*|ninfer-perplexity|ninfer_\w*(bench|tests?)|nsys|ncu)", re.I)
 SCRIPT = re.compile(r"\.(ps1|py|sh|bat|cmd)$", re.I)
 LAUNCHER = re.compile(r"(^|[\\/])run\.(bat|sh)$", re.I)   # starts the server through a variable
 # A Python script that starts one: it names the program file and starts processes.
 PYTHON_STARTS = re.compile(r"(ninfer-serve|ninfer-perplexity|ninfer_bench|ninfer_tests)[\w-]*\.exe", re.I)
-# The command, or the script it runs, takes the lock itself.
-LOCKED = re.compile(r"Invoke-WithGpuLock|Enter-GpuLock|gpu-lock\.ps1|ninfer-gpu\.lock|run-tests\.ps1|run_locked\.ps1", re.I)
-HIDDEN = re.compile(r"CUDA_VISIBLE_DEVICES\s*=\s*['\"]?-1")
+# A script that takes the lock itself. A script is judged as a whole: this says it knows about the lock.
+LOCKED_SCRIPT = re.compile(r"Invoke-WithGpuLock|Enter-GpuLock|gpu-lock\.ps1|ninfer-gpu\.lock|run-tests\.ps1", re.I)
+# In a command, only holding the lock counts, not mentioning it.
+LOCK_BLOCK = re.compile(r"(?:^|[;&|\n{(])\s*Invoke-WithGpuLock\b[^{;\n]*\{", re.I)
+TAKES_LOCK = re.compile(r"^(\$[\w:]+\s*=\s*)?(Enter-GpuLock\b|\[(System\.)?IO\.File\]::Open$)", re.I)
+RELEASES_LOCK = re.compile(r"^Exit-GpuLock\b|\.Dispose$", re.I)
+# CUDA_VISIBLE_DEVICES set for one command (bash), or for the rest of the shell.
+CARD_FOR_ONE = re.compile(r"^(?:(?:env|time)\s+)*(?:\w+=\S*\s+)*CUDA_VISIBLE_DEVICES=(\S*)\s+\S")
+CARD_FOR_REST = re.compile(r"^(?:export\s+(?:\w+=(?:[\"][^\"]*[\"]|\S*)\s+)*|\$env:)CUDA_VISIBLE_DEVICES\s*=\s*(\S*)", re.I)
 HARMLESS_FLAG = re.compile(r"(^|\s)(--help|--version|--list|--print-settings|-h)(\s|$)|\b(ba)?sh\s+-n\s")
 WRAPPERS = {"timeout", "time", "nohup", "env", "exec", "command", "start", "start-process", "cmd", "call", "bash", "sh",
             "pwsh", "powershell", "python", "python3", "py", "do", "then", "else", "if", "while", "until", "!"}
+
+
+def without_locked_blocks(command):
+    """The command with the body of every Invoke-WithGpuLock { ... } removed."""
+    while match := LOCK_BLOCK.search(command):
+        depth, end = 1, match.end()
+        while end < len(command) and depth:
+            depth += {"{": 1, "}": -1}.get(command[end], 0)
+            end += 1
+        command = command[:match.start()] + "\n" + command[end:]
+    return command
+
+
+def inner_command(segment):
+    """The command inside `pwsh -Command "..."`, `bash -c '...'` or `cmd /c "..."`."""
+    match = re.match(r"[^'\"]*?\b(?:pwsh|powershell|bash|sh|cmd)(?:\.exe)?\s(?:[^'\"]*\s)?(?:-c|-lc|-command|/c)\s+(['\"])(.*)\1", segment, re.I | re.S)
+    return match.group(2) if match else ""
 
 
 def segments(command):
@@ -64,6 +87,8 @@ def segments(command):
 
 def program_and_rest(segment):
     """The program a simple command runs, past assignments and wrappers, with its arguments."""
+    if re.match(r"\$[\w:]+\s*=\s*['\"]", segment):
+        return "", []                                     # PowerShell: $x = "a string"
     segment = re.sub(r"^\$[\w:]+\s*=\s*", "", segment)   # PowerShell: $x = <command>
     if re.match(r"(['\"])(?!.*?\.exe\1)", segment, re.I):
         return "", []                                     # a string, not a quoted program
@@ -71,7 +96,7 @@ def program_and_rest(segment):
     wrappers = []
     while tokens:
         name = re.split(r"[\\/]", tokens[0])[-1].lower()
-        name = name[:-4] if name.endswith(".exe") else name
+        name = re.sub(r"\.(exe|bat|cmd)$", "", name)
         if name in WRAPPERS:
             wrappers.append(name)
         elif not (wrappers and (tokens[0].startswith("-") or re.fullmatch(r"/c|\d+[smh]?", tokens[0]))) \
@@ -98,7 +123,7 @@ def script_uses_gpu(path, cwd):
             text = f.read(1 << 20)
     except OSError:
         return False
-    if LOCKED.search(text):
+    if LOCKED_SCRIPT.search(text):
         return False
     if path.lower().endswith(".py"):
         return bool(PYTHON_STARTS.search(text)) and "subprocess" in text
@@ -107,9 +132,21 @@ def script_uses_gpu(path, cwd):
 
 def needs_lock(command, cwd=".", scripts=True):
     """What in the command would use the GPU without the lock, or None."""
-    if LOCKED.search(command) or HIDDEN.search(command):
-        return None
-    for segment in segments(command):
+    locked = hidden = False
+    for segment in segments(without_locked_blocks(command)):
+        if TAKES_LOCK.search(segment):
+            locked = True
+        elif RELEASES_LOCK.search(segment):
+            locked = False
+        if setting := CARD_FOR_REST.search(segment):
+            hidden = setting.group(1).strip("'\"") == "-1"
+        one = CARD_FOR_ONE.search(segment)
+        if locked or (one.group(1).strip("'\"") == "-1" if one else hidden):
+            continue
+        if inner := inner_command(segment):
+            if what := needs_lock(inner, cwd, scripts):
+                return what
+            continue
         name, tokens = program_and_rest(segment)
         if not name or HARMLESS_FLAG.search(segment) or "build-host" in tokens[0]:
             continue
