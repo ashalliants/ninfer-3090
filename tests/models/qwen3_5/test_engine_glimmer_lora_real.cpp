@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -139,34 +140,6 @@ void write_zeroed_copy(const fs::path& source, const fs::path& dir) {
         .write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
-int cache_checks(ninfer::Engine& engine, const std::string& mode) {
-    int failures = 0;
-    // Cold answers, computed without the cache.
-    const auto cold_base    = run(engine, question(), "", false);
-    const auto cold_adapted = run(engine, question(), "a", false);
-    for (const std::string first : {"", "a"}) {
-        const std::string second = first.empty() ? "a" : "";
-        const auto name          = [](const std::string& lora) { return std::string(lora.empty() ? "base" : "adapter"); };
-        const auto& cold_first   = first.empty() ? cold_base : cold_adapted;
-        const auto& cold_second  = first.empty() ? cold_adapted : cold_base;
-        // A different opening per order keeps the two orders apart in the cache.
-        auto fresh = question();
-        fresh.front().parts.front().text.insert(0, "Case " + name(first) + ". ");
-        (void)run(engine, fresh, first, true);
-        const auto cross = run(engine, fresh, second, true);
-        failures += check(cross.reused_prompt_tokens == 0, name(second) + " reused context of " + name(first) + mode);
-        for (const auto& [lora, cold] : {std::pair{first, &cold_first}, std::pair{second, &cold_second}}) {
-            (void)run(engine, question(), lora, true);
-            const auto warm = run(engine, question(), lora, true);
-            std::cout << name(lora) << mode << ": reused " << warm.reused_prompt_tokens << " prompt tokens\n";
-            failures += check(warm.reused_prompt_tokens != 0, name(lora) + " did not reuse its own context" + mode);
-            failures += check(warm.generated_token_ids == cold->generated_token_ids,
-                              name(lora) + " answered differently from cache" + mode);
-        }
-    }
-    return failures;
-}
-
 // Reusing a prefix moves the prefill's chunk boundary, which changes the rounding of the columns
 // after it, so a cold and a warm answer may part where the two best tokens nearly tie (the base model
 // does this without any adapter). They must agree up to there, and there each run must rate the
@@ -190,6 +163,39 @@ bool same_up_to_a_near_tie(const ninfer::GenerationResult& a, const ninfer::Gene
     const float first = gap(a, b), second = gap(b, a);
     std::cout << label << ": parts at token " << at << ", gaps " << first << " and " << second << " nats\n";
     return first <= kNearTie && second <= kNearTie;
+}
+
+int cache_checks(ninfer::Engine& engine, const std::string& mode) {
+    int failures = 0;
+    // Cold answers, computed without the cache.
+    const auto cold_base    = run(engine, question(), "", false);
+    const auto cold_adapted = run(engine, question(), "a", false);
+    // The first order's answers from the cache. The second order reuses the same prefix, so it must repeat them exactly.
+    std::map<std::string, ninfer::GenerationResult> first_warm;
+    for (const std::string first : {"", "a"}) {
+        const std::string second = first.empty() ? "a" : "";
+        const auto name          = [](const std::string& lora) { return std::string(lora.empty() ? "base" : "adapter"); };
+        const auto& cold_first   = first.empty() ? cold_base : cold_adapted;
+        const auto& cold_second  = first.empty() ? cold_adapted : cold_base;
+        // A different opening per order keeps the two orders apart in the cache.
+        auto fresh = question();
+        fresh.front().parts.front().text.insert(0, "Case " + name(first) + ". ");
+        (void)run(engine, fresh, first, true);
+        const auto cross = run(engine, fresh, second, true);
+        failures += check(cross.reused_prompt_tokens == 0, name(second) + " reused context of " + name(first) + mode);
+        for (const auto& [lora, cold] : {std::pair{first, &cold_first}, std::pair{second, &cold_second}}) {
+            (void)run(engine, question(), lora, true);
+            const auto warm = run(engine, question(), lora, true);
+            std::cout << name(lora) << mode << ": reused " << warm.reused_prompt_tokens << " prompt tokens\n";
+            failures += check(warm.reused_prompt_tokens != 0, name(lora) + " did not reuse its own context" + mode);
+            failures += check(same_up_to_a_near_tie(*cold, warm, name(lora) + mode),
+                              name(lora) + " answered differently from cache" + mode);
+            const auto [earlier, added] = first_warm.try_emplace(lora, warm);
+            failures += check(added || identical(earlier->second, warm),
+                              name(lora) + " gave two different answers from the same cached prefix" + mode);
+        }
+    }
+    return failures;
 }
 
 std::vector<ninfer::ChatMessage> next_turn() {
