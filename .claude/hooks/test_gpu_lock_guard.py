@@ -38,6 +38,22 @@ BLOCKED = [
     "build-ninja/bench/ninfer_benches.exe ninfer_kv_bench",
     "Invoke-WithGpuLock { ninfer_bench --label '{' }; ninfer_bench other",
     "Invoke-WithGpuLock { ninfer_bench a",
+    # Comments, escapes and forms that once hid the launch.
+    "echo ok # '\nbuild-ninja/apps/ninfer-serve.exe model",
+    "echo it\\'s; ./ninfer-serve.exe m",
+    "cmd /c start /wait ninfer-serve m",
+    'start "" /b build-ninja\\apps\\ninfer-serve.exe m',
+    "Start-Process -ArgumentList m -FilePath build-ninja\\apps\\ninfer-serve.exe",
+    "Start-Process -NoNewWindow -FilePath ninfer-serve m",
+    "timeout -k 5 60 ./ninfer_bench.exe m",
+    "timeout -s KILL 60 ninfer_bench m",
+    "$exe = 'build-ninja/apps/ninfer-serve.exe'; & $exe m",
+    'E=build-ninja/apps/ninfer-serve.exe; "$E" m',
+    '& "build-ninja\\apps\\ninfer-serve" m',
+    'out="$(./ninfer_bench.exe m)"',
+    "echo '; Invoke-WithGpuLock { '; ninfer_bench a }",
+    # Cannot be parsed, and mentions a GPU program.
+    "echo it's\n./ninfer-serve.exe m",
     "$f = [IO.File]::Open('notes.txt', 'Open'); ninfer_bench a",
 ]
 ALLOWED = [
@@ -69,7 +85,12 @@ ALLOWED = [
     "cat > notes.md <<'EOF'\nninfer-serve m\nEOF\nls",
     'cmake -B b "-DNINFER_STANDALONE_TESTS=ninfer_a_test;ninfer_b_test"',
     "git status",
-    "echo it's",  # an open quote
+    "echo it's",  # an open quote, and nothing about the GPU
+    "ls -la # don't run ninfer-serve here",
+    "pwsh -NoProfile -File tmp/build.ps1 -Targets ninfer-serve,ninfer_bench",
+    "timeout 60 cmake --build build-ninja --target ninfer-serve",
+    'gh pr comment 1 --body "the \\"ninfer-serve\\" fix; ninfer_bench too"',
+    "$t = @('ninfer_a_test', 'ninfer_b_test')",
     "",
 ]
 
@@ -98,10 +119,12 @@ class GuardTest(unittest.TestCase):
                 ("fn.sh", "serve() {\n  ./ninfer-serve.exe m\n}\nserve\n", True),
                 ("run.ps1", "$x = 1\n& build\\ninfer_bench.exe m\n", True),
                 ("build.ps1", "cmake --build b --target ninfer-serve\n", False),
+                ("test_ab.py", start, True),
             ):
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(text)
                 self.assertEqual(needs_lock(f"python {name}", d) is not None, blocked, name)
+                self.assertEqual(needs_lock(f"pwsh -ExecutionPolicy Bypass -File {name} -x 1", d) is not None, blocked, name)
 
 
 if __name__ == "__main__":

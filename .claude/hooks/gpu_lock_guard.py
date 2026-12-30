@@ -6,7 +6,8 @@ Registered in .claude/settings.json for two events:
   PreToolUse      refuses a Bash or PowerShell command that starts a GPU program without the lock.
 
 A guard against not knowing or forgetting, not a sandbox: it reads the command and any script the
-command names, so a program started some other way still gets through. The lock is Windows-only, and so
+command names, so a program started some other way still gets through. A command that mentions a GPU
+program and that it cannot parse is refused. The lock is Windows-only, and so
 is this. Check it with: python .claude/hooks/test_gpu_lock_guard.py
 """
 import json
@@ -44,23 +45,50 @@ RELEASES_LOCK = re.compile(r"^Exit-GpuLock\b", re.I)
 CARD_FOR_ONE = re.compile(r"^(?:(?:env|time)\s+)*(?:\w+=\S*\s+)*CUDA_VISIBLE_DEVICES=(\S*)\s+\S")
 CARD_FOR_REST = re.compile(r"^(?:export\s+(?:\w+=(?:[\"][^\"]*[\"]|\S*)\s+)*|\$env:)CUDA_VISIBLE_DEVICES\s*=\s*(\S*)", re.I)
 HARMLESS_FLAG = re.compile(r"(^|\s)(--help|--version|--list|--print-settings|-h)(\s|$)|\b(ba)?sh\s+-n\s")
-WRAPPERS = {"timeout", "time", "nohup", "env", "exec", "command", "start", "start-process", "cmd", "call", "bash", "sh",
-            "pwsh", "powershell", "python", "python3", "py", "do", "then", "else", "if", "while", "until", "!"}
+GPU_NAME = re.compile(r"\b(ninfer-serve|ninfer-perplexity|ninfer_\w*(bench(es)?|tests?)|nsys|ncu|ctest)\b", re.I)
+KEYWORDS = {"do", "then", "else", "if", "while", "until", "!", "time"}
+WRAPPERS = {"timeout", "nohup", "env", "exec", "command", "start", "start-process", "cmd", "call", "bash", "sh",
+            "pwsh", "powershell", "python", "python3", "py"}
+# The option that names the program, wherever it stands among the others.
+PROGRAM_OPTION = re.compile(r"-(f|file|filepath)$", re.I)
+VALUE_OPTIONS = {"-s", "-k", "-u", "-x", "-w", "-executionpolicy", "-ep", "-workingdirectory", "-argumentlist",
+                 "-windowstyle", "-verb", "-redirectstandardoutput", "-redirectstandarderror", "-redirectstandardinput"}
+UNREADABLE = "a GPU program in a command this check cannot parse"
 
 
-def block_end(command, start):
-    """Just past the brace that closes the one before start, skipping quoted text; None if it never closes."""
-    depth, quote = 1, None
-    for i in range(start, len(command)):
-        ch = command[i]
+def walk(text):
+    """Each character outside comments as (index, character, quoted). Ends with (None, "", True) in an open quote."""
+    quote, i = None, 0
+    while i < len(text):
+        ch = text[i]
+        if ch in "\\`" and text[i + 1:i + 2] in ("'", '"') and quote != "'":
+            yield i, ch, True             # an escaped quote opens and closes nothing
+            yield i + 1, text[i + 1], True
+            i += 2
+            continue
+        if not quote and ch == "#" and (i == 0 or text[i - 1] in " \t\r\n;|&(){}"):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+            continue
         if quote:
+            yield i, ch, True
             quote = None if ch == quote else quote
-        elif ch in "'\"":
-            quote = ch
-        elif ch in "{}":
+        else:
+            quote = ch if ch in "'\"" else None
+            yield i, ch, bool(quote)
+        i += 1
+    if quote:
+        yield None, "", True
+
+
+def block_end(text, start):
+    """Just past the brace that closes the one before start, skipping quoted text; None if it never closes."""
+    depth = 1
+    for i, ch, quoted in walk(text[start:]):
+        if not quoted and ch in "{}":
             depth += 1 if ch == "{" else -1
             if not depth:
-                return i + 1
+                return start + i + 1
     return None
 
 
@@ -69,7 +97,8 @@ def without_locked_blocks(command):
     at = 0
     while match := LOCK_BLOCK.search(command, at):
         end = block_end(command, match.end())
-        if end is None:
+        opens = any(i == match.end() - 1 and not quoted for i, _, quoted in walk(command))
+        if end is None or not opens:
             at = match.end()
         else:
             command = command[:match.start()] + "\n" + command[end:]
@@ -77,32 +106,35 @@ def without_locked_blocks(command):
     return command
 
 
-def inner_command(segment):
-    """The command inside `pwsh -Command "..."`, `bash -c '...'` or `cmd /c "..."`."""
-    match = re.match(r"[^'\"]*?\b(?:pwsh|powershell|bash|sh|cmd)(?:\.exe)?\s(?:[^'\"]*\s)?(?:-c|-lc|-command|/c)\s+(['\"])(.*)\1", segment, re.I | re.S)
-    return match.group(2) if match else ""
+def inner_commands(segment):
+    """What `pwsh -Command "..."`, `bash -c '...'` or `cmd /c "..."` runs, and any $(...) in double quotes."""
+    match = re.match(r"[^'\"]*?\b(?:pwsh|powershell|bash|sh|cmd)(?:\.exe)?\s(?:[^'\"]*\s)?(?:-c|-lc|-command|/c)\s+(['\"])(.*)\1",
+                     segment, re.I | re.S)
+    found = [match.group(2)] if match else []
+    for quoted in re.findall(r"\"[^\"]*\"", segment):
+        found += re.findall(r"\$\(([^()]*)\)", quoted)
+    return found
 
 
 def segments(command):
-    """The command's simple commands: split on separators that are not inside quotes."""
+    """The command's simple commands, and whether every quote in it closed."""
     # A here-document or here-string is text, not commands.
     command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?\n\s*\2(?=\s|$)", r"\3", command, flags=re.S)
     command = re.sub(r"@(['\"])\r?\n.*?\n\1@", "''", command, flags=re.S)
-    command = re.sub(r"^\s*#.*$", "", command, flags=re.M)   # an apostrophe in a comment opens no quote
-    part, quote, out = "", None, []
-    for ch in command:
-        if quote:
-            quote = None if ch == quote else quote
-            part += ch
-        elif ch in "'\"":
-            quote = ch
-            part += ch
-        elif ch in ";|&\n(){}":
+    part, out, closed = "", [], True
+    for i, ch, quoted in walk(command):
+        if i is None:
+            closed = False
+        elif not quoted and ch in ";|&\n(){}":
             out.append(part)
             part = ""
         else:
             part += ch
-    return [s.strip() for s in out + [part] if s.strip() and not s.strip().startswith("#")]
+    return [s.strip() for s in out + [part] if s.strip()], closed
+
+
+def base_name(token):
+    return re.sub(r"\.(exe|bat|cmd)$", "", re.split(r"[\\/]", token)[-1].lower())
 
 
 def program_and_rest(segment):
@@ -110,17 +142,24 @@ def program_and_rest(segment):
     if re.match(r"\$[\w:]+\s*=\s*['\"]", segment):
         return "", []                                     # PowerShell: $x = "a string"
     segment = re.sub(r"^\$[\w:]+\s*=\s*", "", segment)   # PowerShell: $x = <command>
-    if re.match(r"(['\"])(?!.*?\.exe\1)", segment, re.I):
-        return "", []                                     # a string, not a quoted program
+    if first := re.match(r"(['\"])(.*?)\1", segment):
+        if not re.search(r"[\\/]|\.exe$|^\$", first.group(2), re.I):
+            return "", []                                 # a string, not a quoted program
     tokens = [t.strip("'\"") for t in re.findall(r"(?:[^\s'\"]|'[^']*'|\"[^\"]*\")+", segment)]
-    wrappers = []
+    wrapped = False
     while tokens:
-        name = re.split(r"[\\/]", tokens[0])[-1].lower()
-        name = re.sub(r"\.(exe|bat|cmd)$", "", name)
+        name = base_name(tokens[0])
         if name in WRAPPERS:
-            wrappers.append(name)
-        elif not (wrappers and (tokens[0].startswith("-") or re.fullmatch(r"/c|\d+[smh]?", tokens[0]))) \
-                and not re.match(r"\w+=", tokens[0]):
+            wrapped = True
+            for i, token in enumerate(tokens[:-1]):
+                if PROGRAM_OPTION.match(token):
+                    return base_name(tokens[i + 1]), tokens[i + 1:]
+                if token.lower().endswith(".exe") and GPU_PROGRAM.fullmatch(base_name(token)):
+                    return base_name(token), tokens[i:]   # whatever the options before it mean
+        elif wrapped and tokens[0].lower() in VALUE_OPTIONS:
+            tokens = tokens[1:]
+        elif not (name in KEYWORDS or re.match(r"\w+=", tokens[0])
+                  or wrapped and re.fullmatch(r"-.*|/\w+|\d+[smh]?|", tokens[0])):
             return name, tokens
         tokens = tokens[1:]
     return "", []
@@ -132,12 +171,10 @@ def runs_gpu_tests(tokens):
 
 
 def script_uses_gpu(path, cwd):
-    if re.match(r"test[-_]", re.split(r"[\\/]", path)[-1]):
-        return False   # the tools' own unit tests, which run without a card
     if LAUNCHER.search(path):
         return True
-    if re.search(r"(^|[\\/])run-tests\.ps1$", path, re.I):
-        return False   # takes the lock for each GPU test
+    if re.search(r"(^|[\\/])(run-tests|test-run-bat|test-package-release-imports)\.ps1$", path, re.I):
+        return False   # the first takes the lock for each GPU test; the others run stand-ins
     path = re.sub(r"^/([a-zA-Z])/", r"\1:/", path)
     try:
         with open(os.path.join(cwd, path), encoding="utf-8", errors="replace") as f:
@@ -165,7 +202,9 @@ def script_uses_gpu(path, cwd):
 def needs_lock(command, cwd=".", scripts=True, starters=()):
     """What in the command would use the GPU without the lock, or None."""
     locked = hidden = False
-    for segment in segments(without_locked_blocks(command)):
+    variables = set()   # those holding the path of a GPU program
+    parts, closed = segments(without_locked_blocks(command))
+    for segment in parts:
         if TAKES_LOCK.search(segment):
             locked = True
         elif RELEASES_LOCK.search(segment):
@@ -175,20 +214,22 @@ def needs_lock(command, cwd=".", scripts=True, starters=()):
         one = CARD_FOR_ONE.search(segment)
         if locked or (one.group(1).strip("'\"") == "-1" if one else hidden):
             continue
-        if inner := inner_command(segment):
+        for inner in inner_commands(segment):
             if what := needs_lock(inner, cwd, scripts, starters):
                 return what
-            continue
+        if path := re.fullmatch(r"\$?(\w+)\s*=\s*['\"]?([^'\"]+?)['\"]?", segment):
+            if GPU_PROGRAM.fullmatch(base_name(path.group(2))) and re.search(r"[\\/.]", path.group(2)):
+                variables.add(path.group(1).lower())
         name, tokens = program_and_rest(segment)
         if not name or HARMLESS_FLAG.search(segment) or "build-host" in tokens[0]:
             continue
         if name == "ctest" and runs_gpu_tests(tokens):
             return "ctest"
-        if GPU_PROGRAM.fullmatch(name) or name in starters:
+        if GPU_PROGRAM.fullmatch(name) or name in starters or re.sub(r"^\$\{?|\}$", "", name) in variables and name[0] == "$":
             return name
         if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd):
             return tokens[0]
-    return None
+    return UNREADABLE if scripts and not closed and not (locked or hidden) and GPU_NAME.search(command) else None
 
 
 def main():

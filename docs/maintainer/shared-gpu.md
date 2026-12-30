@@ -39,8 +39,8 @@ try { <# GPU work #> } finally { $lock.Dispose() }
   to take it. It also reads a script the command names.
 - For a command that mentions a GPU program but never uses the card, set `CUDA_VISIBLE_DEVICES=-1`.
 
-It reads commands, so it can't see a program started some other way, for example through a variable or a
-script that calls another script. It works on Windows only, where the lock is, and needs `python` on `PATH`;
+It refuses a command that mentions a GPU program and that it can't parse, such as one with an unclosed quote.
+It still can't see everything, for example a script that calls another script. It works on Windows only, where the lock is, and needs `python` on `PATH`;
 if the hook itself fails, the command still runs. After changing it, run
 `python .claude/hooks/test_gpu_lock_guard.py`.
 
