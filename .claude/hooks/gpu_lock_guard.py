@@ -169,11 +169,28 @@ def program_and_rest(segment):
 
 
 def runs_gpu_tests(tokens):
-    text = " ".join(tokens)
-    return not re.search(r"(^|\s)(-N|--show-only\S*)(\s|$)|-L\s*\^?cpu|build-host", text)
+    """Whether a ctest call can run a gpu test: not when it only lists, or is held to the cpu label."""
+    for token, value in zip(tokens, tokens[1:] + [""]):
+        if token == "-N" or token.startswith("--show-only"):
+            return False
+        if token in ("-L", "--label-regex") and value in ("cpu", "^cpu$"):
+            return False      # several -L must all match, so one exact cpu is enough
+        if token == "--test-dir" and base_name(value.rstrip("\\/")) == "build-host":
+            return False
+    return True
 
 
-def script_uses_gpu(path, cwd, arguments=""):
+def names_gpu_program(arguments):
+    """Whether a script is handed a GPU program to run, as opposed to a target to build or a test to pick."""
+    for before, token in zip([""] + arguments, arguments):
+        if not re.match(r"--?(targets?|goals|standalone|regex|exclude)$", before, re.I):
+            for part in re.split(r"[=,;\s]+", token):
+                if GPU_PROGRAM.fullmatch(base_name(part)) or base_name(part) == "ctest":
+                    return True
+    return False
+
+
+def script_uses_gpu(path, cwd, arguments=()):
     if LAUNCHER.search(path):
         return True
     if re.search(r"(^|[\\/])(run-tests|test-run-bat|test-package-release-imports)\.ps1$", path, re.I):
@@ -187,9 +204,10 @@ def script_uses_gpu(path, cwd, arguments=""):
     code = SCRIPT_COMMENT.sub("", text)
     if path.lower().endswith(".py"):
         # The usage text counts for what it starts (the program may be an argument), but not for the lock.
-        return bool(PYTHON_STARTS.search(text + arguments) and PYTHON_SPAWNS.search(code)) and not PYTHON_LOCKS.search(code)
+        named = PYTHON_STARTS.search(text) or names_gpu_program(list(arguments))
+        return bool(named and PYTHON_SPAWNS.search(code)) and not PYTHON_LOCKS.search(code)
     text = code
-    if re.search(PYTHON_STARTS.pattern + r"\.exe", arguments, re.I) and not re.search(r"Invoke-WithGpuLock\b|Enter-GpuLock\b", code, re.I):
+    if names_gpu_program(list(arguments)) and not re.search(r"Invoke-WithGpuLock\b|Enter-GpuLock\b", code, re.I):
         return True        # given the program to run
     # A function that starts a GPU program is one itself: what matters is where it is called.
     starters, at = set(), 0
@@ -232,7 +250,7 @@ def needs_lock(command, cwd=".", scripts=True, starters=()):
             return "ctest"
         if GPU_PROGRAM.fullmatch(name) or name in starters or re.sub(r"^\$\{?|\}$", "", name) in variables and name[0] == "$":
             return name
-        if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd, " ".join([""] + tokens[1:])):
+        if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd, tokens[1:]):
             return tokens[0]
     return UNREADABLE if scripts and not closed and not (locked or hidden) and GPU_NAME.search(command) else None
 

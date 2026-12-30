@@ -18,6 +18,9 @@ BLOCKED = [
     "$out = .\\build-ninja\\tests\\ninfer_tests.exe ninfer_rope_test",
     "for i in 1 2; do ./ninfer-perplexity.exe m; done",
     "ctest --test-dir build-ninja -R softmax",
+    "ctest -L 'cpu|gpu'",
+    "ctest -L cpu.*",
+    "ctest -R build-host",
     "nsys profile -o x ./ninfer_bench.exe",
     "scripts/run.bat qwen38",
     "ncu.bat --set full build-ninja/bench/ninfer_bench.exe",
@@ -78,6 +81,8 @@ ALLOWED = [
     "ctest --test-dir build-host --output-on-failure",
     "ctest -N -R kv",
     "ctest --test-dir build-ninja -L cpu",
+    "ctest --test-dir build-ninja -L '^cpu$' -j 4",
+    "ctest --test-dir C:/w/build-host/ -R jinja",
     "build-host/tests/ninfer_tests.exe ninfer_jinja_test",
     "build-ninja/apps/ninfer-serve.exe --version",
     "bash -n scripts/run.sh",
@@ -143,8 +148,12 @@ class GuardTest(unittest.TestCase):
             for name, text in (("ab.ps1", "& $args[0]\n"), ("held.ps1", "Invoke-WithGpuLock { & $args[0] }\n")):
                 with open(os.path.join(d, name), "w", encoding="utf-8") as f:
                     f.write(text)
-            self.assertIsNotNone(needs_lock("pwsh -File ab.ps1 b/ninfer-serve.exe", d))
-            self.assertIsNone(needs_lock("pwsh -File held.ps1 b/ninfer-serve.exe", d))
+            for program in ("b/ninfer-serve.exe", "ninfer-serve", "-Exe b/ninfer_benches", "nsys profile x", "ncu.bat", "ctest -R kv"):
+                self.assertIsNotNone(needs_lock(f"pwsh -File ab.ps1 {program}", d), program)
+                self.assertIsNotNone(needs_lock(f"python runs.py {program}", d), program)
+                self.assertIsNone(needs_lock(f"pwsh -File held.ps1 {program}", d), program)
+            for build in ("-Targets ninfer-serve,ninfer_bench", "-Target ninfer_tests", "-Regex ninfer_a_test"):
+                self.assertIsNone(needs_lock(f"pwsh -File ab.ps1 {build}", d), build)
 
 
 if __name__ == "__main__":
