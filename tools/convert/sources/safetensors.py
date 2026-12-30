@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 from math import prod
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import struct
 
 import torch
@@ -26,6 +26,18 @@ _DTYPES = {
     "U8": (torch.uint8, 1),
     "F8_E4M3": (torch.float8_e4m3fn, 1),
 }
+
+
+def shard_path(directory: Path, name: str) -> Path:
+    """The file an index names, which must stay under the model's own directory: the index is part of
+    the download. The path is not resolved, since a Hugging Face cache links each shard elsewhere."""
+
+    # PureWindowsPath splits on both separators and sees a drive, whichever system this runs on. Windows drops
+    # trailing dots and spaces from a name, so one made only of those may stand for "..".
+    parts = PureWindowsPath(name)
+    if parts.anchor or any(not part.strip(". ") for part in parts.parts):
+        raise ValueError(f"{directory}: refusing shard {name!r}, which is outside the model directory")
+    return directory / name
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +74,7 @@ class SafetensorsSource:
             if index.is_file():
                 data = json.loads(index.read_text())
                 self.weight_map = {
-                    name: index.parent / file
+                    name: shard_path(index.parent, file)
                     for name, file in data["weight_map"].items()
                 }
             else:

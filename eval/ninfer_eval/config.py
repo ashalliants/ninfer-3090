@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -173,6 +174,14 @@ class JobConfig:
         for key in ("id", "backend", "dataset"):
             if not isinstance(data.get(key), str) or not data[key].strip():
                 raise ConfigError(f"{where}.{key} must be a non-empty string")
+        # It names the job's result directory. Windows drops a trailing dot, so none is allowed.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*", data["id"]):
+            raise ConfigError(
+                f"{where}.id may hold only letters, digits, '_', '-' and single dots between them"
+            )
+        # Windows takes these names for devices, with or without an extension.
+        if re.fullmatch(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", data["id"], re.IGNORECASE):
+            raise ConfigError(f"{where}.id is a name Windows reserves: {data['id']}")
         target = data.get("target")
         if target is not None and (not isinstance(target, str) or not target.strip()):
             raise ConfigError(f"{where}.target must be a non-empty string when present")
@@ -238,7 +247,8 @@ class SuiteConfig:
             JobConfig.from_dict(item, f"{where}.jobs[{i}]")
             for i, item in enumerate(jobs_raw)
         )
-        ids = [job.id for job in jobs]
+        # Each names a result directory, and Windows and macOS do not tell cases apart.
+        ids = [job.id.casefold() for job in jobs]
         if len(ids) != len(set(ids)):
             raise ConfigError(f"{where}.jobs contains duplicate job ids")
         return cls(name=name, jobs=jobs)
