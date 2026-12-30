@@ -25,19 +25,27 @@ performance page, supersede earlier ones, and comparisons with other engines are
 
 `--draft-tree auto` now verifies the drafter's best tree of seven nodes in place of its one chain of seven
 on the 27B too ([how it works](../maintainer/dflash.md#tree-verification)). The verify is as wide as
-before, so a round costs about the same and keeps more drafts.
+before, so a round costs about the same and keeps more drafts. It helps most where the drafter is unsure; where the
+chain already keeps most of its drafts there is little left to gain.
 
-| Prompts, greedy | Chain | Tree | Gain | Tokens per round |
+| Prompts, one request | Chain | Tree | Change | Tokens per round |
 |---|---:|---:|---:|---:|
+| Two questions after 120,000 tokens of this repository's docs, 512 tokens each | 90.9 tok/s | **103.4 tok/s** | +13.6% | 3.38 → 3.88 |
 | Eight short chat prompts, 512 tokens each | 98.5 tok/s | **109.2 tok/s** | +10.8% | 2.96 → 3.27 |
-| Four questions over 25-30K tokens of this repository, 512 tokens each | 96.2 tok/s | **105.1 tok/s** | +9.3% | 3.16 → 3.47 |
+| Four questions after 22,000 tokens of source, 512 tokens each | 96.2 tok/s | **105.1 tok/s** | +9.3% | 3.16 → 3.47 |
+| syv-ai's eight chat prompts, 1,024 tokens each (the published chat figure) | 131.5 tok/s | **136.1 tok/s** | +3.5% | 3.80 → 3.93 |
+| The same, 512 tokens each, temperature 1, top-p 0.8, top-k 20 | 111.0 tok/s | **114.1 tok/s** | +2.8% | 3.31 → 3.41 |
+| Six code-writing prompts, 1,024 tokens each | 186.1 tok/s | 187.1 tok/s | none | 5.31 → 5.37 |
+| JSON-schema answers, 24 short ones (these keep the chain) | 92.0 tok/s | 92.2 tok/s | none | 2.66 → 2.68 |
+| Two files returned with an edit (mostly copy rounds) | 417.5 tok/s | 414.3 tok/s | none | 14.63 → 14.63 |
 
-**Conditions.** RTX 3090 at 315 W, native Windows, `ninfer-serve` through `tools/bench/run_chat_decode.py`: thinking
-off, one request at a time, `--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --kv-dtype rk4v4
---gdn-state-fp16 --prefill-cublas --prefill-chunk 4096`, against the same build with `--draft-tree off`. Means of four alternated
-runs an arm on chat (chain 95.4-100.7, tree 108.0-111.5) and two on the long prompts (chain 96.1-96.3, tree 104.0-106.2).
-Throttle reasons were sampled every second: power cap only. These are not the eight prompts of the
-[133 tok/s chat figure](#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26), which are longer and easier to draft.
+**Conditions.** RTX 3090 at 315 W, native Windows, `ninfer-serve` through `tools/bench/run_chat_decode.py`: greedy unless
+stated, thinking off, one request at a time, `--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15
+--kv-dtype rk4v4 --gdn-state-fp16 --prefill-cublas --prefill-chunk 4096`, against the same build with `--draft-tree off`.
+Means of two alternated runs an arm (four on the short chat prompts: chain 95.4-100.7, tree 108.0-111.5); the
+others' pairs agree within 2.2%. Throttle reasons were sampled every second: the power cap, and single
+software-thermal samples as a server shut down between runs. The code and file prompts are not those of the
+[2026-11-26 figures](#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26).
 
 **Cost of the tree.** By kernel time (Nsight Systems, three of the chat prompts), a round gains about 0.35 ms of
 some 28: 0.16 in the recurrence, 0.09 in the convolution, the rest in building the tree and moving

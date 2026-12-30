@@ -47,7 +47,7 @@ Our own measurements, on those physical cards. **—** means not measured yet.
 
 | | NInfer | llama.cpp | |
 |---|---:|---:|---:|
-| Qwen3.8-27B, chat, RTX 3090 | **133** | [66](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090) to [88](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md) | **1.5-2.0x** |
+| Qwen3.8-27B, chat, RTX 3090 | **136** | [66](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090) to [88](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md) | **1.5-2.0x** |
 | Qwen4-35B-A3B, RTX 3090 | **248** | [148](https://github.com/UnsignedChad/qwen4-freetoken-mtp) | **1.6x** |
 | Qwen3.6-35B-A3B, Tesla V100, same card and prompts | **192** | 140 | **1.3x** |
 

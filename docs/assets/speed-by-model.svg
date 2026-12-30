@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" role="img" aria-label="Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 133 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" role="img" aria-label="Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 136 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.">
   <title>How fast each model answers, on one card</title>
-  <desc>Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 133 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.</desc>
+  <desc>Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 136 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -55,8 +55,8 @@
   <path class="ours" d="M222.0,295.0 h313.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-313.4 z"><title>RTX 3090 (24 GB): Muse Glimmer 1.5 30B 162.5 tok/s</title></path>
   <text x="544.4" y="305.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">162.5</text>
   <text x="212.0" y="339.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-27B</text>
-  <path class="ours" d="M222.0,321.0 h256.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-256.2 z"><title>RTX 3090 (24 GB): Qwen3.8-27B 133.2 tok/s</title></path>
-  <text x="487.2" y="331.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">133.2</text>
+  <path class="ours" d="M222.0,321.0 h261.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-261.8 z"><title>RTX 3090 (24 GB): Qwen3.8-27B 136.1 tok/s</title></path>
+  <text x="492.8" y="331.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">136.1</text>
   <path class="alt" d="M222.0,336.0 h198.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-198.2 z"><title>Tesla V100 (32 GB): Qwen3.8-27B 103.5 tok/s</title></path>
   <text x="429.2" y="346.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">103.5</text>
   <text x="212.0" y="380.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-Flash-Next</text>
