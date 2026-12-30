@@ -3443,6 +3443,7 @@ const std::string XMLToolCallingConverter::kXMLVariableName = "xml_variable_name
 const std::unordered_map<JSONFormat, XMLToolCallingConverter::XMLWrapper>
     XMLToolCallingConverter::kKeyWrapperMap = {
         {JSONFormat::kQwenXML, converter_ext::GetQwenXMLWrapper()},
+        {JSONFormat::kGlimmerXML, converter_ext::GetGlimmerXMLWrapper()},
         {JSONFormat::kMiniMaxXML, converter_ext::GetMiniMaxXMLWrapper()},
         {JSONFormat::kDeepSeekXML, converter_ext::GetDeepSeekXMLWrapper()},
         {JSONFormat::kDeepSeekV41XML, converter_ext::GetDeepSeekV41XMLWrapper()},
@@ -3471,6 +3472,10 @@ XMLToolCallingConverter::XMLToolCallingConverter(
           std::move(excludes)
       ),
       json_format_(json_format),
+      canonical_(json_format == JSONFormat::kQwenXML || json_format == JSONFormat::kGlimmerXML),
+      raw_value_end_(
+          json_format == JSONFormat::kGlimmerXML ? "</atem:parameter>" : "\n</parameter>"
+      ),
       nested_object_level_(0),
       xml_wrapper_(kKeyWrapperMap.at(json_format)) {
   // XML formatting can add whitespace outside a constrained raw string's rule.
@@ -3573,7 +3578,7 @@ std::string XMLToolCallingConverter::XMLValue(const std::string& json_value) con
   if (error.empty() && value.is<std::string>()) {
     return value.get<std::string>();
   }
-  return json_format_ == JSONFormat::kQwenXML ? tool_json_literal(json_value) : json_value;
+  return canonical_ ? tool_json_literal(json_value) : json_value;
 }
 
 int32_t XMLToolCallingConverter::XMLKeySuffix(const std::optional<std::string>& pinned_type) {
@@ -3609,9 +3614,9 @@ void XMLToolCallingConverter::AddBasicRules() {
   // The outer part, xml format, is at level 1.
   nested_object_level_ = 1;
   // The argument suffix is matched by the enclosing property rule, outside the raw body.
-  if (json_format_ == JSONFormat::kQwenXML) {
+  if (canonical_) {
     auto saved = excludes_;
-    excludes_.push_back("\n</parameter>");
+    excludes_.push_back(raw_value_end_);
     builder_.UpdateRuleBody(kXMLString, ExcludingString(R"([^\uD800-\uDFFF]*)", kXMLString, false));
     excludes_ = std::move(saved);
   } else {
@@ -3638,8 +3643,11 @@ void XMLToolCallingConverter::AddBasicRules() {
   // Add XML variable name rule
   builder_.UpdateRuleBody(
       kXMLVariableName,
-      json_format_ == JSONFormat::kQwenXML
-          ? ExcludingString(R"([^<>\r\n\uD800-\uDFFF]+)", kXMLVariableName, false)
+      canonical_
+          ? ExcludingString(
+                json_format_ == JSONFormat::kGlimmerXML ? R"(([^&"'<>\r\n\uD800-\uDFFF]|&(amp|quot|#39|lt|gt);)+)"
+                                                        : R"([^<>\r\n\uD800-\uDFFF]+)",
+                kXMLVariableName, false)
       : !excludes_.empty()
           ? ExcludingString("[a-zA-Z_][a-zA-Z0-9_]*", kXMLVariableName, false)
           : Sequence(
@@ -3674,7 +3682,7 @@ int32_t XMLToolCallingConverter::GetKeyPatternExcluding(
 
 std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
   if (nested_object_level_ <= 1) {
-    if (json_format_ == JSONFormat::kQwenXML && !any_whitespace_) return "\"\"";
+    if (canonical_ && !any_whitespace_) return "\"\"";
     return GetWhitespacePattern();
   }
   return JSONSchemaConverter::NextSeparator(is_end);
@@ -3682,7 +3690,7 @@ std::string XMLToolCallingConverter::NextSeparator(bool is_end) {
 
 int32_t XMLToolCallingConverter::GenerateInteger(const IntegerSpec& spec,
                                                  const std::string& rule_name) {
-  if (json_format_ != JSONFormat::kQwenXML)
+  if (!canonical_)
     return JSONSchemaConverter::GenerateInteger(spec, rule_name);
   // Protocol adapters materialize argument integers in their exact signed 64-bit domain.
   auto bounded = spec;
@@ -3693,7 +3701,7 @@ int32_t XMLToolCallingConverter::GenerateInteger(const IntegerSpec& spec,
 
 int32_t XMLToolCallingConverter::GenerateNumber(const NumberSpec& spec,
                                                 const std::string& rule_name) {
-  if (json_format_ == JSONFormat::kQwenXML && !spec.range.lower && !spec.range.upper) {
+  if (canonical_ && !spec.range.lower && !spec.range.upper) {
     // Fixed notation for common values; normalized scientific notation covers the rest of
     // finite binary64. The upper exponent uses the largest round-trip decimal significand.
     // Arbitrary exponents such as 1e999 are valid JSON syntax but cannot be published as a
@@ -3733,18 +3741,18 @@ int32_t XMLToolCallingConverter::GenerateString(
     const StringSpec& spec, const std::string& rule_name
 ) {
   if (nested_object_level_ <= 1) {
-    if (json_format_ == JSONFormat::kQwenXML) {
+    if (canonical_) {
       if (!spec.extra_patterns.empty() ||
           (spec.pattern && (spec.min_length != 0 || spec.max_length != -1))) {
         auto patterns = spec.extra_patterns;
         if (spec.pattern) patterns.insert(patterns.begin(), *spec.pattern);
         auto excluded = excludes_;
-        excluded.push_back("\n</parameter>");
+        excluded.push_back(raw_value_end_);
         return AddSubGrammar(
             StringConstraints(patterns, spec.min_length, spec.max_length, excluded, false));
       }
       // A free-form argument is exactly the shared kXMLString rule (AddBasicRules builds it from
-      // the same excludes_ plus "\n</parameter>"; excludes_ is fixed after construction). One rule
+      // the same excludes_ plus raw_value_end_; excludes_ is fixed after construction). One rule
       // per property made the compiler build the same token masks once per string parameter,
       // ~0.87 s each for Qwen's vocabulary (NInfer-3090 #538).
       if (!spec.pattern && spec.min_length == 0 && spec.max_length == -1) {
@@ -3754,7 +3762,7 @@ int32_t XMLToolCallingConverter::GenerateString(
           : R"([^\uD800-\uDFFF])" + std::string("{") + std::to_string(spec.min_length) + "," +
               (spec.max_length < 0 ? "" : std::to_string(spec.max_length)) + "}";
       auto saved = excludes_;
-      excludes_.push_back("\n</parameter>");
+      excludes_.push_back(raw_value_end_);
       const auto result = ExcludingString(regex, rule_name, false);
       excludes_ = std::move(saved);
       return result;
@@ -3835,11 +3843,11 @@ int32_t XMLToolCallingConverter::GenerateConst(
     }
   }
   if (nested_object_level_ <= 1) {
-    if (json_format_ == JSONFormat::kQwenXML) {
+    if (canonical_) {
       picojson::value value;
       XGRAMMAR_CHECK(ParseJSON(value, spec.json_value).empty());
       if (value.is<std::string>() &&
-          value.get<std::string>().find("\n</parameter>") != std::string::npos)
+          value.get<std::string>().find(raw_value_end_) != std::string::npos)
         return Unsatisfiable();
     }
     if (!IsAllowedJSONLiteral(spec.json_value, /*raw_string=*/true)) {
@@ -3847,7 +3855,7 @@ int32_t XMLToolCallingConverter::GenerateConst(
     }
     return ByteString(XMLValue(spec.json_value));
   }
-  if (json_format_ == JSONFormat::kQwenXML) return ByteString(tool_json_literal(spec.json_value));
+  if (canonical_) return ByteString(tool_json_literal(spec.json_value));
   return JSONSchemaConverter::GenerateConst(spec, rule_name);
 }
 
@@ -3895,7 +3903,7 @@ int32_t XMLToolCallingConverter::FormatProperty(
     const SchemaSpecPtr& schema
 ) {
   if (nested_object_level_ <= 1) {
-    if (json_format_ == JSONFormat::kQwenXML && !any_whitespace_) {
+    if (canonical_ && !any_whitespace_) {
       return Sequence({FormatPropertyKey(key, schema), ByteString(xml_wrapper_.value_wrapper_prefix),
                        RuleRef(value_rule_id), ByteString(xml_wrapper_.parameter_suffix)});
     }
@@ -3936,7 +3944,7 @@ int32_t XMLToolCallingConverter::FormatOtherProperty(
     const SchemaSpecPtr& schema
 ) {
   if (nested_object_level_ <= 1) {
-    if (json_format_ == JSONFormat::kQwenXML && !any_whitespace_) {
+    if (canonical_ && !any_whitespace_) {
       return Sequence({ByteString(xml_wrapper_.key_wrapper_prefix), key_pattern_expr,
                        XMLKeySuffix(std::nullopt), ByteString(xml_wrapper_.value_wrapper_prefix),
                        RuleRef(value_rule_id), ByteString(xml_wrapper_.parameter_suffix)});
@@ -3995,7 +4003,7 @@ std::optional<int32_t> XMLToolCallingConverter::GetCache(const std::string& key)
   if (key.empty()) {
     return std::nullopt;
   }
-  if ((json_format_ == JSONFormat::kQwenXML || json_format_ == JSONFormat::kDeepSeekXML ||
+  if ((canonical_ || json_format_ == JSONFormat::kDeepSeekXML ||
        json_format_ == JSONFormat::kDeepSeekV41XML) &&
       nested_object_level_ == 0 && key == "{}") {
     // Unconstrained tool arguments are an XML parameter list, not one parameter's raw value.
@@ -4290,6 +4298,7 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
       {"cohere_xml", JSONFormat::kCohereXML},
       {"kimi_k3_xml", JSONFormat::kKimiK3XML},
       {"gemma", JSONFormat::kGemma},
+      {"glimmer_xml", JSONFormat::kGlimmerXML},
   };
   auto it = kNameToFormat.find(format);
   if (it == kNameToFormat.end()) {
@@ -4343,6 +4352,7 @@ Grammar JSONSchemaToGrammar(
       return converter.Convert(spec);
     }
     case JSONFormat::kQwenXML:
+    case JSONFormat::kGlimmerXML:
     case JSONFormat::kMiniMaxXML:
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
@@ -4466,6 +4476,7 @@ std::string JSONSchemaToEBNF(
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
     case JSONFormat::kQwenXML:
+    case JSONFormat::kGlimmerXML:
     case JSONFormat::kMiniMaxXML:
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:

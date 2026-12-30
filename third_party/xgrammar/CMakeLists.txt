@@ -4,6 +4,7 @@ add_library(ninfer_xgrammar STATIC
   cpp/converter_ext/cohere.cc
   cpp/converter_ext/deepseek.cc
   cpp/converter_ext/gemma.cc
+  cpp/converter_ext/glimmer.cc
   cpp/converter_ext/glm.cc
   cpp/converter_ext/kimi_k3.cc
   cpp/converter_ext/minimax.cc

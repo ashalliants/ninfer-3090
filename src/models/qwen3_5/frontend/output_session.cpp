@@ -898,6 +898,7 @@ runtime::OutputDecision OutputSession::Impl::preview_framed_round(std::span<cons
     preview_framed = framed->clone();
     preview_framed_terminal.reset();
     const auto complete = [&](std::uint32_t count, FinishReason reason) {
+        accept_grammar(tokens.first(count));
         preview_finish_reason = reason;
         preview_ready         = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason};
@@ -1067,6 +1068,7 @@ PublishedOutput OutputSession::commit_preview() {
     impl_->preview_output.clear();
     impl_->preview_ready = false;
 
+    if (impl_->grammar) impl_->grammar->confirm();
     if (impl_->framed) {
         swap(impl_->framed, impl_->preview_framed);
         impl_->preview_framed.reset();
@@ -1080,8 +1082,6 @@ PublishedOutput OutputSession::commit_preview() {
         }
         return output;
     }
-
-    if (impl_->grammar) impl_->grammar->confirm();
 
     for (OutputDelta& delta : output) {
         if (delta.channel == OutputChannel::Content) {

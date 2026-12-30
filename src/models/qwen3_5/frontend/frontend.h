@@ -109,9 +109,11 @@ private:
     class Impl;
     explicit Frontend(std::shared_ptr<const Impl> impl) noexcept;
     // make_output_session for the token-framed formats, Muse Glimmer (Architecture::Glimmer) and Mistral 5
-    // (Architecture::NemoChonk): the format's decoder (framed_output.h), no constraints.
+    // (Architecture::NemoChonk): the format's decoder (framed_output.h). `policy` is `caller_stop` merged with the
+    // model's own stops. Mistral 5 takes no constraints.
     [[nodiscard]] OutputSession
-    make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy, const OutputOptions& output,
+    make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy, const StopPolicy& caller_stop,
+                               const OutputOptions& output,
                                const ThinkingControlOptions& thinking,
                                const std::optional<OutputConstraint>& constraint,
                                const ToolChoice& tool_choice) const;

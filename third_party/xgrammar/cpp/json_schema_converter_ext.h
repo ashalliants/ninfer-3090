@@ -188,6 +188,11 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   std::unordered_map<std::string, int32_t> deepseek_param_ref_rules_;
 
   JSONFormat json_format_;
+  // The formats NInfer generates strict arguments in (Qwen, Glimmer): one exact framing with no
+  // optional whitespace, and values the protocol JSON adapters can represent.
+  bool canonical_;
+  // The text that ends a raw string argument, so no such value contains it (canonical formats).
+  std::string raw_value_end_;
   // Root parameter lists, raw parameter values, and nested JSON have distinct grammars.
   int EncodingContext() const { return std::min(nested_object_level_, 2); }
   // Track if we're at the root object level
@@ -368,6 +373,7 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
 namespace converter_ext {
 
 XMLWrapper GetQwenXMLWrapper();
+XMLWrapper GetGlimmerXMLWrapper();
 XMLWrapper GetMiniMaxXMLWrapper();
 XMLWrapper GetDeepSeekXMLWrapper();
 XMLWrapper GetDeepSeekV41XMLWrapper();

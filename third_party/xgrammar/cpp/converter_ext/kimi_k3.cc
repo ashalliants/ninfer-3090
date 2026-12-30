@@ -26,7 +26,9 @@ const XMLKeySuffix& GetKimiK3XMLKeySuffix() {
 }  // namespace converter_ext
 
 std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) const {
-  if (json_format_ != JSONFormat::kKimiK3XML) {
+  // Muse Glimmer's template also escapes the single quote and the angle brackets.
+  const bool glimmer = json_format_ == JSONFormat::kGlimmerXML;
+  if (json_format_ != JSONFormat::kKimiK3XML && !glimmer) {
     return value;
   }
   // Kimi-K3's renderer escapes attribute values with & -> &amp; and " -> &quot;.
@@ -37,6 +39,12 @@ std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) c
       escaped += "&amp;";
     } else if (c == '"') {
       escaped += "&quot;";
+    } else if (glimmer && c == '\'') {
+      escaped += "&#39;";
+    } else if (glimmer && c == '<') {
+      escaped += "&lt;";
+    } else if (glimmer && c == '>') {
+      escaped += "&gt;";
     } else {
       escaped += c;
     }

@@ -21,7 +21,7 @@ ninfer_add_test(ninfer_nemochonk_program_test
           "${_ninfer_nc_frontend}/prompt_layout.cpp" "${_ninfer_nc_frontend}/digest.cpp" "${_ninfer_nc_frontend}/graft.cpp"
           "${_ninfer_nc_frontend}/control_vector.cpp" "${_ninfer_nc_frontend}/processor.cpp"
           "${_ninfer_nc_frontend}/media_cache.cpp" "${_ninfer_nc_frontend}/tool_call_parser.cpp"
-          "${_ninfer_nc_frontend}/glimmer_output.cpp" "${_ninfer_nc_frontend}/framed_output.cpp"
+          "${_ninfer_nc_frontend}/glimmer_grammar.cpp" "${_ninfer_nc_frontend}/glimmer_output.cpp" "${_ninfer_nc_frontend}/framed_output.cpp"
           "${_ninfer_nc_frontend}/mistral_output.cpp" "${_ninfer_nc_frontend}/tool_contract.cpp"
           "${_ninfer_nc_frontend}/tool_grammar.cpp" "${_ninfer_nc_frontend}/tokenizer.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/config.cpp"

@@ -1729,6 +1729,14 @@ from its first token to the model's end. Under a constraint Inkling-2 writes no 
 Constrained requests run with `--spec dspark` and with several lanes (`--max-concurrency`); see the
 [Inkling-2 notes](maintainer/inkling2-model.md#output-constraints).
 
+**Muse Glimmer 1.5** serves every mode above, also beside tools. Its reasoning stays free text and the constraint
+covers the answer. Constrained tool calls work as described [below](#tool-constraints), except that ordinary
+`auto` calls are generated freely and checked afterwards; the server's default basic protection does not apply.
+Beside a JSON constraint, a reply is the JSON or tool calls in the declared shape, as on the other models, so `content`
+is always the JSON alone: the model cannot write an update to the user first.
+
+**NemoChonk** (Mistral 5) refuses output constraints and constrained tool calls with HTTP 400.
+
 Constrained responses include a NInfer `constraint` observation. `branch` is `undecided`, `content`,
 or `tools`; `complete` means the committed language can end, and `terminated` means it accepted EOS.
 A complete JSON value can therefore have `complete:true`, `terminated:false` and a length finish

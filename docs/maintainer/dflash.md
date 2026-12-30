@@ -328,7 +328,7 @@ target most often keeps, and the rest covers where corrections land. The weight 
 `ninfer_draft_tree_test` checks the output law empirically, over whole rounds, with penalties and with masked rows beside the trees.
 
 Relaxed rows (`relaxed_threshold`) keep the walked chain, since relaxed drafting is defined on the
-walked window, and so do copy rounds. A row with a token mask keeps it too: the host fills masks by
+walked window, and so do copy rounds. A row with a token mask (a constrained request) keeps it too: the host fills masks by
 position along a chain. The tree needs an attention route for the target's cache (Glimmer's BF16 or k8i4, the
 27B's rk4v4 at 4 to 8 columns, which is 3 to 7 drafts) and one device for its cache compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
 The 27B has no route on a V100, whose verify runs in chunks or on its own tensor-core kernel.
