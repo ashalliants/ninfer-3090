@@ -440,6 +440,8 @@ public:
     [[nodiscard]] bool start_capture(SequenceHandle);
     [[nodiscard]] bool capture_is_input(SequenceHandle) const;
     [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle);
+    [[nodiscard]] std::optional<std::uint32_t>
+    add_shared_capture(RequestBasePlan&, SequenceHandle, std::uint32_t common);
     void skip_capture(SequenceHandle);
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,

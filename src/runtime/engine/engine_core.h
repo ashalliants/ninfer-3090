@@ -3106,9 +3106,11 @@ private:
     }
 
     // Single flight for concurrent siblings: a fresh request whose prompt shares a prefix with a
-    // resident request still prefilling it, past a capture that resident has planned but not yet
-    // published, waits for that checkpoint instead of prefilling the same tokens on another lane.
-    // The wait is bounded by the predicted remaining prefill and is taken at most once.
+    // resident request still prefilling it waits for a checkpoint of that prefix instead of
+    // prefilling the same tokens on another lane. The checkpoint is one the resident planned (a
+    // prompt boundary), or, when their prompts part well past the last of those, one added to its
+    // plan where they part. The wait is bounded by the predicted remaining prefill and is taken at
+    // most once.
     bool await_sibling(const std::shared_ptr<Request>& request,
                        const std::vector<typename ResourceManagement::SourceChoice>& sources) {
         if (request->sibling_wait_used || max_concurrency_ < 2 ||
@@ -3120,6 +3122,8 @@ private:
         std::uint32_t best = 0;
         for (const auto& choice : sources) { best = std::max(best, choice.source.reused_tokens); }
         std::optional<SiblingWait> chosen;
+        // A capture to add to a resident's plan: at most one, for the deepest shared prefix.
+        std::optional<SiblingCapture> added;
         for (const auto& sibling : resident_siblings()) {
             const auto cursor = sibling_cursor(*sibling);
             if (!cursor || !sibling->base_plan->summary().publish_continuation) { continue; }
@@ -3144,17 +3148,13 @@ private:
             auto frontiers = other.shared_prefix_frontiers();
             std::sort(frontiers.begin(), frontiers.end(),
                       [](std::uint32_t a, std::uint32_t b) { return a > b; });
-            for (const auto frontier : frontiers) {
-                if (frontier <= *cursor || frontier > low || frontier <= best ||
-                    frontier < best + kSiblingWaitMinimumTokens) {
-                    continue;
-                }
-                // The sibling's remaining prefill to the checkpoint, plus what runs before its next
-                // turns, bounds the wait. In rotation other lanes' units interleave with it, which
-                // doubles it; under --prefill-order shortest it runs alone, once every resident
-                // with an earlier deadline has finished. Each part is compared against half the
-                // limit rather than summed first: the cost model returns UINT64_MAX when it
-                // saturates, and adding that would wrap into a short wait.
+            // The sibling's remaining prefill to the checkpoint, plus what runs before its next
+            // turns, bounds the wait. In rotation other lanes' units interleave with it, which
+            // doubles it; under --prefill-order shortest it runs alone, once every resident
+            // with an earlier deadline has finished. Each part is compared against half the
+            // limit rather than summed first: the cost model returns UINT64_MAX when it
+            // saturates, and adding that would wrap into a short wait.
+            const auto wait_ns = [&](std::uint32_t frontier) -> std::optional<std::uint64_t> {
                 const auto work              = instance_.program->prefill_work(other, *cursor, frontier);
                 const std::uint64_t cost     = resources_.prefill_ns(work);
                 const std::uint64_t ahead    = scheduler_.prefill_order() == PrefillOrder::Shortest
@@ -3162,13 +3162,40 @@ private:
                                                    : cost;
                 const std::uint64_t limit_ns = static_cast<std::uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(pending_timeout_ / 2).count());
-                if (cost > limit_ns / 2 || ahead > limit_ns / 2) { continue; }
+                if (cost > limit_ns / 2 || ahead > limit_ns / 2) { return std::nullopt; }
+                return cost + ahead;
+            };
+            const auto wait_until = [](std::uint64_t ns) {
+                return Clock::now() + std::chrono::nanoseconds(ns) + std::chrono::seconds(1);
+            };
+            std::uint32_t planned = 0;
+            for (const auto frontier : frontiers) {
+                if (frontier <= *cursor || frontier > low || frontier <= best ||
+                    frontier < best + kSiblingWaitMinimumTokens) {
+                    continue;
+                }
+                const auto wait = wait_ns(frontier);
+                if (!wait) { continue; }
+                planned = frontier;
                 if (!chosen || frontier > chosen->frontier) {
-                    chosen = SiblingWait{request, sibling->id, frontier,
-                                         Clock::now() + std::chrono::nanoseconds(cost + ahead) +
-                                             std::chrono::seconds(1)};
+                    chosen = SiblingWait{request, sibling->id, frontier, wait_until(*wait)};
                 }
                 break;
+            }
+            // Two prompts that part inside one long message (the same document, another question)
+            // share far more than any planned capture covers. Only a resident at or past what this
+            // request can already reuse is asked: the wait then never costs more than prefilling.
+            if (low > *cursor && *cursor >= best &&
+                low >= std::max(planned, best) + kSiblingWaitMinimumTokens &&
+                (!added || low > added->common)) {
+                if (const auto wait = wait_ns(low)) {
+                    added = SiblingCapture{sibling, low, wait_until(*wait)};
+                }
+            }
+        }
+        if (added && (!chosen || added->common >= chosen->frontier + kSiblingWaitMinimumTokens)) {
+            if (const auto frontier = add_sibling_capture(*request, *added->sibling, added->common)) {
+                chosen = SiblingWait{request, added->sibling->id, *frontier, added->deadline};
             }
         }
         if (!chosen) { return false; }
@@ -3177,6 +3204,28 @@ private:
         if (!request->source_wait_started) { request->source_wait_started = Clock::now(); }
         sibling_waits_.push_back(std::move(*chosen));
         return true;
+    }
+
+    // Has a resident publish a shared checkpoint of the first `common` prompt tokens (or slightly
+    // fewer) on its way, and records that two requests want it, so a full cache weighs it as reused
+    // history rather than a one-off. Returns its frontier, or nullopt when the Program cannot.
+    [[nodiscard]] std::optional<std::uint32_t>
+    add_sibling_capture(const Request& waiter, Request& sibling, std::uint32_t common) {
+        if constexpr (requires {
+                          instance_.program->add_shared_capture(*sibling.base_plan,
+                                                                *sibling.sequence, common);
+                      }) {
+            if (!sibling.sequence) { return std::nullopt; }
+            const auto frontier = instance_.program->add_shared_capture(*sibling.base_plan,
+                                                                        *sibling.sequence, common);
+            if (frontier) {
+                resources_.observe_demand(*sibling.base_plan, *frontier, sibling.id);
+                resources_.observe_demand(*sibling.base_plan, *frontier, waiter.id);
+            }
+            return frontier;
+        } else {
+            return std::nullopt;
+        }
     }
 
     // Releases a waiter once its sibling has published or passed the awaited checkpoint, left
@@ -6509,6 +6558,14 @@ private:
         std::shared_ptr<Request> waiter;
         std::uint64_t sibling;
         std::uint32_t frontier;
+        Clock::time_point deadline;
+    };
+
+    // A shared checkpoint `sibling` could publish of the prompt tokens it has in common with a
+    // waiter, and until when that would be worth waiting for.
+    struct SiblingCapture {
+        std::shared_ptr<Request> sibling;
+        std::uint32_t common;
         Clock::time_point deadline;
     };
 

@@ -2134,6 +2134,67 @@ int exercise_sibling_single_flight(const char* artifact) {
     return 0;
 }
 
+// Three requests put different questions under one new document, in one message, so no planned
+// checkpoint separates the two. The first publishes one where the others part from it; they wait for
+// it, prefill only what follows, and answer as they do alone.
+int exercise_sibling_divergence(const char* artifact) {
+    auto options                 = concurrent_engine_options(artifact);
+    options.max_concurrency      = 3;
+    options.max_pending_requests = 4;
+    options.max_context          = 4096;
+    options.kv_capacity          = ninfer::KvCapacityPolicy::explicit_capacity(12288);
+    options.enable_vision        = false;
+    ninfer::Engine engine(std::move(options));
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 4;
+    request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = true;
+    request.stop.include_model_defaults       = false;
+
+    std::string document;
+    for (std::uint32_t index = 0; index < 500; ++index) {
+        document += "Shelf " + std::to_string(index) + " is empty. ";
+    }
+    document += "The red key is on shelf 77. ";
+    const auto input = [&](std::string question) {
+        ninfer::PromptInput prompt;
+        prompt.options.enable_thinking                              = false;
+        prompt.context_cache.allow_engine_automatic_shared_prefixes = false;
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        user.parts.push_back(ninfer::MessagePart{.kind  = ninfer::MessagePartKind::Text,
+                                                 .text  = document + std::move(question),
+                                                 .media = {}});
+        prompt.messages.push_back(std::move(user));
+        return prompt;
+    };
+    auto first  = engine.submit(engine.prepare(input("Which shelf has the red key?")), request);
+    auto second = engine.submit(engine.prepare(input("Name the colour of the key.")), request);
+    auto third  = engine.submit(engine.prepare(input("Is shelf 3 empty? Yes or no.")), request);
+    const ninfer::GenerationResult a = first.wait();
+    const ninfer::GenerationResult b = second.wait();
+    const ninfer::GenerationResult c = third.wait();
+    const auto shared = [](const ninfer::GenerationResult& result) {
+        return result.generated_token_ids.size() == 4 && result.reused_prompt_tokens >= 1024 &&
+               result.prompt.prompt_tokens - result.reused_prompt_tokens < 256;
+    };
+    std::cout << "siblings reused " << a.reused_prompt_tokens << ", " << b.reused_prompt_tokens
+              << ", " << c.reused_prompt_tokens << " of " << a.prompt.prompt_tokens << '\n';
+    if (a.reused_prompt_tokens != 0 || !shared(b) || !shared(c)) {
+        std::cerr << "a concurrent sibling prefilled a shared document again\n";
+        return 1;
+    }
+    // Without prefix reuse each question is answered from its own prefill.
+    request.execution.allow_prefix_reuse = false;
+    const auto alone = engine.submit(engine.prepare(input("Name the colour of the key.")), request).wait();
+    if (alone.reused_prompt_tokens != 0 ||
+        alone.generated_token_ids.front() != b.generated_token_ids.front()) {
+        std::cerr << "a sibling served by the shared checkpoint answered differently\n";
+        return 1;
+    }
+    return 0;
+}
+
 int verify_loaded_product(const ninfer::Engine& engine) {
     const ninfer::LoadSummary load = engine.load_summary();
     if (load.architecture != "Qwen3_5ForCausalLM" || load.model_name.empty() ||
@@ -2197,6 +2258,7 @@ int exercise_artifact(const char* artifact) {
         return result;
     }
     if (const int result = exercise_sibling_single_flight(artifact); result != 0) { return result; }
+    if (const int result = exercise_sibling_divergence(artifact); result != 0) { return result; }
     return 0;
 }
 
@@ -2333,6 +2395,8 @@ int main() {
         result = exercise_concurrent_resource_settlement(artifact);
     } else if (scenario == "sibling-single-flight") {
         result = exercise_sibling_single_flight(artifact);
+    } else if (scenario == "sibling-divergence") {
+        result = exercise_sibling_divergence(artifact);
     } else if (scenario == "anthropic-prefix-regression") {
         result = exercise_anthropic_prefix_regression(artifact);
     } else if (scenario == "nested-tool-markers") {

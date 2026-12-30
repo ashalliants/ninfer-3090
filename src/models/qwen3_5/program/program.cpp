@@ -295,6 +295,11 @@ bool Program::start_capture(SequenceHandle h) { return impl_->start_capture(h); 
 
 bool Program::capture_is_input(SequenceHandle h) const { return impl_->capture_is_input(h); }
 
+std::optional<std::uint32_t> Program::add_shared_capture(RequestBasePlan& base,
+                                                         SequenceHandle sequence,
+                                                         std::uint32_t common) {
+    return impl_->add_shared_capture(base, sequence, common);
+}
 std::optional<CapturePreparation> Program::prepare_capture(SequenceHandle h) {
     return impl_->prepare_capture(h);
 }
