@@ -104,7 +104,7 @@ BF16 cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back to the exact ca
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
 most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
 rotated block by block (a Hadamard transform), which measured the same KL divergence from the BF16 model
-as the slower route before it (0.000757). For a greedy request DFlash2 verifies a tree of the drafter's
+as the slower route before it (0.000757). DFlash2 verifies a tree of the drafter's
 best candidates rather than a single chain, at the same cost a round, so more drafts survive (12-16%
 faster than the chain on these prompts). These figures need an engine build from 2026-12-21 or later;
 the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context.
