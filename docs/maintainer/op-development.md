@@ -559,7 +559,7 @@ For a performance change:
 5. use kernel profiling only after a specific kernel-level question is identified and its answer
    can change the Op implementation decision.
 
-Preserve only the context needed to interpret the result, as required by `AGENTS.md`.
+Preserve only the context needed to interpret the result.
 
 ## 8. Change checklist
 

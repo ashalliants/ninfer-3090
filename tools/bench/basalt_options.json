@@ -243,6 +243,6 @@
     {"id": "converter-pytests", "item": "F8", "about": "the converter and codec pytest suites (tests/convert/test_qwen4_exp.py, tests/artifact/test_ggml_codecs.py, tests/convert/test_qwen4_exp_real.py with NINFER_TEST_GGUF); skipped with a message when torch is not installed"},
     {"id": "iq3-packs", "item": "F8", "about": "each --iq3-pack artifact (the IQ3_XXS and IQ3_S packs): the offloaded MoE tests on its real expert banks, the forward harness on the chat fixture, an engine bench start, and the KLD gate at 20 chunks when a base is given"},
     {"id": "launchers", "item": "S6", "about": "run.bat (Windows) or run.sh from a directory whose path has spaces and parentheses, every profile, checking the banner and the settings line; on Windows package-release.ps1 builds the archive the launcher runs from"},
-    {"id": "full-suite", "about": "the whole GPU suite once, after the targeted runs, without the slow tests AGENTS.md lists and without the tests the targeted runs already passed"}
+    {"id": "full-suite", "about": "the whole GPU suite once, after the targeted runs, without the slow tests docs/maintainer/shared-gpu.md lists and without the tests the targeted runs already passed"}
   ]
 }

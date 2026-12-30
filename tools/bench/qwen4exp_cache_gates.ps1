@@ -1,5 +1,5 @@
 # Runs the Qwen3.8-Flash-Next context-cache real-model gates under the shared GPU lock
-# (CLAUDE.md protocol: open %TEMP%\ninfer-gpu.lock with FileShare.None, poll every 0.5 s, hold it
+# (docs/maintainer/shared-gpu.md: open %TEMP%\ninfer-gpu.lock with FileShare.None, poll every 0.5 s, hold it
 # for the whole run, release in finally; never create or delete the file).
 #
 #   pwsh tools/bench/qwen4exp_cache_gates.ps1 -Tests build-ninja\tests\ninfer_tests.exe `

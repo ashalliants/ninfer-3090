@@ -18,7 +18,7 @@ is on the CPU-only list).
     (tools/gpu-lock.ps1), so other waiters get a turn between tests instead of waiting for the
     whole suite. Never hold the lock across a whole suite.
 
-Run this from the build tree's environment (see AGENTS.md). Exit status is 1 if any test failed.
+Run this from the build tree's environment (see docs/maintainer/windows-dev-machine.md). Exit status is 1 if any test failed.
 #>
 param(
   [string] $BuildDir = (Join-Path $PSScriptRoot '..\build-ninja'),
