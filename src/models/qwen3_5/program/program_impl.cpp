@@ -333,6 +333,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     decoder      = std::make_unique<qwen3_5::DecoderState>(backings, plan.persistent.decoder);
     state_images = std::make_unique<StateImageDevicePool>(backings, plan.persistent.state_images);
+    if (const auto* ring = state_images->sliding_ring()) { decoder->text_kv.attach_ring(*ring); }
     if (plan.persistent.extra_replay_records.size() + 1 !=
         (plan.persistent.replay_records ? state_images->shard_count() : 1)) {
         throw std::logic_error("ReplaySSM records do not cover every StateImage shard");

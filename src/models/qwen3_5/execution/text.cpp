@@ -725,6 +725,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
                                                   &linear_state_source_slots);
         ScopedValue<const Tensor*> destination_binding(active_linear_state_destination_slots_,
                                                        &linear_state_destination_slots);
+        ScopedValue<const Tensor*> ring_binding(active_ring_slots_, &linear_state_destination_slots);
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, 1);
 
@@ -748,6 +749,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
                                            const Tensor& rope_positions,
                                            const Tensor& valid_columns, const Tensor& kv_table_rows,
                                            const Tensor& linear_state_source_slots,
+                                           const Tensor& state_destination_slots,
                                            ops::CausalAttentionExecutionEnvelope envelope,
                                            Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                            Tap& tap) {
@@ -767,6 +769,8 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
     require_tensor_shape(kv_table_rows, DType::I32, {batch}, "target verify batch KV rows");
     require_tensor_shape(linear_state_source_slots, DType::I32, {batch},
                          "target verify batch Linear Attention slots");
+    require_tensor_shape(state_destination_slots, DType::I32, {batch},
+                         "target verify batch state destination slots");
     require_tensor_shape(hidden, DType::BF16, {dimension(config_.hidden_size), width, batch},
                          "target verify batch hidden");
     require_tensor_shape(logits, DType::BF16, {dimension(config_.vocab_size), width, batch},
@@ -783,6 +787,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         ScopedValue<const Tensor*> state_binding(active_linear_state_source_slots_,
                                                  &linear_state_source_slots);
         ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
+        ScopedValue<const Tensor*> ring_binding(active_ring_slots_, &state_destination_slots);
         ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
         ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
 
@@ -822,11 +827,13 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       const Tensor& rope_positions, const Tensor& valid_columns,
                                       const Tensor& kv_table_rows,
                                       const Tensor& linear_state_source_slots,
+                                      const Tensor& state_destination_slots,
                                       ops::CausalAttentionExecutionEnvelope envelope,
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens) {
     NullTap tap;
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
-                             linear_state_source_slots, envelope, hidden, logits, target_tokens,
+                             linear_state_source_slots, state_destination_slots, envelope, hidden, logits,
+                             target_tokens,
                              tap);
 }
 
@@ -834,11 +841,13 @@ void TextContext::target_verify_batch(const Tensor& ids, const Tensor& cache_pos
                                       const Tensor& rope_positions, const Tensor& valid_columns,
                                       const Tensor& kv_table_rows,
                                       const Tensor& linear_state_source_slots,
+                                      const Tensor& state_destination_slots,
                                       ops::CausalAttentionExecutionEnvelope envelope,
                                       Tensor& hidden, Tensor& logits, Tensor& target_tokens,
                                       DFlashFeatureSink& sink) {
     target_verify_batch_impl(ids, cache_positions, rope_positions, valid_columns, kv_table_rows,
-                             linear_state_source_slots, envelope, hidden, logits, target_tokens,
+                             linear_state_source_slots, state_destination_slots, envelope, hidden, logits,
+                             target_tokens,
                              sink);
 }
 
@@ -1009,8 +1018,14 @@ bool TextContext::attention_core_cached(int fidx, Tensor qn, Tensor kn, Tensor v
                                         int T, const Tensor* gate) {
     const Tensor& cache_positions =
         active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
-    const Tensor& kv_table_rows =
+    // A layer held in the sliding KV ring is addressed by the StateImage slots this pass writes.
+    Tensor kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
+    if (batch_text_kv_->ring_layer(static_cast<std::uint32_t>(fidx))) {
+        kv_table_rows = active_ring_slots_ != nullptr
+                            ? *active_ring_slots_
+                            : batch_text_kv_->ring().slot_index(linear_state_destination_slot_);
+    }
     if (active_sequence_batch_ != 0) {
         const std::int32_t width = active_sequence_width_;
         if (width <= 0 || width * active_sequence_batch_ != T) {

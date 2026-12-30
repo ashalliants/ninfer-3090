@@ -623,8 +623,8 @@ void ProgramImpl::prepare_binding(ContextTransaction& tx) {
             .write        = *tx.reserved_state,
             .fork_pending = true,
         };
-        if (is_masked_draft_backend(speculative_backend)) {
-            copy_local_for_context(tx, selectors.source, selectors.destination);
+        if (state_images->has_in_place_state()) {
+            copy_in_place_for_context(tx, selectors.source, selectors.destination);
         }
     } else if (!tx.source) {
         state_store->activate_reset(*tx.reserved_state, transfer_streams);

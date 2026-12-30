@@ -21,7 +21,8 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
                               std::span<const std::size_t> layer_rank, std::uint32_t layers,
                               std::uint32_t capacity, std::int32_t kv_heads, std::int32_t head_dim,
                               KvCacheStorage storage, std::span<const KvCacheStorage> layer_storage,
-                              std::int32_t table_rows, std::uint32_t physical_page_groups) {
+                              std::int32_t table_rows, std::uint32_t physical_page_groups,
+                              const std::vector<bool>& ring_layers = {}) {
     if (layers == 0 ||
         layers > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         kv_heads <= 0 || head_dim <= 0 || table_rows <= 0) {
@@ -67,12 +68,25 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         return layer_rank.empty() ? std::size_t{0} : layer_rank[layer];
     };
 
+    if (!ring_layers.empty()) {
+        if (ring_layers.size() != layers) {
+            throw std::invalid_argument("a sliding KV ring does not name every full-attention layer");
+        }
+        if (std::find(ring_layers.begin(), ring_layers.end(), false) == ring_layers.end()) {
+            throw std::invalid_argument("a sliding KV ring leaves no paged layer");
+        }
+        if (!layer_rank.empty() || !layer_storage.empty()) {
+            throw std::invalid_argument("a sliding KV ring needs one device and one KV storage");
+        }
+    }
+
     KVPageGeometry geometry;
     std::vector<std::size_t> plane_rank;
     const std::size_t planes_per_layer = scaled ? 4ULL : 2ULL;
     geometry.planes.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
     plane_rank.reserve(static_cast<std::size_t>(layers) * planes_per_layer);
     for (std::uint32_t layer = 0; layer < layers; ++layer) {
+        if (!ring_layers.empty() && ring_layers[layer]) { continue; }
         const PagedKVStorageLayout planes = layout_of(storage_of(layer));
         if (planes.has_scales() != scaled) {
             throw std::invalid_argument("a per-layer KV spec mixes scaled and unscaled storage");
@@ -110,6 +124,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         .head_dim       = head_dim,
         .storage        = storage,
         .layer_storage  = std::vector<KvCacheStorage>(layer_storage.begin(), layer_storage.end()),
+        .ring_layers    = ring_layers,
     };
     for (const std::size_t rank : table_ranks) {
         if (rank >= builders.size() || builders[rank] == nullptr) {
@@ -136,7 +151,7 @@ DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
     layout.text_kv = plan_cache(builders, spec.text_layer_rank, spec.full_attention_layers,
                                 spec.capacity, spec.kv_heads, spec.attention_head_dim,
                                 spec.kv_storage, spec.text_layer_storage, spec.kv_table_rows,
-                                spec.text_physical_page_groups);
+                                spec.text_physical_page_groups, spec.text_ring_layers);
     if (spec.enable_mtp) {
         layout.mtp_kv = plan_cache(builders.first(1), {}, spec.mtp_layers, spec.capacity,
                                    spec.kv_heads, spec.attention_head_dim, spec.kv_storage, {},
@@ -151,7 +166,44 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
 PagedKVCache::PagedKVCache(std::span<const DeviceSpan> backings, const PagedKVCacheLayout& layout)
     : pages_(backings, layout.pages), execution_tables_(backings, layout.execution_tables, pages_),
       layers_(layout.layers), max_context_(layout.max_context), kv_heads_(layout.kv_heads),
-      head_dim_(layout.head_dim), storage_(layout.storage), layer_storage_(layout.layer_storage) {}
+      head_dim_(layout.head_dim), storage_(layout.storage), layer_storage_(layout.layer_storage),
+      ring_layers_(layout.ring_layers) {
+    std::uint32_t paged = 0, ringed = 0;
+    for (std::uint32_t layer = 0; layer < layers_; ++layer) {
+        layer_index_.push_back(ring_layer(layer) ? ringed++ : paged++);
+    }
+    if (pages_.plane_count() !=
+        paged * paged_kv_storage_layout(storage_, head_dim_).planes_per_layer()) {
+        throw std::invalid_argument("Paged KV planes do not cover the paged layers");
+    }
+}
+
+void PagedKVCache::attach_ring(const SlidingKVRing& ring) {
+    const auto ringed = std::count(ring_layers_.begin(), ring_layers_.end(), true);
+    const SlidingKVRingSpec& spec = ring.spec();
+    if (spec.layers != static_cast<std::uint32_t>(ringed) || spec.capacity != max_context_ ||
+        spec.kv_heads != kv_heads_ || spec.head_dim != head_dim_ || spec.storage != storage_) {
+        throw std::invalid_argument("sliding KV ring does not match its cache");
+    }
+    ring_ = &ring;
+}
+
+bool PagedKVCache::ring_layer(std::uint32_t layer) const {
+    if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
+    return !ring_layers_.empty() && ring_layers_[layer];
+}
+
+const SlidingKVRing& PagedKVCache::ring() const {
+    if (ring_ == nullptr) { throw std::logic_error("Paged KV cache has no sliding ring attached"); }
+    return *ring_;
+}
+
+PagedKVCache::PlaneRange PagedKVCache::layer_planes(std::uint32_t layer) const {
+    if (ring_layer(layer)) { return {}; }
+    const std::size_t stride = paged_kv_storage_layout(storage_, head_dim_).planes_per_layer();
+    const std::size_t begin  = layer_index_[layer] * stride;
+    return {.begin = begin, .end = begin + stride};
+}
 
 PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, KVExecutionRowHandle row) noexcept
     : cache_(&cache), row_(row) {}
@@ -174,8 +226,7 @@ PagedKVCacheView PagedKVCache::execution_view(const KVExecutionRowLease& row) co
 
 std::size_t PagedKVCache::layer_rank(std::uint32_t layer) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
-    const std::size_t stride = paged_kv_storage_layout(storage_, head_dim_).planes_per_layer();
-    return pages_.plane_rank(static_cast<std::size_t>(layer) * stride);
+    return ring_layer(layer) ? std::size_t{0} : pages_.plane_rank(layer_planes(layer).begin);
 }
 
 PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer,
@@ -183,7 +234,10 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer,
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
     const PagedKVStorageLayout planes = paged_kv_storage_layout(storage_, head_dim_);
     const bool scaled                 = planes.has_scales();
-    const std::size_t base            = static_cast<std::size_t>(layer) * planes.planes_per_layer();
+    if (ring_layer(layer)) {
+        throw std::logic_error("a sliding ring layer has no pages of its own in the paged cache");
+    }
+    const std::size_t base            = layer_planes(layer).begin;
     // The layer reads the copy of the table on its own rank; a kernel cannot follow a pointer into
     // another device's memory.
     const Tensor block_table =
@@ -206,6 +260,7 @@ KvCacheStorage PagedKVCache::layer_storage(std::uint32_t layer) const {
 }
 
 PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const {
+    if (ring_layer(layer)) { return ring().batch_layer_view(layer_index_[layer]); }
     const PagedKVLayerView direct = layer_view(layer, nullptr);
     return PagedKVBatchLayerView{
         .k_pages       = direct.k_pages,

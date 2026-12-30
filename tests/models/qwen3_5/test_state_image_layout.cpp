@@ -54,7 +54,7 @@ int main() {
 
     const q36::StateImageDeviceLayout dflash = plan(true);
     const auto full_work                     = q36::state_image_transfer_work(dflash.host);
-    const auto local_work                    = q36::dflash_local_transfer_work(dflash.host);
+    const auto local_work                    = q36::in_place_transfer_work(dflash.host);
     const std::uint64_t local_bytes =
         2ULL * dflash.host.dflash_local_layer_bytes * dflash.host.spec.dflash_local->layers;
     expect(local_work.payload_bytes == local_bytes &&

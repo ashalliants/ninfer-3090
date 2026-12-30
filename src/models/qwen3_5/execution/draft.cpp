@@ -859,13 +859,19 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                                 state.execution.device.stream);
                 ops::draft_tree_compact_columns(path, active_lanes, pending_features,
                                                 state.execution.device.stream);
-                std::vector<PagedKVBatchLayerView> layers;
-                layers.reserve(state.text_cache.layers());
+                // The paged layers through this round's table rows, the sliding ring's through the
+                // state slots it writes: one move for each block table.
+                std::vector<PagedKVBatchLayerView> paged, ringed;
                 for (std::uint32_t layer = 0; layer < state.text_cache.layers(); ++layer) {
-                    layers.push_back(state.text_cache.batch_layer_view(layer));
+                    (state.text_cache.ring_layer(layer) ? ringed : paged)
+                        .push_back(state.text_cache.batch_layer_view(layer));
                 }
-                ops::kv_cache_compact_tree(layers, path, frontiers, text_rows,
+                ops::kv_cache_compact_tree(paged, path, frontiers, text_rows,
                                            state.execution.device.stream);
+                if (!ringed.empty()) {
+                    ops::kv_cache_compact_tree(ringed, path, frontiers, state_destinations,
+                                               state.execution.device.stream);
+                }
             }
             target_accept(state.execution, state.continuation_hidden_store, verify);
         }

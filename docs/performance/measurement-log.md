@@ -33,10 +33,12 @@ medians of three images a size:
 |---|---:|---:|---:|---:|---:|
 | 300 x 300 | 290 | 0.17 s | 0.17 s | 0.41 s | 0.42 s |
 | 640 x 480 | 560 | 0.23 s | **0.19 s** | 0.65 s | 0.60 s |
-| 1280 x 720 | 1,365 | 0.83 s | **0.48 s** | 1.50 s | 1.17 s |
-| 1920 x 1080 | 2,860 | 1.92 s | **1.13 s** | 3.12 s | 2.34 s |
-| 4000 x 3000 (scaled to 4,096 tokens) | 4,184 | 2.97 s | **1.78 s** | 4.89 s | 3.72 s |
+| 1280 x 720 | 1,365 | 0.83 s | **0.48 s** | 1.50 s | 1.05 s |
+| 1920 x 1080 | 2,860 | 1.92 s | **1.13 s** | 3.12 s | 2.18 s |
+| 4000 x 3000 (scaled to 4,096 tokens) | 4,184 | 2.97 s | **1.78 s** | 4.89 s | 3.51 s |
 
+- **"First token, now" includes that day's other Glimmer prompt changes** (the entries below). The new vision kernels alone gave
+  1.17, 2.34 and 3.72 s for the three largest sizes. Encode times were within 2% either way.
 - **Steady over four comparisons:** encode medians stayed within 2% from 1280 x 720 up. Greedy answers to one image of
   each size were the same text before and after.
 - **Throttling:** the driver reported its software thermal flag in isolated 0.3 s samples (3 of 261 in one run, at 53-62 C), never two
@@ -44,6 +46,125 @@ medians of three images a size:
 - **Tile choice from 1,025 patches:** 64x128 with two stages and two blocks a multiprocessor measured the same as 128x128 with
   three stages and one block. 64x128 with three stages was 10-13% slower.
 - **The V100 keeps the general route.** These tiles were not measured there.
+
+## Muse Glimmer 1.5: up to 1,048,576 tokens (RTX 3090, 2026-12-30)
+
+Glimmer was trained for 1,048,576 positions, but the engine's attention refused more than 262,144. That limit is lifted for
+Glimmer's attention shape, and the launcher's ceiling is now the model's own. Setup as in the entry below, whose build is
+"before":
+
+| Context at start | Before | After |
+|---|---:|---:|
+| DFlash2, one request | 262,144 | **593,920** |
+| No drafting, one request | 262,144 | **1,048,576** |
+| DFlash2, two requests at once, shared | 262,144 | 262,144 |
+| DFlash2, four, shared | 155,648 | 155,648 |
+
+Only the first two rows were held back by the old limit; the others are what the card's memory holds.
+
+One long prompt each: a list of numbered entries, with a code before it, a password in the middle, and questions at the end about
+both, one entry a quarter of the way in and the last entry. No thermal slowdown sampled, nothing in system RAM.
+
+| | DFlash2 | No drafting |
+|---|---:|---:|
+| Prompt | 585,341 tokens (44,642 entries) | 1,040,319 tokens (79,285 entries) |
+| Reading it | 585.5 s (1,000 tok/s) | 1,595.1 s (652 tok/s) |
+| Decode after it | 97 tok/s | 27 tok/s |
+| Next turn, first token | 0.18 s | 0.24 s |
+| Answers | 4 of 4 right | 3 of 4: it gave a wrong number for the entry a quarter of the way in |
+
+Two prompts are a check that it works, not a measure of quality at that length.
+
+**The kernels are exact there.** Every `k8i4` and BF16 route Glimmer uses, at the last of the 1,048,576 positions, passed against an FP64
+reference (`ninfer_softmax_attention_glimmer_test --million`, about five minutes).
+
+## Muse Glimmer 1.5: 262,144 tokens with drafting (RTX 3090, 2026-12-30)
+
+39 of Glimmer's 52 layers read only the last 2,048 tokens, but the KV cache kept the whole context for all of them. Those
+layers now keep a ring of recent pages, an idea from [dnllln](https://github.com/dnllln) in
+[#886](https://github.com/ashalliants/ninfer-3090/pull/886). Here the ring is part of the state a checkpoint saves, so prompt
+reuse still works ([design](../maintainer/glimmer-model.md#the-sliding-kv-ring)).
+
+Native Windows 11, 315 W, about 2 GB of the card in use by the desktop, `glimmer15-vision.ninfer`, `--profile tuned` with
+images on. The context the server starts with:
+
+| | Before | After |
+|---|---:|---:|
+| DFlash2, one request | 157,696 | **262,144** (3.7 GiB still free) |
+| DFlash2, two requests at once, shared | 83,968 | **262,144** |
+| DFlash2, four, shared | 75,776 | **155,648** |
+| DFlash2, eight, shared (1,024-token chunks) | 32,768 | 32,768 |
+| DFlash2, one request, exact BF16 cache | 62,464 | **214,016** |
+| No drafting, one request | 262,144 (2.3 GiB free) | 262,144 (6.5 GiB free) |
+
+With eight requests, sixteen conversation states would each need a ring, which is more than the layers' plain cache takes.
+
+**Same output.** Before and after gave the same greedy text for every request compared: 10 turns of three conversations of 2.8K to
+36.7K tokens, with prompt reuse and a branch, on `k8i4` with and without drafting and on BF16; 12 requests on a two-request
+server; 10 with a 32,768-token pool smaller than the conversations in it; 4 across a restart with `--context-store`; and 4 around an image.
+`ninfer-perplexity --kld-write` over 6,144 tokens wrote the same file, byte for byte (1.24 GB of log-probabilities).
+
+**Same speed.** Medians, servers in mirrored order: 3,138 against 3,145 tok/s at 4,103 tokens and 3,013 against 3,020 at 14,195.
+Decode was within 1% on each of the ten drafted `k8i4` turns. A context-store folder of two conversations took 750 MB instead of 913.
+
+**A very long prompt.** 261,882 tokens read in 164.5 s (1,592 tok/s) and decoded at 142 tok/s. The next turn reused
+261,879 of them and started in 0.13 s. Asked at the end of a 167,940-token prompt for a code given at its start, it answered
+correctly. One run each; no thermal slowdown was sampled in the long-prompt or mirrored runs.
+
+## Muse Glimmer 1.5: an INT8 attention kernel for k8i4 prompts (RTX 3090, 2026-12-30)
+
+With the `k8i4` cache, prompt chunks wider than 256 tokens expanded the keys and values to 16-bit floats and ran the BF16
+attention kernel. They now run a kernel written for this cache, by [dnllln](https://github.com/dnllln) in
+[#886](https://github.com/ashalliants/ninfer-3090/pull/886): it multiplies INT8 queries by the cache's INT8 keys, unpacks the
+INT4 values in registers, and undoes their rotation on the output. Narrower calls, decode and draft trees are unchanged, and so
+is the V100.
+
+Setup as in the entry below, whose build is "before". No thermal slowdown sampled in these runs.
+
+| Prompt, tok/s | Before | After |
+|---|---:|---:|
+| 4,453 tokens, no drafting | 2,818 | **2,900** (+2.9%) |
+| 16,399 tokens, no drafting | 2,854 | **3,015** (+5.7%) |
+| 4,103 tokens, DFlash2 | 3,005 | **3,094** (+3.0%) |
+| 15,074 tokens, DFlash2 | 2,828 | **2,982** (+5.4%) |
+| 79,125 tokens, DFlash2 | 2,036 | **2,428** (+19.3%) |
+
+**Quality is level.** The kernel rounds queries to INT8, which the old route did not. Both columns are the `k8i4` cache,
+compared with the exact BF16 cache on four texts from this repository:
+
+| | Before | After |
+|---|---:|---:|
+| KLD, mean (4 chunks of 4,096 tokens, 8,188 scored, decode window 8) | 0.00621 | 0.00595 |
+| KLD, median | 0.00067 | 0.00065 |
+| KLD, 99th percentile | 0.069 | 0.075 |
+| Same top choice | 97.44% | 97.34% |
+| Perplexity over the same texts, 17,527 tokens at 8,192 context (BF16: 3.3676) | 3.3769 | 3.3757 |
+
+## Muse Glimmer 1.5: faster prompts and more context from the Q4_K prefill route (RTX 3090, 2026-12-30)
+
+Three changes to the cuBLAS int8 prefill route, two of them by [dnllln](https://github.com/dnllln) in
+[#886](https://github.com/ashalliants/ninfer-3090/pull/886). The passes that unpack Q4_K weights and cast activations use a
+block size that suits the matrix width, and the passes that store results handle four rows a thread as vectors. The
+gate/up matrix now applies SwiGLU while it stores its result, so the full gate/up plane is never written. That plane was
+the largest prefill buffer, and its memory goes to the KV cache.
+
+Native Windows 11, 315 W, `glimmer15-vision.ninfer`, `--profile tuned` (`k8i4` KV, 4,096-token chunks), one request, no
+prefix reuse, one output token. Medians, servers in mirrored order, no thermal slowdown sampled:
+
+| Prompt, tok/s | Before | Block sizes and vector stores | And SwiGLU in the store |
+|---|---:|---:|---:|
+| 4,453 tokens, no drafting | 2,617 | | **2,814** (+7.5%) |
+| 16,399 tokens, no drafting | 2,649 | | **2,870** (+8.3%) |
+| 4,103 tokens, DFlash2 | 2,769 | 2,926 | **3,015** (+8.9%) |
+| 15,074 tokens, DFlash2 | 2,610 | 2,755 | **2,831** (+8.4%) |
+| Context, DFlash2, about 2 GB of the card in use | 142,336 | 142,336 | **157,696** |
+
+- **Lossless.** `ninfer-perplexity --kld-write` over three 2,048-token chunks wrote the same file, byte for byte, before and
+  after (Glimmer, 1.24 GB of log-probabilities). So did Qwen3.8-27B with `--prefill-cublas`, which shares the first two changes.
+- **The SwiGLU step rounds gate and up to BF16 first,** as the separate pass did. #886's version skipped that rounding, which
+  changed greedy text.
+- **The 768-column threshold stays.** #886 lowers it to 256 on an RTX 3060. That would change which arithmetic short chunks
+  use, and it was not measured here.
 
 ## Muse Glimmer 1.5: the k8i4 cache by default, and draft trees for it and for sampled requests (RTX 3090, 2026-12-30)
 
@@ -70,7 +191,7 @@ The launcher's defaults (`--profile tuned`) with about 2 GB of the card in use b
 |---|---:|---:|---:|
 | DFlash2, one lane | 65,536 | **142,336** | 1.2 GiB |
 | DFlash2, eight lanes, shared | 18,432 | **32,768** | 3.5 GiB |
-| No drafting, one lane | 134,144 | **262,144** (the model's limit) | 1.2 GiB |
+| No drafting, one lane | 134,144 | **262,144** (the engine's limit then) | 1.2 GiB |
 
 The "before" figures are the earlier entries', under WSL. A 132,561-token prompt with one fact near its start was answered
 correctly at DFlash2's default: reading at 1.57k tok/s, 84 s to the first token, then 111 tok/s, with the free memory
@@ -2877,7 +2998,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](../tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](../tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **262,144** plain, **142,336** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.61k tok/s** at 4.5K and 17K (2.52k with DFlash2), cuBLAS int8 with rotated weights and activations, KLD unchanged | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **1,048,576** plain, **593,920** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.90k tok/s** at 4.5K and 3.02k at 16K (3.09k at 4.1K, 2.98k at 15K and 2.43k at 79K with DFlash2; `k8i4` KV), cuBLAS int8 with rotated weights and activations | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,

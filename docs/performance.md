@@ -39,7 +39,7 @@ Follow-up turns skip what is already cached.
 | **Qwen3.8-27B** | **3,222** at 4K · 1,899 at 98K | 1,020 at 4K |
 | **Qwen4-35B-A3B** | — | 965 at 9K · 1,617 at 99K<br>**4,840** at 8K with the UD-Q4_K_XL build |
 | Qwen3.6-35B-A3B | **8,848** at 4K | 3,984 at 4K · 3,118 at 40K |
-| Muse Glimmer 1.5 30B | 2,610 at 4K and 17K | — |
+| Muse Glimmer 1.5 30B | 2,900 at 4K · **3,015** at 16K | — |
 | Inkling-2-Mini 26B | 2,421 at 8K | 2,727 at 8K (2,170 by default) |
 | Qwen3.8-Flash-Next, 2-bit | 2,345 at 4K · 2,372 at 128K | 990 at 4K |
 | Ternary Bonsai 27B | 2,905 at 1K · 2,618 at 16K | 1,095 at 1K · 979 at 16K |
@@ -72,7 +72,7 @@ The longest context measured, and the system RAM to have. Try your own combinati
 | **Qwen3.8-27B** | **262,144**; 188,416 on a Windows desktop | 262,144 | 8 GiB cache by default; you can lower it |
 | **Qwen4-35B-A3B** | 32,768 tested | **1,048,576** | 32 GB on the 3090; 64 GB on the V100 (32 GiB is pinned) |
 | Qwen3.6-35B-A3B | 262,144; 212,992 on a Windows desktop | 65,536 tested | 8 GiB cache by default; you can lower it |
-| Muse Glimmer 1.5 30B | 142,336 on a Windows desktop; 262,144 without drafting | — | nothing special |
+| Muse Glimmer 1.5 30B | **593,920** on a Windows desktop; 1,048,576 without drafting | — | nothing special |
 | Inkling-2-Mini 26B | 137,216; 262,144 with low-bit KV | 262,144 | 8 GiB cache by default |
 | Qwen3.8-Flash-Next, 2-bit | 32,768 by default | 262,144 | **64 GB** (about 40 GiB free) and an NVMe drive |
 | NemoChonk-Nano-95B | 32,768 for each of 4 requests | — | **64 GB** (about 50 GiB free) and an NVMe drive |
@@ -152,7 +152,8 @@ Reading a new 1280x720 image takes 0.48 s, on Windows, and text speed doesn't ch
 [Conditions](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-tree-verification-for-dflash2-2026-12-21) ·
 [several requests](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20) ·
 [images](performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30) ·
-[context](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)
+[prompts](performance/measurement-log.md#muse-glimmer-15-an-int8-attention-kernel-for-k8i4-prompts-rtx-3090-2026-12-30) ·
+[context](performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)
 
 ### Inkling-2-Mini
 

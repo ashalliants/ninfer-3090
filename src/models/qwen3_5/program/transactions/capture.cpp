@@ -129,7 +129,7 @@ bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestCont
         return *value != '0';
     }();
     if ((!enabled && !merge_capture_splits) || request.lossy || request.capture_prefilled ||
-        is_masked_draft_backend(speculative_backend) || !request.prefill ||
+        state_images->has_in_place_state() || !request.prefill ||
         frontier <= request.prefill->cursor || frontier >= prompt_tokens ||
         request.next_capture + 1 != request.capture_groups.size()) {
         return false;
@@ -328,7 +328,7 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         if (prefilled) {
             state_store->freeze_written_destination(*operation.reserved_state);
         } else {
-            state_store->freeze(state.state.read);
+            state_store->freeze(state.state.read, frontier);
         }
         if (host_state) {
             ticket->host.reset();
@@ -340,9 +340,9 @@ bool ProgramImpl::start_capture(SequenceHandle handle) {
         context_source_ready_.wait(transfer_streams);
         if (operation.state_transfer) {
             enqueue_state_backup(operation);
-        } else if (is_masked_draft_backend(speculative_backend)) {
-            copy_local_for_context(operation, state_store->physical_slot(state.state.read),
-                                   state_store->physical_slot(*operation.reserved_state));
+        } else if (!prefilled && state_images->has_in_place_state()) {
+            copy_in_place_for_context(operation, state_store->physical_slot(state.state.read),
+                                      state_store->physical_slot(*operation.reserved_state));
         }
         const auto copy = [&](KVAddressSpaceStore& addresses, LogicalKVPageStore& pages,
                               const auto& view, runtime::ContextResourceClass resource) {

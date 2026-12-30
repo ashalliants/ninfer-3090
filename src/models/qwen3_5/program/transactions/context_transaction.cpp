@@ -24,12 +24,12 @@ void ProgramImpl::enqueue_state_backup(ContextTransaction& tx) {
     stop_context_transfer_timer(runtime::ContextResourceClass::State);
 }
 
-void ProgramImpl::copy_local_for_context(ContextTransaction& tx, std::int32_t source,
-                                         std::int32_t destination) {
+void ProgramImpl::copy_in_place_for_context(ContextTransaction& tx, std::int32_t source,
+                                            std::int32_t destination) {
     tx.transfers.push_back(state_transfer_requirement(
         state_images->host_layout(), runtime::ContextTransferDirection::DeviceToDevice, true));
     start_context_transfer_timer(runtime::ContextResourceClass::State);
-    state_images->copy_dflash_local(source, destination, transfer_streams);
+    state_images->copy_in_place(source, destination, transfer_streams);
     stop_context_transfer_timer(runtime::ContextResourceClass::State);
 }
 
@@ -149,11 +149,7 @@ void ProgramImpl::enqueue_context_transfers(ContextTransaction& tx) {
 
 void ProgramImpl::enqueue_layered_restore(ContextTransaction& tx) {
     const auto layers = decoder->text_kv.layers();
-    const auto planes = text_kv_pages->physical_pool().plane_count();
-    if (layers == 0 || planes % layers != 0) {
-        throw std::logic_error("Main KV planes are not a whole number per layer");
-    }
-    const std::size_t per_layer = planes / layers;
+    if (layers == 0) { throw std::logic_error("Main KV has no layer to restore"); }
     // The landing is built privately and published into `landing_restores_` only once every event
     // is recorded, so retire_landing / abort_context / the destructor never see a partial one. The
     // slot is reserved first so publishing cannot throw after the copies were queued.
@@ -189,10 +185,12 @@ void ProgramImpl::enqueue_layered_restore(ContextTransaction& tx) {
         // Per layer: [restore begin, tail begin, tail end) in `copies`.
         std::vector<std::array<std::size_t, 3>> segments(layers);
         for (std::uint32_t layer = 0; layer < layers; ++layer) {
-            const std::size_t begin = layer * per_layer, end = begin + per_layer;
+            // A sliding ring layer has no planes here: the state image brought its KV already.
+            const auto [begin, end] = decoder->text_kv.layer_planes(layer);
             segments[layer][0] = copies.size();
             layer_copies.clear();
             for (const auto& run : tx.layered_runs) {
+                if (begin == end) { break; }
                 const auto work = run.pages->physical_pool().describe_from_host(
                     run.host, run.destination, begin, end, layer_copies);
                 landing.work.payload_bytes += work.payload_bytes;
@@ -201,7 +199,7 @@ void ProgramImpl::enqueue_layered_restore(ContextTransaction& tx) {
             split_gather_copies(layer_copies, kPieceBytes);
             copies.insert(copies.end(), layer_copies.begin(), layer_copies.end());
             segments[layer][1] = copies.size();
-            if (tx.layered_tail) {
+            if (tx.layered_tail && begin != end) {
                 layer_copies.clear();
                 const auto work = text_kv_pages->physical_pool().describe_page_copy(
                     tx.layered_tail->first, tx.layered_tail->second, begin, end, layer_copies);

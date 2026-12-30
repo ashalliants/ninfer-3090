@@ -1,5 +1,6 @@
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/operands.h"
+#include "ops/softmax_attention/common/causal_key_domain.h"
 #include "ops/softmax_attention/common/causal_partition.h"
 #include <algorithm>
 #include <stdexcept>
@@ -15,8 +16,8 @@ Bf16KvCausalPlan make_bf16_kv_causal_plan(int heads, int width, int batch,
     if (multiprocessor_count <= 0 || bf16_kv_head_dim(heads) == 0 || width < 1 || batch < 1 ||
         batch > 8 || (batch > 1 && width > 16) || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
-        envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys || sliding_window < 0 ||
-        static_cast<std::uint32_t>(sliding_window) > kCausalAttentionMaximumVisibleKeys)
+        envelope.max_visible_keys > causal_attention_key_domain(bf16_kv_head_dim(heads)) || sliding_window < 0 ||
+        static_cast<std::uint32_t>(sliding_window) > causal_attention_key_domain(bf16_kv_head_dim(heads)))
         throw std::invalid_argument("BF16 attention: invalid plan inputs");
     const int kv_heads = bf16_kv_kv_heads(heads), group = heads / kv_heads;
     const auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };

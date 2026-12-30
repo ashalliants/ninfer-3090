@@ -118,25 +118,26 @@ scripts/run.sh glimmer15                   # scripts\run.bat glimmer15
 
 That decodes 3.3x faster than without the drafter: 162.5 tok/s over eight chats and 253.1 on code
 (measured with the `bf16` cache). It is this command, which fits the context to the card:
-142,336 tokens on a Windows desktop with 2 GB of the card in use.
+593,920 tokens on a Windows desktop with 2 GB of the card in use.
 
 ```
-ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
+ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 1048576 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
     --vision --vision-residency overlay
 ```
 
 The KV cache is `k8i4`, which holds 2.5 times the tokens of the exact `bf16` one and decodes as fast. It is slightly lossy:
 over 18,423 tokens of text its top choice matched the exact cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back,
-with less context ([measurements](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)).
+with 214,016 tokens on that desktop ([measurements](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)).
 
 It reads images in messages and tool results. The vision tower waits in pinned RAM (3.6 GiB) and borrows VRAM
 only while it encodes. A new 1280x720 image takes 0.48 s to encode, a
 4000x3000 one 1.8 s ([measurements](performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30)). It takes no
 video. A `glimmer15.ninfer` downloaded before 2026-12-24 is text only and still runs; download again for images.
 
-`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 262,144 tokens, at 49.2
-tok/s, with prefill at 2.61k tok/s (both speeds with `bf16`). The launcher keeps 1 GiB of the card free, which matters under WSL
+`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 1,048,576 tokens, at 49.2
+tok/s (with `bf16`), reading prompts at 2.9k tok/s. Very long prompts are slower: a 1,040,319-token one took 27 minutes to read, then decoded at 27 tok/s
+([measurements](performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)). The launcher keeps 1 GiB of the card free, which matters under WSL
 and Windows, where the default lets the KV pool spill into system RAM. To build the artifact yourself,
 convert Meta's checkpoint ([steps](maintainer/glimmer-model.md#weights)).
 

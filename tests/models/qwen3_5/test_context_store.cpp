@@ -80,12 +80,12 @@ void test_state_store(ninfer::DeviceContext& device) {
     const auto source = images.reserve_reset(device.stream);
     expect(source.has_value(), "state source allocation");
     const std::int32_t original_slot = images.physical_slot(*source);
-    images.freeze(*source);
+    images.freeze(*source, 0);
     images.move_checkpoint_to_active(*source);
     expect(images.physical_slot(*source) == original_slot &&
                images.role(*source) == store::StateImageRole::ActiveMutable,
            "private Move preserves the logical image and physical slot");
-    images.freeze(*source);
+    images.freeze(*source, 0);
     const auto destination = images.reserve_destination();
     expect(destination.has_value(), "state destination reservation");
     const store::StateImageSelectors selectors = images.begin_fork(*source, *destination);
@@ -129,7 +129,7 @@ void test_state_store(ninfer::DeviceContext& device) {
         const auto hidden = physical.continuation_hidden_slot(source_slot);
         CUDA_CHECK(cudaMemcpyAsync(hidden.data, content.data(), sizeof(content),
                                    cudaMemcpyHostToDevice, device.stream));
-        images.freeze(*shared);
+        images.freeze(*shared, 0);
         images.retain_checkpoint_reference(*shared); // Cache checkpoint.
         images.retain_checkpoint_reference(*shared); // Paused request snapshot.
         (void)images.begin_fork(*shared, *first_reader);
@@ -173,7 +173,7 @@ void test_state_store(ninfer::DeviceContext& device) {
     {
         const auto shared = images.reserve_reset(device.stream);
         const auto reader = images.reserve_destination();
-        images.freeze(*shared);
+        images.freeze(*shared, 0);
         images.retain_checkpoint_reference(*shared);
         (void)images.begin_fork(*shared, *reader);
         expect(images.release_checkpoint_owner(*shared), "read lease outlives original checkpoint");
@@ -191,7 +191,7 @@ void test_state_store(ninfer::DeviceContext& device) {
     for (const bool cancel_transfer : {false, true}) {
         const auto shared = images.reserve_reset(device.stream);
         device.synchronize();
-        images.freeze(*shared);
+        images.freeze(*shared, 0);
         images.retain_checkpoint_reference(*shared);
         auto transfer = images.begin_device_to_host(*shared, device.transfer_stream);
         expect(transfer && images.release_checkpoint_owner(*shared) && images.valid(*shared),
@@ -210,7 +210,7 @@ void test_state_store(ninfer::DeviceContext& device) {
     const auto host_source = images.reserve_reset(device.stream);
     expect(host_source.has_value(), "Host state source allocation");
     device.synchronize();
-    images.freeze(*host_source);
+    images.freeze(*host_source, 0);
     {
         auto cancelled = images.reserve_device_to_host(*host_source);
         expect(cancelled && host_backing.reserved_bytes() == layout.host.image_bytes &&

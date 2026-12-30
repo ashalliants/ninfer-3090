@@ -5,7 +5,8 @@
 // Every case prints one PASS/FAIL line naming its entry, window, widths, contexts and route, so a
 // failure says which route and which boundary broke. What the cases pin:
 //   - prompt chunks on the grouped route (W <= 256) and the tiled route (W > 256), including
-//     chunks that cross the window boundary and contexts well beyond the window;
+//     chunks that cross the window boundary and contexts well beyond the window; k8i4 W > 256
+//     runs the D128 k8i4 FA2 prompt kernel (in-kernel inverse Hadamard, unsplit);
 //   - decode (W = 1) below, at and far above the window, and beyond the 32768-key split threshold;
 //   - batched verify, B = 2..8 and W up to 16, with masked valid_columns (empty rows included);
 //   - the read-only entry, and graph capture/replay for verify widths;
@@ -21,17 +22,20 @@
 //   - the k8i4 cache (INT8 keys G64 / packed INT4 Hadamard-rotated values G32) on the same profile, global and
 //     windowed, grouped and tiled, against an FP64 oracle over the dequantized plane values.
 //
-// Run: ninfer_softmax_attention_glimmer_test (no arguments; --k8i4-flash on sm_70 with
-// NINFER_SM70_FLASH_D128=1 for the tensor-core prompt route). It needs one CUDA device and about
+// Run: ninfer_softmax_attention_glimmer_test (no arguments; --million for global attention at the
+// 1,048,576th position, about five minutes; --k8i4-flash on sm_70 with NINFER_SM70_FLASH_D128=1 for
+// the tensor-core prompt route). It needs one CUDA device and about
 // 1 GB of device memory; with no device it skips (exit 77).
 
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_cache.h"
+#include "ninfer/card_profile.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ops/op_tester.h"
+#include "ops/softmax_attention/common/causal_key_domain.h"
 #include "ops/softmax_attention/oracle.h"
 
 #include <algorithm>
@@ -745,8 +749,13 @@ int run_contract_checks() {
     failures += expect_refusal("a window beyond the key domain", [&] {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             kGeometry, KvCacheStorage::BFloat16,
-            ops::CausalAttentionWindow{ops::kCausalAttentionMaximumVisibleKeys + 1}, envelope, 1, 1,
+            ops::CausalAttentionWindow{ops::detail::kD128CausalAttentionMaximumVisibleKeys + 1}, envelope, 1, 1,
             16, execution());
+    });
+    failures += expect_refusal("an envelope beyond the key domain", [&] {
+        (void)ops::causal_softmax_attention_workspace_capacity_bytes(
+            kGeometry, KvCacheStorage::Int8KeyInt4Value,
+            {1, ops::detail::kD128CausalAttentionMaximumVisibleKeys + 1}, 1, 1, 16, execution());
     });
     // Scale validation runs before any tensor is examined, so empty views reach it.
     GuardedDeviceBuffer scratch(256);
@@ -920,7 +929,7 @@ struct K8i4Case {
 int run_k8i4_case(const K8i4Case& c) {
     const std::string label      = "k8i4 " + c.name +
                               " window=" + (c.window ? std::to_string(c.window) : std::string("global")) +
-                              " W=" + std::to_string(c.width) + (c.width > 256 ? " (tiled)" : " (grouped)") +
+                              " W=" + std::to_string(c.width) + (c.width > 256 ? " (fa2)" : " (grouped)") +
                               (c.entry == Entry::Cached ? " cached" : "");
     const auto batch             = static_cast<std::int32_t>(c.rows.size());
     const std::int32_t width     = c.width;
@@ -1312,20 +1321,25 @@ int run_k8i4_cases() {
         {"uneven splits", 0, 1, {{8190, 1, 1}}, true, Append, 115},
         {"decode global @300", 0, 1, {{300, 1, 0}}, false, Append, 101},
         {"prompt global W37 @100 (grouped)", 0, 37, {{100, 37, 0}}, false, Append, 102},
-        {"prompt global W300 @2000 (tiled)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 @2000 (fa2)", 0, 300, {{2000, 300, 0}}, false, Append, 103},
+        {"prompt global W300 masked @2000 (fa2)", 0, 300, {{2000, 137, 1}}, true, Append, 140},
+        {"cached prompt global W512 @0 (fa2)", 0, 512, {{0, 512, 0}}, false, Cached, 141},
+        {"prompt window64 W300 @5000 crossing (fa2)", 64, 300, {{5000, 300, 0}}, false, Append, 142},
         {"decode window64 @5000", 64, 1, {{5000, 1, 0}}, false, Append, 104},
         {"prompt window64 W200 @5000 crossing (grouped)", 64, 200, {{5000, 200, 0}}, false, Append, 105},
-        {"prompt window2048 W300 @5000 (tiled)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
+        {"prompt window2048 W300 @5000 (fa2)", 2048, 300, {{5000, 300, 0}}, false, Append, 106},
         {"cached verify window64 W8 @1900", 64, 8, {{1900, 8, 0}}, false, Cached, 107},
-        {"cached prompt global W257 @1000 (tiled)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
+        {"cached prompt global W257 @1000 (fa2)", 0, 257, {{1000, 257, 0}}, false, Cached, 108},
         {"verify masked B2 W8 window2048",
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
+        {"decode window2048 @1048575", 2048, 1, {{1048575, 1, 0}}, false, Append, 146},
     };
     failures += run_k8i4_list(cases);
-    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; its shape is the
-    // BF16 route with bit 21 set (append + tiled + rotation back, or append +
-    // grouped + merge: 3 nodes either way).
+    // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; W <= 256 is the
+    // BF16 route with bit 21 set (append + grouped + rotation/merge: 3 nodes), W > 256 is the
+    // D128 k8i4 FA2 prompt route (Prompt low route bits | bit 21, append + prompt: 2 nodes,
+    // in-kernel inverse Hadamard and no split workspace).
     const ops::CausalAttentionExecutionEnvelope envelope{1, 4096};
     for (const std::int32_t width : {1, 257}) {
         const auto bf16_ws = ops::causal_softmax_attention_workspace_capacity_bytes(
@@ -1337,11 +1351,14 @@ int run_k8i4_cases() {
         const auto shape = ops::causal_softmax_attention_launch_shape(
             kGeometry, KvCacheStorage::Int8KeyInt4Value, ops::CausalAttentionWindow{2048}, envelope, 1,
             width, execution());
-        constexpr std::uint32_t want_nodes = 3U;
-        if (bf16_ws != k8i4_ws || ((shape.route >> 21U) & 1U) == 0 || shape.kernel_nodes != want_nodes) {
+        const bool fa2 = width > 256 && !kCardProfile.causal_attention_fp16_flash;
+        const std::uint32_t want_route   = (fa2 ? 2U : 3U) | (1U << 21U);
+        const std::uint32_t want_nodes   = fa2 ? 2U : 3U;
+        if (bf16_ws != k8i4_ws || shape.route != want_route || shape.kernel_nodes != want_nodes) {
             std::cout << "FAIL k8i4 contracts W=" << width << ": workspace bf16 " << bf16_ws << " k8i4 "
-                      << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " nodes "
-                      << shape.kernel_nodes << " (want " << want_nodes << ")\n";
+                      << k8i4_ws << ", route 0x" << std::hex << shape.route << std::dec << " (want 0x"
+                      << std::hex << want_route << std::dec << ") nodes " << shape.kernel_nodes
+                      << " (want " << want_nodes << ")\n";
             ++failures;
         } else {
             std::cout << "PASS k8i4 contracts W=" << width << " (" << k8i4_ws << " bytes, "
@@ -1352,6 +1369,24 @@ int run_k8i4_cases() {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             {256, 24, 4}, KvCacheStorage::Int8KeyInt4Value, envelope, 1, 1, 16, execution());
     });
+    return failures;
+}
+
+// Global attention at the last of the model's 1,048,576 positions, on every route. The FP64 oracle over a
+// million keys takes about five minutes, so this is a run of its own (--million).
+int run_million_cases() {
+    using enum Entry;
+    int failures = run_k8i4_list({
+        {"decode global @1048575", 0, 1, {{1048575, 1, 0}}, false, Append, 143},
+        {"cached verify global W16 @1048560", 0, 16, {{1048560, 16, 0}}, false, Cached, 144},
+        {"prompt global W300 @1048276 (fa2)", 0, 300, {{1048276, 300, 0}}, false, Append, 145},
+    });
+    for (const Case& c : {prompt("prompt at the last position", 0, 1048566, 10, 90),
+                          prompt("prompt tiled at the last position", 0, 1048276, 300, 91)}) {
+        const int failed = run_case(c);
+        std::cout << (failed ? "FAIL " : "PASS ") << describe(c) << '\n';
+        failures += failed != 0;
+    }
     return failures;
 }
 
@@ -1391,6 +1426,10 @@ int main(int argc, char** argv) {
             return run_k8i4_flash_cases() == 0 ? 0 : 1;
         }
 #endif
+        if (argc == 2 && std::string(argv[1]) == "--million") {
+            if (cuda_unavailable()) { return 77; }
+            return run_million_cases() == 0 ? 0 : 1;
+        }
         if (argc != 1) { throw std::invalid_argument("unknown argument"); }
         return run_all();
     } catch (const std::exception& error) {
