@@ -258,6 +258,54 @@ void unusable_tool_messages_are_content() {
            "text after the calls is refused");
 }
 
+// The model adds a namespace the tool does not have: `get_weather.get_weather`, `get_weather.call` (#885).
+void a_suffixed_tool_name_is_the_declared_tool() {
+    const auto contract = [](std::vector<std::string> names) {
+        std::vector<std::string> tools;
+        for (const std::string& name : names) {
+            tools.push_back(Json{{"type", "function"},
+                                 {"function", {{"name", name},
+                                               {"parameters", {{"type", "object"},
+                                                               {"properties", {{"n", {{"type", "string"}}}}}}}}}}
+                                .dump());
+        }
+        return fi::build_tool_call_output_contract(tools);
+    };
+    const auto call = [](const std::string& name, const std::shared_ptr<const fi::ToolCallOutputContract>& tools) {
+        return fi::parse_glimmer_tool_calls("<atem:invoke name=\"" + name + "\"><atem:parameter name=\"n\">1</atem:parameter></atem:invoke>",
+                                            tools.get(), 128);
+    };
+    const auto resolves = [&](const std::string& name, const std::shared_ptr<const fi::ToolCallOutputContract>& tools,
+                              const std::string& want) {
+        const auto parsed = call(name, tools);
+        // The declared string parameter keeps "1" a string only when the call uses the tool's own schema.
+        return parsed.calls.size() == 1 && parsed.calls[0].name == want &&
+               parsed.calls[0].arguments_json == R"({"n":"1"})";
+    };
+    const auto undeclared = [&](const std::string& name,
+                                const std::shared_ptr<const fi::ToolCallOutputContract>& tools) {
+        const auto parsed = call(name, tools);
+        return parsed.calls.empty() && parsed.fallback == ToolCallParseFallbackReason::UndeclaredTool;
+    };
+    const auto plain = contract({"Read", "Write"});
+    expect(resolves("Read.Read", plain, "Read"), "a doubled name is the tool");
+    expect(resolves("Read.call", plain, "Read"), "a made-up member of a plain tool is the tool");
+    expect(undeclared("Edit.Edit", plain) && undeclared("Edit.Read", plain), "an undeclared head stays undeclared");
+    expect(undeclared("Read_file", plain), "only a '.' separates the suffix");
+
+    const auto spaced = contract({"files", "files.read"});
+    expect(resolves("files.read", spaced, "files.read"), "a declared dotted name is itself");
+    expect(resolves("files.files", spaced, "files"), "a doubled name is the tool even beside a namespace");
+    expect(undeclared("files.delete", spaced), "an unknown member of a declared namespace stays undeclared");
+
+    const Decoded d = decode(kNewTurn, " to=get_weather.get_weather<|message|><atem:function_calls>\n"
+                                       "<atem:invoke name=\"get_weather.get_weather\">\n"
+                                       "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n"
+                                       "</atem:function_calls><|eot|>");
+    expect(d.calls.size() == 1 && d.calls[0].name == "get_weather" && d.content.empty(),
+           "the whole message is a call, not text");
+}
+
 void the_prompt_decides_the_start() {
     Decoded d = decode("<|start|>user<|message|>Count.<|eot|><|start|>assistant to=user<|message|>One, two,", " three.");
     expect(d.content == " three." && d.reasoning.empty(), "a continued answer goes on as content, with no blank line");
@@ -450,6 +498,7 @@ int main() {
         text_is_split_safely();
         tool_calls_are_parsed();
         unusable_tool_messages_are_content();
+        a_suffixed_tool_name_is_the_declared_tool();
         the_prompt_decides_the_start();
         the_checkpoint_parser_agrees();
         the_session_ends_on_eot();
