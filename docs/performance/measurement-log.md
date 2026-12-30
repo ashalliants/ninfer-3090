@@ -56,7 +56,7 @@ after, before; both runs are shown.
 | Their first token, mean | 24.8 s | **19.5 s** |
 | Every request's first token, median / mean | 19.2 / 24.5 s | **10.3 / 18.3 s** |
 
-Four of the 15 still read a document one of their siblings read: they were waiting in the queue, and by the time they were looked at the first was past the
+Three of the 15 still read a document one of their siblings read: they were waiting in the queue, and by the time they were looked at the first was past the
 point where they part.
 
 **Throttling:** power cap only, except single 2 s samples with the software thermal flag: one in the second "before" burst run and one
