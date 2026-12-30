@@ -618,6 +618,10 @@ int test_assistant_item_boundaries_and_errors() {
                   duplicate_reasoning.message.find(
                       "reasoning cannot follow another reasoning Item") != std::string::npos,
               "duplicate reasoning Items were silently overwritten");
+    Json deep_call         = call;
+    deep_call["arguments"] = R"({"x":)" + std::string(1000, '[') + std::string(1000, ']') + "}";
+    failures += check(rejected(Json::array({deep_call})).message.find("nested too deeply") != std::string::npos,
+                      "deeply nested call arguments were accepted");
     return failures;
 }
 

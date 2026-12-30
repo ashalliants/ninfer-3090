@@ -1,4 +1,5 @@
 #include "serve/openai_responses.h"
+#include "text/json_input.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -498,6 +499,9 @@ ToolCall parse_function_call_item(
         bad_request("function_call arguments must be a JSON string", "input");
     }
     call.arguments_json  = item.at("arguments").get<std::string>();
+    if (text::json_too_deep(call.arguments_json)) {
+        bad_request("function_call arguments are nested too deeply", "input");
+    }
     const Json arguments = Json::parse(call.arguments_json, nullptr, false);
     if (arguments.is_discarded() || !arguments.is_object()) {
         bad_request("function_call arguments must encode a JSON object", "input");
