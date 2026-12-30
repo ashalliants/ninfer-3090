@@ -55,6 +55,16 @@ class ConfigTest(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "unknown field.*api_key"):
                 load_config(self.write(text.format(runs_dir=root / "runs"), root))
 
+    def test_job_id_cannot_be_a_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for job_id in ("../one", "a/b", "/abs", "..", "a..", "'a\\b'", "C:x"):
+                text = BASE.replace("id: one", f"id: {job_id}")
+                with self.assertRaisesRegex(ConfigError, "id may hold only"):
+                    load_config(self.write(text.format(runs_dir=root / "runs"), root))
+            text = BASE.replace("id: one", "id: qwen3.8-27b_x")
+            load_config(self.write(text.format(runs_dir=root / "runs"), root))
+
     def test_optional_key_is_resolved_only_from_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

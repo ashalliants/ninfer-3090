@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import struct
 
+import pytest
 import torch
 from safetensors.torch import save_file
 
@@ -11,6 +13,23 @@ from tools.convert.sources.compressed_tensors import (
     matrix_source,
 )
 from tools.convert.sources.logical import select_rows
+
+
+@pytest.mark.parametrize("name", ["../x.safetensors", "a/../../x.safetensors", "/x.safetensors", "C:x", "..\\x", "C:\\x"])
+def test_index_cannot_name_a_file_outside_the_model(tmp_path, name):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": name}}))
+    with pytest.raises(ValueError, match="outside the model directory"):
+        SafetensorsSource(model)
+
+
+def test_index_may_name_a_subdirectory(tmp_path):
+    (tmp_path / "parts").mkdir()
+    save_file({"w": torch.ones(2)}, str(tmp_path / "parts" / "a.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "parts/a.safetensors"}}))
+    with SafetensorsSource(tmp_path) as store:
+        assert torch.equal(store.read_flat("w"), torch.ones(2))
 
 
 def test_nvfp4_source_preserves_words_and_decodes_independently(tmp_path):

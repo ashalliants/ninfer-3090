@@ -252,6 +252,16 @@ def test_committed_gguf_plans_match_their_assignments_and_the_harness_baseline()
             assert format == qwen3_8_27b_text_format(f"text/layers/0/{role}"), role
 
 
+def test_emitted_override_holds_report_text_as_data(tmp_path):
+    names = ['x": __import__("os"), "y', "back\\slash\nline", 'quotes"""']
+    text = format_override({name: Q4 for name in names}, 'r"""\nraise SystemExit\n"""')
+    namespace = {}
+    exec(compile(text, "override.py", "exec"), namespace)
+    assert namespace["ASSIGNMENTS"] == {name: Q4 for name in names}
+    with pytest.raises(ValueError, match="formats must be one of"):
+        format_override({"text/layers/0/mlp/down": 'q4", **evil(), "'}, "report.json")
+
+
 def test_emitted_override_assigns_the_proposed_formats_with_the_imatrix_search(tmp_path):
     values = {
         "text/layers/0/mlp/down": torch.zeros((2, 64), dtype=torch.bfloat16),
