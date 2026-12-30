@@ -5,6 +5,7 @@
 #include "core/paged_kv_storage.h"
 #include "ninfer/card_profile.h"
 #include "ninfer/kv_format.h"
+#include "ops/softmax_attention/common/causal_key_domain.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
 #include "ops/kv_cache/append/launch.h"
@@ -107,7 +108,7 @@ void require_window(AttentionHeadGeometry geometry, CausalAttentionWindow window
         throw std::invalid_argument(std::string(op) +
                                     ": a sliding window is registered only for [128,32,2]");
     }
-    if (window.keys > kCausalAttentionMaximumVisibleKeys) {
+    if (window.keys > detail::causal_attention_key_domain(kD128HeadDim)) {
         throw std::invalid_argument(std::string(op) + ": sliding window exceeds the key domain");
     }
 }
@@ -256,7 +257,7 @@ void validate_envelope(CausalAttentionExecutionEnvelope envelope, const PagedKVL
                        std::int32_t head_dim, std::int32_t tokens, const char* op) {
     const std::uint32_t capacity = validate_cache(cache, head_dim, cache.num_kv_heads, op);
     if (envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
-        envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
+        envelope.max_visible_keys > detail::causal_attention_key_domain(head_dim) ||
         envelope.max_visible_keys > capacity) {
         throw std::invalid_argument(std::string(op) + ": invalid execution envelope");
     }
@@ -339,7 +340,7 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
     const std::uint32_t capacity = validate_batch_cache(cache, head_dim, kv_heads, op);
     if (cache.block_tables.ne[1] < batch || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
-        envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
+        envelope.max_visible_keys > detail::causal_attention_key_domain(head_dim) ||
         envelope.max_visible_keys > capacity ||
         (!masked && envelope.max_visible_keys < static_cast<std::uint32_t>(width))) {
         throw std::invalid_argument(std::string(op) + ": invalid execution envelope or table");
@@ -776,7 +777,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
         batch_size <= 0 || batch_size > maximum_batch(max_width) || min_width <= 0 ||
         max_width < min_width || (batch_size > 1 && max_width > kMaximumVerifyTokens) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys ||
-        envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
+        envelope.max_visible_keys > detail::causal_attention_key_domain(geometry.head_dim)) {
         throw std::invalid_argument(
             "causal_softmax_attention workspace: invalid profile or interval");
     }
@@ -908,7 +909,7 @@ CausalAttentionLaunchShape causal_softmax_attention_launch_shape(
         batch_size <= 0 || batch_size > maximum_batch(tokens) || tokens <= 0 ||
         (batch_size > 1 && tokens > kMaximumVerifyTokens) || envelope.min_visible_keys == 0 ||
         envelope.min_visible_keys > envelope.max_visible_keys ||
-        envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys) {
+        envelope.max_visible_keys > detail::causal_attention_key_domain(geometry.head_dim)) {
         throw std::invalid_argument("causal_softmax_attention launch shape: invalid profile");
     }
 #if defined(NINFER_SM8X_COMPAT)

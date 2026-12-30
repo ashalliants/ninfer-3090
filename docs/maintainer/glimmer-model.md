@@ -247,7 +247,7 @@ verification (`--draft-tree auto`, the default; [DFlash notes](dflash.md#tree-ve
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **253.1 tok/s** (252.5): see below |
 | Prose: a 300-word explanation, effort `low` | | 197.9 tok/s (197.8), 817 tokens |
 | Prefill, served (`--prefill-chunk 4096`, `k8i4` KV, Windows, 2026-12-30) | 2.90k tok/s at 4.5K, 3.02k at 16K | 3.09k tok/s at 4.1K, 2.98k at 15K, 2.43k at 79K |
-| Context, launcher defaults (`k8i4` KV, Windows, 2026-12-30) | 262,144 tokens | 262,144 tokens |
+| Context, launcher defaults (`k8i4` KV, Windows, 2026-12-30) | 1,048,576 tokens | 593,920 tokens |
 
 Tree verification, against `--draft-tree off` in the same A B B A session (the chain's figures first):
 chat 146.0 / 145.2 -> 162.5 / 162.3 tok/s (3.66 -> 4.16 tokens a round), code 227.7 / 225.5 -> 253.1 /
@@ -363,7 +363,7 @@ pages that grow with the context, so a token costs 13 layers' KV: 5.3 KB with `k
 - **The attention kernels are unchanged.** They see a paged cache whose block table repeats the slot's pages.
 - **It turns itself on** when all the slots' rings are smaller than those layers' KV for the full context, on one GPU
   with one KV format for all layers. Otherwise, as in a small context or with eight lanes at 32,768 tokens, the paged cache is used.
-- Same output, bit for bit ([measurements](../performance/measurement-log.md#muse-glimmer-15-the-full-262144-tokens-with-drafting-rtx-3090-2026-12-30)).
+- Same output, bit for bit ([measurements](../performance/measurement-log.md#muse-glimmer-15-262144-tokens-with-drafting-rtx-3090-2026-12-30)).
 
 ### Several requests
 
@@ -395,7 +395,7 @@ Recommended command lines:
 ```
 ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15
-ninfer-serve glimmer15.ninfer --kv-dtype bf16 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 \
+ninfer-serve glimmer15.ninfer --kv-dtype k8i4 --max-context 1048576 --fit-context 32768 --vram-headroom-mib 1024 \
     --prefill-chunk 4096
 ```
 

@@ -22,7 +22,7 @@ machine. A newer, tuned llama.cpp narrows the gap to about 1.5x: [comparison](do
 
 - **It's fast.** 1.5-2x llama.cpp's published speeds for Qwen3.8-27B on a 3090.
 - **It runs models that shouldn't fit.** A 95B model at 71 tokens per second on a 24 GB card, with 64 GB of RAM.
-- **It remembers long sessions.** Up to 262,144 tokens of context, and follow-up turns skip what was already read.
+- **It remembers long sessions.** Up to a million tokens of context (Muse Glimmer 1.5 on a 24 GB card), and follow-up turns skip what was already read.
 - **It works with your tools.** OpenAI and Anthropic APIs, tool calls, strict JSON output and images.
 - **It shares.** Up to eight requests at once on one card, for a small team or a pack of agents.
 - **It's two commands.** Ready-made Windows and Linux downloads. No Python, Docker or compiler needed.

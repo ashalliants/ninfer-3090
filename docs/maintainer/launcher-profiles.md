@@ -19,7 +19,7 @@ run.sh <model> [profile]
 |---|---|---|---|
 | `qwen38-27b` | `tuned`, `int8`, `c8` | DFlash2, one lane, up to 262,144 tokens | DFlash2, one lane, up to 188,416 tokens |
 | `qwen36-35b-a3b` | `tuned` | MTP3, three lanes, 262,144-token pool, cuBLAS prefill | MTP3, two lanes, 212,992-token pool, cuBLAS prefill |
-| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), `k8i4` KV, up to 262,144 tokens as the card fits; images in overlay residency (an older `glimmer15.ninfer` is text only) | the same |
+| `glimmer15` | `tuned` | DFlash2 15/7 + n-gram copies, one lane (`NINFER_CONCURRENCY=N`: N, up to 8), `k8i4` KV, up to 1,048,576 tokens as the card fits; images in overlay residency (an older `glimmer15.ninfer` is text only) | the same |
 | `glimmer15-uncensored` | `tuned` | `glimmer15` plus `--lora uncensored=<model folder>/glimmer15-uncensored-lora --default-lora uncensored` | the same |
 | `nemochonk` | `tuned` | four lanes (`NINFER_CONCURRENCY` 1 to 8), 32,768 tokens each, FP8 attention stores, text only; no speculation, except with one lane, where the server drafts up to 2 tokens a round with MTP when memory allows (`NINFER_SPEC=mtp` or `none` chooses, `NINFER_DRAFT_TOKENS` 1 to 4); routed experts resident in VRAM and pinned RAM, partial or file-backed when the RAM cannot pin them; 2,048-token prefill chunks. No `--fit-context`: the route refuses it | the same |
 
@@ -491,8 +491,8 @@ Meta's sampling presets: no host cache size or sampling pair is set.
 
 | `NINFER_SPEC` | flags | context |
 |---|---|---|
-| `dflash2` (default) | `--kv-dtype k8i4 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 --vram-headroom-mib 1024` | up to 262,144, fitted to the card |
-| `none` | `--kv-dtype k8i4 --prefill-chunk 4096 --vram-headroom-mib 1024` | up to 262,144, fitted to the card |
+| `dflash2` (default) | `--kv-dtype k8i4 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 --vram-headroom-mib 1024` | up to 1,048,576, fitted to the card |
+| `none` | `--kv-dtype k8i4 --prefill-chunk 4096 --vram-headroom-mib 1024` | up to 1,048,576, fitted to the card |
 
 Both also set `--fit-context 32768`, unless you set the context, and one KV pool of the context's size that every lane
 shares. With DFlash2 the lanes change the speculation:
@@ -511,8 +511,9 @@ pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performa
 with the default 256 MiB the fit sized a BF16 pool without drafting to 168,960 tokens, past the driver's per-process budget under
 WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
 prefill in 4,096-token chunks, for speed. On native Windows with 2 GB of the card in use,
-one or two requests start at the full 262,144 tokens with DFlash2, four share 155,648 and eight 32,768
-([measurements](../performance/measurement-log.md#muse-glimmer-15-the-full-262144-tokens-with-drafting-rtx-3090-2026-12-30)). The
+one request starts at 593,920 tokens with DFlash2 and the full 1,048,576 without; with DFlash2 two share 262,144, four 155,648
+and eight 32,768
+([measurements](../performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)). The
 engine's tree verification (`--draft-tree auto`, its default) applies to every lane count with no
 launcher flag. The
 measurements are in [the Glimmer notes](glimmer-model.md#performance).
