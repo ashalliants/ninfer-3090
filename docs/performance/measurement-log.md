@@ -21,6 +21,30 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Muse Glimmer 1.5: images encode in 40% less time (RTX 3090, 2026-12-30)
+
+The vision tower's matrices had no tuned kernels and ran the general route's 32x64 tile. They now have their own table,
+by [dnllln](https://github.com/dnllln) in [#886](https://github.com/ashalliants/ninfer-3090/pull/886), with tiles up to 128x128.
+
+One RTX 3090 at 315 W, native Windows 11, `--profile tuned` (`k8i4` KV, DFlash2, overlay vision), one new image a request,
+medians of three images a size:
+
+| Image | Prompt tokens, text included | Encode, before | Encode, now | First token, before | First token, now |
+|---|---:|---:|---:|---:|---:|
+| 300 x 300 | 290 | 0.17 s | 0.17 s | 0.41 s | 0.42 s |
+| 640 x 480 | 560 | 0.23 s | **0.19 s** | 0.65 s | 0.60 s |
+| 1280 x 720 | 1,365 | 0.83 s | **0.48 s** | 1.50 s | 1.17 s |
+| 1920 x 1080 | 2,860 | 1.92 s | **1.13 s** | 3.12 s | 2.34 s |
+| 4000 x 3000 (scaled to 4,096 tokens) | 4,184 | 2.97 s | **1.78 s** | 4.89 s | 3.72 s |
+
+- **Steady over four comparisons:** encode medians stayed within 2% from 1280 x 720 up. Greedy answers to one image of
+  each size were the same text before and after.
+- **Throttling:** the driver reported its software thermal flag in isolated 0.3 s samples (3 of 261 in one run, at 53-62 C), never two
+  in a row where we looked. The card's target limit is 83 C.
+- **Tile choice from 1,025 patches:** 64x128 with two stages and two blocks a multiprocessor measured the same as 128x128 with
+  three stages and one block. 64x128 with three stages was 10-13% slower.
+- **The V100 keeps the general route.** These tiles were not measured there.
+
 ## Muse Glimmer 1.5: the k8i4 cache by default, and draft trees for it and for sampled requests (RTX 3090, 2026-12-30)
 
 Tree verification took only greedy requests without penalties, on the BF16 cache. It now runs on `k8i4` too, and for sampled

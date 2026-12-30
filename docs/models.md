@@ -131,8 +131,8 @@ over 18,423 tokens of text its top choice matched the exact cache's 97.4% of the
 with less context ([measurements](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)).
 
 It reads images in messages and tool results. The vision tower waits in pinned RAM (3.6 GiB) and borrows VRAM
-only while it encodes. A new 1280x720 image takes 0.85 s to encode, a
-4000x3000 one 3.2 s ([measurements](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24)). It takes no
+only while it encodes. A new 1280x720 image takes 0.48 s to encode, a
+4000x3000 one 1.8 s ([measurements](performance/measurement-log.md#muse-glimmer-15-images-encode-in-40-less-time-rtx-3090-2026-12-30)). It takes no
 video. A `glimmer15.ninfer` downloaded before 2026-12-24 is text only and still runs; download again for images.
 
 `NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 262,144 tokens, at 49.2

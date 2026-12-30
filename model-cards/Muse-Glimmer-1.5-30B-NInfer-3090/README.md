@@ -120,15 +120,15 @@ from the launcher's defaults of 2026-12-20, with BF16 KV, sampled at temperature
 
 Four prompts arriving together prefill at 2.78k tok/s in all. With `k8i4`, eight requests with DFlash2 share 32,768 tokens.
 
-Images, on 2026-12-24 under native Windows with that day's launcher defaults (one request, BF16 KV, 65,536 tokens of context,
-three passes, no thermal slowdown):
+Images, on 2026-12-30 under native Windows with the launcher's settings (one request, `k8i4` KV, medians of three images a
+size). They need an engine build from 2026-12-30 or later:
 
 | New image | Encode | First token |
 |---|---:|---:|
-| 640 x 480 | **0.25 s** | 0.70-0.75 s |
-| 1280 x 720 | **0.85 s** | 1.58-1.74 s |
-| 1920 x 1080 | **2.08 s** | 3.41-3.58 s |
-| 4000 x 3000 (scaled to 3.2 megapixels) | **3.24 s** | 5.46-5.59 s |
+| 640 x 480 | **0.19 s** | 0.60 s |
+| 1280 x 720 | **0.48 s** | 1.17 s |
+| 1920 x 1080 | **1.13 s** | 2.34 s |
+| 4000 x 3000 (scaled to 3.2 megapixels) | **1.78 s** | 3.72 s |
 
 An image seen before comes from the prefix cache. Having images on does not slow text requests; with several
 requests at once or without DFlash2 it takes 1,024 tokens of the context.
