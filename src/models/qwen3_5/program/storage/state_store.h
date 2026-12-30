@@ -367,12 +367,14 @@ public:
         source_object.device_slot.reset();
     }
 
-    void freeze(StateImageHandle handle) {
+    // `frontier`: the tokens the image is the state of, which a sliding KV ring's Host copy needs.
+    void freeze(StateImageHandle handle, std::uint32_t frontier) {
         Object& object = require(handle);
         if (object.role != StateImageRole::ActiveMutable || !object.device_slot ||
             object.source_pins != 0 || object.destination_pinned || has_pending_replica(object)) {
             throw std::logic_error("StateImage active image is not freezable");
         }
+        device_->set_frontier(*object.device_slot, frontier);
         object.content_epoch = next_epoch();
         object.role          = StateImageRole::CheckpointImmutable;
     }

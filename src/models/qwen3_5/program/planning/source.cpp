@@ -166,7 +166,7 @@ ProgramImpl::inspect_source(const RequestBasePlan& base, std::optional<Checkpoin
         candidate.transfers.push_back(state_transfer_requirement(
             state_images->host_layout(), runtime::ContextTransferDirection::HostToDevice));
     } else if (!candidate.move_state && !candidate.split_state &&
-               is_masked_draft_backend(speculative_backend)) {
+               state_images->has_in_place_state()) {
         candidate.transfers.push_back(state_transfer_requirement(
             state_images->host_layout(), runtime::ContextTransferDirection::DeviceToDevice, true));
     }

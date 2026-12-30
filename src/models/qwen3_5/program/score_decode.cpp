@@ -209,7 +209,8 @@ std::vector<float> ProgramImpl::causal_score_decode(const PreparedPromptData& pr
                                          frame.cache_positions.slice(0, 0, width).view({width, 1}),
                                          frame.rope_positions.slice(0, 0, width).view({width, 1}),
                                          frame.valid_columns, frame.text_kv_table_row,
-                                         frame.state_source_slot, envelope, hidden, logits,
+                                         frame.state_source_slot, frame.state_destination_slot,
+                                         envelope, hidden, logits,
                                          argmax);
                 // Every live column is accepted: fold the whole live prefix into the state (a
                 // model without Linear Attention layers has none).

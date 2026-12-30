@@ -168,7 +168,7 @@ void run(const char* artifact, SpeculativeBackend backend) {
         }
     }
     execution::PrefillContext context{
-        {device, parameters, program.work, program.state_images->linear(), &*program.replay_records,
+        {device, parameters, program.work, &program.state_images->linear(), &*program.replay_records,
          program.io, program.prefill_hidden, program.prefill_chunk, program.proposal_head},
         program.decoder->text_kv.execution_view(program.text_kv_addresses->execution_row(*text)),
         {},
@@ -212,11 +212,11 @@ void run(const char* artifact, SpeculativeBackend backend) {
 
     // A checkpoint freezes the source and forks subsequent execution into another physical slot.
     // Leave decode ingress pointing to the old slot, exactly as it did at request admission.
-    states.freeze(*source);
+    states.freeze(*source, 16);
     const auto destination = states.reserve_destination();
     require(destination.has_value(), "fixture fork destination allocation failed");
     const auto binding = states.begin_fork(*source, *destination);
-    program.state_images->copy_dflash_local(binding.source, binding.destination, device.stream);
+    program.state_images->copy_in_place(binding.source, binding.destination, device.stream);
     context.state_source_slot      = binding.source;
     context.state_destination_slot = binding.destination;
     prefill(23, 23); // Actual chunk is seven tokens, shortened at the capture frontier.

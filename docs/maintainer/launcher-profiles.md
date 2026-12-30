@@ -511,8 +511,8 @@ pool. Measured: 446 tok/s in all at 4 lanes, 486 at 8 ([performance](../performa
 with the default 256 MiB the fit sized a BF16 pool without drafting to 168,960 tokens, past the driver's per-process budget under
 WSL and Windows, and prefill measured a quarter of its speed as allocations moved to system RAM. Both
 prefill in 4,096-token chunks, for speed. On native Windows with 2 GB of the card in use,
-DFlash2 starts at 157,696 tokens and no drafting at the full 262,144, both with at least 1.2 GiB free and nothing in
-system RAM ([measurements](../performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)). The
+one or two requests start at the full 262,144 tokens with DFlash2, four share 155,648 and eight 32,768
+([measurements](../performance/measurement-log.md#muse-glimmer-15-the-full-262144-tokens-with-drafting-rtx-3090-2026-12-30)). The
 engine's tree verification (`--draft-tree auto`, its default) applies to every lane count with no
 launcher flag. The
 measurements are in [the Glimmer notes](glimmer-model.md#performance).

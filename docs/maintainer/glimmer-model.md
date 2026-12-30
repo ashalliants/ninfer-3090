@@ -76,8 +76,8 @@ work as they do for Qwen.
 - The tower does not fit beside DFlash2 at a useful context when resident (32,768 tokens miss by 1.7 GiB), so the
   launcher profile uses overlay. Overlay and resident gave the same answers to six greedy requests at a
   6,144-token context, where both fit.
-- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With BF16 KV and one lane
-  the context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
+- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With BF16 KV, before
+  the sliding KV ring, one lane kept 65,536 tokens; with two and four, vision took 1,024 tokens of the shared context.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).
 
@@ -88,7 +88,8 @@ To add the tower to an artifact, see [weight conversion](../weight-conversion.md
   the prefill GEMM (`ggml_q4k_gemm.cu`) beyond (MMQ for the vocabulary head, not whole 128-row tiles),
   and from 768 columns cuBLAS int8 over rotated weights and activations (`w4_cublas_prefill.cu`).
 - Attention: causal BF16 attention at [128, 32, 2] with an optional sliding window
-  (`softmax_attention`'s D128 geometry). Full layers use the whole context.
+  (`softmax_attention`'s D128 geometry). Full layers use the whole context; sliding layers keep their last
+  2,048 tokens in a ring ([below](#the-sliding-kv-ring)).
 - `ops/glimmer.h`:
   - weightless `rms_normalize`;
   - `rmsnorm_residual_add`, the sandwich post-norm joining the residual;
@@ -106,7 +107,7 @@ To add the tower to an artifact, see [weight conversion](../weight-conversion.md
   takes 6656.
 
 The D128 attention and KV append kernels support `--kv-dtype bf16` and `--kv-dtype k8i4`.
-The launcher profile uses `k8i4`, for 2.5 times the context; the engine's own default is unchanged.
+The launcher profile uses `k8i4`, which holds 2.5 times the tokens; the engine's own default is unchanged.
 Tree verification works with both. The published Glimmer figures below use BF16 unless they say otherwise.
 
 `k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
@@ -346,7 +347,23 @@ Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context
 168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about
 1 GiB below the card, so allocations past it move to system RAM, and prefill measured 265 tok/s, a
 quarter of its speed. The Qwen3.8 dense models never fill the card this way, because their context
-ceiling is reached first. Glimmer's KV is all attention at 52 KB per token, so it fills the card.
+ceiling is reached first. (Measured with BF16 before the sliding KV ring, when every layer kept the whole context.)
+
+### The sliding KV ring
+
+39 of the 52 layers read only the last 2,048 tokens. Their KV is a ring of pages (`state/sliding_kv_ring.h`) instead of
+pages that grow with the context, so a token costs 13 layers' KV: 5.3 KB with `k8i4`, 13 KB with BF16. dnllln proposed it in
+[#886](https://github.com/ashalliants/ninfer-3090/pull/886).
+
+- **The ring is part of the StateImage slot,** the per-conversation state that checkpoints copy. So prompt reuse, branches,
+  pauses, the Host cache and the context store carry it. A Host copy holds only the pages the window needs: 33 a layer, about
+  34 MB in all with `k8i4`.
+- **Its size** is every page that `window - 1 + pass` tokens can touch, where `pass` is the widest forward pass: 97 pages with
+  4,096-token chunks, about 99 MB a slot. A chunk can start inside a page, which takes one page more than the token count alone.
+- **The attention kernels are unchanged.** They see a paged cache whose block table repeats the slot's pages.
+- **It turns itself on** when all the slots' rings are smaller than those layers' KV for the full context, on one GPU
+  with one KV format for all layers. Otherwise, as in a small context or with eight lanes at 32,768 tokens, the paged cache is used.
+- Same output, bit for bit ([measurements](../performance/measurement-log.md#muse-glimmer-15-the-full-262144-tokens-with-drafting-rtx-3090-2026-12-30)).
 
 ### Several requests
 
@@ -367,8 +384,8 @@ launchers (`NINFER_CONCURRENCY=N`), sampled at temperature 1.0 on an LRU-with-te
 - DFlash2's graphs and per-lane buffers grow with the lanes. On a 24 GB card 5 lanes fit beside
   4,096-token prefill chunks, 6 need 2,048, and 8 fit only with 1,024 and a 16,384-token fit floor
   (18,432 tokens of pool). The launchers switch to 1,024 from 5 lanes.
-- The pool is one context shared by every lane, so the fitted context (39,936 tokens at 4 lanes with
-  DFlash2, 133,120 plain) is the sum of the live requests' KV.
+- The pool is one context shared by every lane, so the fitted context (155,648 tokens at 4 lanes with
+  DFlash2 and `k8i4`) is the sum of the live requests' KV.
 - Batched graphs needed the attention input's split to be a kernel (`ggml_attn_input_split.cu`):
   graph updates cannot retarget the 2D strided copies that did it before.
   `ninfer_ggml_fused_parents_test` captures the projection twice and checks that the update succeeds.
@@ -414,8 +431,6 @@ base model did at token 34 (0.125 nats), identically with and without an adapter
 ## Not supported yet
 
 - MTP: Glimmer has none. DFlash2 is its speculative backend.
-- A sliding-window KV ring (every
-  layer keeps the whole context today, though 39 of 52 only read the last 2,048 tokens).
 - Video. The reference samples and compresses frames in its own way; a request with a video is refused and
   told to send frames as images.
 - Lossy long prefill (`--lossy-prefill-*`): refused at startup. Its scout does not pass the per-layer

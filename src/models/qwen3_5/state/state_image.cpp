@@ -80,6 +80,8 @@ bool same_host_layout(const StateImageHostLayout& left,
            same_optional_region(left.dflash_local_k, right.dflash_local_k) &&
            same_optional_region(left.dflash_local_v, right.dflash_local_v) &&
            left.dflash_local_layer_bytes == right.dflash_local_layer_bytes &&
+           left.spec.sliding_ring == right.spec.sliding_ring &&
+           same_optional_region(left.sliding_ring, right.sliding_ring) &&
            left.image_bytes == right.image_bytes;
 }
 
@@ -137,6 +139,10 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local K");
         host.dflash_local_v =
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local V");
+    }
+    if (spec.sliding_ring) {
+        host.sliding_ring = builder.add(plan_sliding_kv_ring_host(*spec.sliding_ring).bytes,
+                                        kStateImageAlignment, "StateImage host sliding KV ring");
     }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
@@ -203,6 +209,13 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
                                  dflash.head_dim, spec.linear.slot_count);
     }
 
+    if (spec.sliding_ring) {
+        if (spec.sliding_ring->slots != spec.linear.slot_count) {
+            throw std::invalid_argument("StateImage sliding KV ring has another slot count");
+        }
+        out.sliding_ring = plan_sliding_kv_ring(builder, *spec.sliding_ring);
+    }
+
     out.host = plan_host_state_image(spec);
     return out;
 }
@@ -223,8 +236,11 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
             payload, checked_mul(component_bytes, 2U, "StateImage transfer payload overflow"),
             "StateImage transfer payload overflow");
     }
+    const TransferWork ring =
+        layout.spec.sliding_ring ? sliding_kv_ring_host_work(*layout.spec.sliding_ring) : TransferWork{};
+    payload = checked_add(payload, ring.payload_bytes, "StateImage transfer payload overflow");
     const std::uint64_t operations =
-        2ULL * layout.spec.linear.layers + 1ULL +
+        2ULL * layout.spec.linear.layers + 1ULL + ring.copy_operations +
         (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL);
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage transfer operation count exceeds uint32");
@@ -233,7 +249,10 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
                         .copy_operations = static_cast<std::uint32_t>(operations)};
 }
 
-TransferWork dflash_local_transfer_work(const StateImageHostLayout& layout) {
+TransferWork in_place_transfer_work(const StateImageHostLayout& layout) {
+    const TransferWork ring =
+        layout.spec.sliding_ring ? sliding_kv_ring_slot_work(*layout.spec.sliding_ring) : TransferWork{};
+    if (!layout.spec.dflash_local && layout.spec.sliding_ring) { return ring; }
     if (!layout.spec.dflash_local || !layout.dflash_local_k || !layout.dflash_local_v) {
         throw std::invalid_argument("StateImage has no DFlash local component");
     }
@@ -245,8 +264,9 @@ TransferWork dflash_local_transfer_work(const StateImageHostLayout& layout) {
         operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage DFlash transfer work exceeds its representation");
     }
-    return TransferWork{.payload_bytes   = static_cast<std::uint64_t>(2U * component_bytes),
-                        .copy_operations = static_cast<std::uint32_t>(operations)};
+    return TransferWork{
+        .payload_bytes   = static_cast<std::uint64_t>(2U * component_bytes) + ring.payload_bytes,
+        .copy_operations = static_cast<std::uint32_t>(operations) + ring.copy_operations};
 }
 
 HostStatePool::HostStatePool(HostContextArena& arena, StateImageHostLayout layout)
@@ -371,6 +391,7 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
             .head_dim = layout.dflash_local->head_dim,
         };
     }
+    if (layout.sliding_ring) { device_spec.sliding_ring = layout.sliding_ring->spec; }
     if (!same_host_layout(host_layout_, plan_host_state_image(device_spec))) {
         throw std::invalid_argument("StateImage host layout does not match its device components");
     }
@@ -380,6 +401,7 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
         }
         dflash_local_.emplace(backings.front(), *layout.dflash_local);
     }
+    if (layout.sliding_ring) { sliding_ring_.emplace(backings.front(), *layout.sliding_ring); }
 }
 
 LinearAttentionStatePool* StateImageDevicePool::single_shard() const {
@@ -429,6 +451,7 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
             CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
         }
     }
+    if (sliding_ring_) { sliding_ring_->zero_slot(slot, stream); }
 }
 
 void StateImageDevicePool::zero_all(RankStreams streams) {
@@ -442,6 +465,11 @@ void StateImageDevicePool::zero_all(RankStreams streams) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
             CUDA_CHECK(cudaMemsetAsync(view.k.data, 0, view.k.bytes(), stream));
             CUDA_CHECK(cudaMemsetAsync(view.v.data, 0, view.v.bytes(), stream));
+        }
+    }
+    if (sliding_ring_) {
+        for (std::int32_t slot = 0; slot < slot_count(); ++slot) {
+            sliding_ring_->zero_slot(slot, stream);
         }
     }
 }
@@ -459,20 +487,20 @@ void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destinati
     const Tensor destination_hidden = continuation_hidden_slot(destination);
     CUDA_CHECK(cudaMemcpyAsync(destination_hidden.data, source_hidden.data,
                                destination_hidden.bytes(), cudaMemcpyDeviceToDevice, stream));
-    if (dflash_local_) {
-        dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
-    }
+    if (has_in_place_state()) { copy_in_place(source, destination, streams); }
 }
 
-void StateImageDevicePool::copy_dflash_local(std::int32_t source, std::int32_t destination,
-                                             RankStreams streams) {
+void StateImageDevicePool::copy_in_place(std::int32_t source, std::int32_t destination,
+                                         RankStreams streams) {
     const cudaStream_t stream = streams[0];
-    validate_slot(source, slot_count(), "StateImage DFlash copy source is out of range");
-    validate_slot(destination, slot_count(), "StateImage DFlash copy destination is out of range");
-    if (!dflash_local_) { throw std::logic_error("StateImage has no DFlash local component"); }
-    if (source != destination) {
-        dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
+    validate_slot(source, slot_count(), "StateImage in-place copy source is out of range");
+    validate_slot(destination, slot_count(), "StateImage in-place copy destination is out of range");
+    if (!has_in_place_state()) {
+        throw std::logic_error("StateImage has no component written in place");
     }
+    if (source == destination) { return; }
+    if (dflash_local_) { dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream); }
+    if (sliding_ring_) { sliding_ring_->copy_slot(source, destination, stream); }
 }
 
 void StateImageDevicePool::validate_host_layout(const StateImageHostLayout* layout,
@@ -524,6 +552,10 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                 v.data, v.bytes(), cudaMemcpyDeviceToHost, stream));
         }
     }
+    if (sliding_ring_) {
+        sliding_ring_->copy_to_host(
+            source, byte_offset(destination.data, host_layout_.sliding_ring->offset), stream);
+    }
 }
 
 void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::int32_t destination,
@@ -570,6 +602,10 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                                              layer * host_layout_.dflash_local_layer_bytes),
                 v.bytes(), cudaMemcpyHostToDevice, stream));
         }
+    }
+    if (sliding_ring_) {
+        sliding_ring_->copy_from_host(
+            byte_offset(source.data, host_layout_.sliding_ring->offset), destination, stream);
     }
 }
 
