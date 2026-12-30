@@ -89,6 +89,9 @@ void config_refuses_api_key() {
               message.find("\"api-key\"") != std::string::npos,
           "api-key in a config file was not refused naming the file and key: " + message);
     check(message.find("sk-1") == std::string::npos, "the refusal repeats the key's value");
+    const std::string admin = refusal("secret.json", R"({"admin-key": "sk-2"})");
+    check(admin.find("\"admin-key\"") != std::string::npos && admin.find("sk-2") == std::string::npos,
+          "admin-key in a config file was not refused naming only the key: " + admin);
 }
 
 void config_refuses_shapes() {

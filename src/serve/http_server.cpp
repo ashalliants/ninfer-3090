@@ -172,6 +172,51 @@ bool matches_bearer_credential(std::string_view authorization, std::string_view 
     return constant_time_equal(authorization.substr(position, end - position), api_key);
 }
 
+bool is_admin_request(std::string_view method, std::string_view path) noexcept {
+    if (method != "POST") { return false; }
+    // By prefix and suffix, so no spelling of the model id in between can miss the check.
+    return path == "/v1/context-store/flush" || path == "/models/load" ||
+           path == "/models/unload" || path == "/models/sleep" ||
+           (path.starts_with("/v1/models/") &&
+            (path.ends_with("/suspend") || path.ends_with("/resume")));
+}
+
+std::optional<ApiError> refuse_credentials(const ServeOptions& options,
+                                           const httplib::Request& request) {
+    // The dashboard page holds no data; the requests its script makes carry the key.
+    if (request.path == "/health" || request.method == "OPTIONS" ||
+        is_dashboard_request(request.method, request.path)) {
+        return std::nullopt;
+    }
+    // Accept both the OpenAI-style bearer token and the Anthropic-style x-api-key header so
+    // OpenAI clients and Claude Code (ANTHROPIC_API_KEY -> x-api-key, ANTHROPIC_AUTH_TOKEN ->
+    // Authorization: Bearer) both work.
+    const auto carries = [&request](const std::string& key) {
+        if (key.empty()) { return false; }
+        const bool bearer_ok =
+            matches_bearer_credential(request.get_header_value("Authorization"), key);
+        const bool x_api_key_ok = constant_time_equal(request.get_header_value("x-api-key"), key);
+        return bearer_ok || x_api_key_ok;
+    };
+    if (carries(options.admin_key)) { return std::nullopt; }
+    ApiError error;
+    error.type = "invalid_request_error";
+    if (!options.api_key.empty() && !carries(options.api_key)) {
+        error.status  = 401;
+        error.code    = "invalid_api_key";
+        error.message = "missing or invalid API key";
+        return error;
+    }
+    if (!options.admin_key.empty() && is_admin_request(request.method, request.path)) {
+        error.status  = 403;
+        error.code    = "admin_key_required";
+        error.message = "this endpoint changes the server for everyone, so it needs the admin key "
+                        "(the server's --admin-key value)";
+        return error;
+    }
+    return std::nullopt;
+}
+
 bool reject_untrusted_request(const HostPolicy& policy, const ServeOptions& options,
                               const httplib::Request& request, httplib::Response& response) {
     // A refused header may hold any bytes; the JSON error body takes printable ASCII only.
@@ -426,29 +471,12 @@ void HttpServer::register_routes() {
             }
             return httplib::Server::HandlerResponse::Handled;
         }
-        // The dashboard page holds no data; the requests its script makes carry the key.
-        if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS" ||
-            dashboard) {
-            return httplib::Server::HandlerResponse::Unhandled;
-        }
-        // Accept both the OpenAI-style bearer token and the Anthropic-style
-        // x-api-key header so OpenAI clients and Claude Code (ANTHROPIC_API_KEY
-        // -> x-api-key, ANTHROPIC_AUTH_TOKEN -> Authorization: Bearer) both work.
-        const bool bearer_ok =
-            matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key);
-        const bool x_api_key_ok =
-            constant_time_equal(req.get_header_value("x-api-key"), options_.api_key);
-        if (!bearer_ok && !x_api_key_ok) {
-            ApiError error;
-            error.status  = 401;
-            error.type    = "invalid_request_error";
-            error.code    = "invalid_api_key";
-            error.message = "missing or invalid API key";
-            // Render the 401 in the shape the target endpoint speaks.
+        if (const auto refused = refuse_credentials(options_, req)) {
+            // Render the refusal in the shape the target endpoint speaks.
             if (req.path.rfind("/v1/messages", 0) == 0) {
-                write_anthropic_error(res, error, res.get_header_value("request-id"));
+                write_anthropic_error(res, *refused, res.get_header_value("request-id"));
             } else {
-                write_openai_error(res, error);
+                write_openai_error(res, *refused);
             }
             return httplib::Server::HandlerResponse::Handled;
         }

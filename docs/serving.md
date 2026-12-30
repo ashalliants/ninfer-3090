@@ -120,7 +120,7 @@ leading dashes, so a setup can be kept in a file and started the same way each t
 - A key no option has fails at startup with `FILE: unknown key "KEY"`; so do a value an option
   refuses (`FILE: "port": invalid port: eighty`), a value for a switch, `true` or `false` for an
   option that takes a value, a nested object and `null`.
-- `api-key` is refused in the file: a secret belongs on the command line or in the launcher's
+- `api-key` and `admin-key` are refused in the file: a secret belongs on the command line or in the launcher's
   environment, not in a file that is copied and shared. A file cannot name another (`config`), and
   one `--config` is accepted per command line.
 - The launchers' `int8` and `c8` sets are such files, in `scripts/profiles/` (`profiles/` in a release archive).
@@ -1340,7 +1340,7 @@ alias-lora = qwen4-heretic=heretic
 The command line (a `--config` file included) wins over a preset where they repeat an option.
 Comments sit on lines of their own (`;` or `#` first). The router's own options (`models-max`, `models-autoload`, `sleep-idle-seconds`,
 `unload-idle-seconds`) are command-line only, as are the options the router overrides for every
-model (`api-key`, `allowed-host`, `host`, `port`, `model-id`): a preset that sets one is rejected
+model (`api-key`, `admin-key`, `allowed-host`, `host`, `port`, `model-id`): a preset that sets one is rejected
 at startup. A model id may not contain `/`, `?`, `#`, `%` or `\`. With
 `--context-store DIR` each model keeps its store in `DIR/<model id>` (and under `<prefix><model id>/`
 in S3; characters other than letters, digits, `-` and `_` are written as `%XX`). `--request-log-jsonl`
@@ -3271,6 +3271,25 @@ curl http://127.0.0.1:8080/v1/models \
 The key is compared in constant time, so response times say nothing about how much of a guess was
 right.
 
+**A separate admin key.** Everyone who can use the model holds the API key, and by default that key also
+opens the endpoints that change the server for everyone. Add `--admin-key VALUE` when you give the API key to
+other people: these endpoints then answer `403 admin_key_required` to anything but the admin key.
+
+- `POST /v1/models/{id}/suspend` and `/resume`
+- `POST /v1/context-store/flush`
+- `POST /models/load`, `/models/unload` and `/models/sleep` ([router](#several-models-router))
+
+The admin key also works everywhere the API key does, so an operator needs only that one (type it into the
+[dashboard](#dashboard) to use its Load, Sleep and Unload buttons). A gateway that flushes the context store
+must send the admin key for that call. Without `--api-key`, the rest of the server stays open and only these
+endpoints ask for a key. Like `--api-key`, it is refused in a config file and in a preset. A request that names
+an unloaded model still loads it under the router; `--no-models-autoload` stops that.
+
+**One key is one user.** The server does not tell the holders of a key apart. Anyone with the key who knows the
+ID of a [stored Response](#openai-responses-core) can read, continue or delete it. IDs are 128 random bits, so they
+cannot be guessed, but treat them as secrets. To keep separate users apart, put a gateway that checks ownership
+in front, or have clients send `"store": false`.
+
 ### Host and Origin checks
 
 These checks run before every route, `GET /health` and the loading `503` included. They stop a web
@@ -3367,6 +3386,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--host H` | listen address | `127.0.0.1` |
 | `--port N` | listen port | `8080` |
 | `--api-key KEY` | required bearer or `x-api-key` value | unset |
+| `--admin-key KEY` | the only key the endpoints that load, unload, sleep, suspend or resume a model or flush the context store accept; see [authentication](#authentication-and-cors) | unset: they take the API key |
 | `--allowed-host NAME` | one more name the [Host check](#host-and-origin-checks) of a server without `--api-key` accepts; a host name or address without a scheme, port or wildcard; repeatable | none |
 | `--model-id ID` | override the public OpenAI model alias | artifact `metadata.name`, or architecture name |
 | `--max-context N` | logical context ceiling of each sequence | `8192` |

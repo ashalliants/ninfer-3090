@@ -31,6 +31,9 @@ struct ServeOptions {
     std::string host = "127.0.0.1";
     int port         = 8080;
     std::string api_key;                          // empty => no auth
+    // --admin-key: the only key the model lifecycle and context-store routes accept, when set
+    // (refuse_credentials in http_server.h). Empty => they need what every other route needs.
+    std::string admin_key;
     // --allowed-host NAME, repeatable: more names the Host check accepts (see make_host_policy).
     std::vector<std::string> allowed_hosts;
     std::optional<std::string> model_id_override; // unset => artifact metadata.name

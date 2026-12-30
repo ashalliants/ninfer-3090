@@ -314,6 +314,44 @@ int main() {
         }
     }
 
+    // The single-model server's key check (the router's is in test_router_server.cpp).
+    {
+        using ninfer::serve::is_admin_request;
+        using ninfer::serve::refuse_credentials;
+        const auto status = [](const ServeOptions& serve, const char* method, const char* path,
+                               const char* key) {
+            httplib::Request request;
+            request.method = method;
+            request.path   = path;
+            if (*key != '\0') { request.set_header("Authorization", std::string("Bearer ") + key); }
+            const auto refused = refuse_credentials(serve, request);
+            return refused ? refused->status : 0;
+        };
+        ServeOptions keyed;
+        keyed.api_key      = "secret";
+        ServeOptions admin = keyed;
+        admin.admin_key    = "boss";
+        for (const char* path : {"/v1/models/m/suspend", "/v1/models/m/resume",
+                                 "/v1/context-store/flush"}) {
+            failures += check(status(admin, "POST", path, "secret") == 403 &&
+                                  status(admin, "POST", path, "") == 401 &&
+                                  status(admin, "POST", path, "boss") == 0,
+                              "an admin route did not ask for the admin key");
+            failures += check(status(keyed, "POST", path, "secret") == 0 &&
+                                  status(keyed, "POST", path, "") == 401,
+                              "without an admin key an admin route did not take the API key");
+        }
+        failures += check(status(admin, "POST", "/v1/responses", "secret") == 0 &&
+                              status(admin, "POST", "/v1/responses", "boss") == 0 &&
+                              status(admin, "POST", "/v1/responses", "wrong") == 401 &&
+                              status(admin, "GET", "/health", "") == 0 &&
+                              status(ServeOptions{}, "POST", "/v1/context-store/flush", "") == 0,
+                          "the admin key changed a route it does not guard");
+        failures += check(!is_admin_request("GET", "/v1/models/m/residency") &&
+                              !is_admin_request("GET", "/models"),
+                          "a read-only route counts as an admin route");
+    }
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }
