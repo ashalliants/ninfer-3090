@@ -13,7 +13,8 @@ changed.
 ## Requirements
 
 - x86-64 Linux with glibc 2.38 or newer (the binaries are built on Ubuntu 24.04)
-- GeForce RTX 3090 (or 3090 Ti) with a recent NVIDIA driver
+- GeForce RTX 3090 (or 3090 Ti) with a recent NVIDIA driver. An RTX 4090 uses this archive too, but current releases have not been
+  tested on one
 - The CUDA 12.8 runtime libraries, **including cuBLAS** (`libcudart.so.12`, `libcublas.so.12`,
   `libcublasLt.so.12`). The cuBLAS prefill route links it, so the binaries need it even when you do
   not turn that route on. From NVIDIA's CUDA repository: `sudo apt install cuda-libraries-12-8`

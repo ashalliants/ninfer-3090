@@ -1,56 +1,46 @@
-# NInfer early RTX 4090 support
+# RTX 4090
 
-Run Qwen3.8-27B locally on a 24 GB RTX 4090 with the same ReplaySSM and MTP path used by the
-RTX 3090 release. This early build targets Ada `sm_89` natively. It prioritizes first-run
-compatibility; RTX 4090-specific tuning comes after runtime qualification.
+**Use the RTX 3090 download.** There is no separate RTX 4090 version: follow the [quick start](../README.md#quick-start) as it
+stands. Every model that fits the RTX 3090's 24 GB fits the 4090's, with the same settings.
 
-## Status
+- **Why it runs.** CUDA runs a program built for the 3090 (compute capability 8.6) on the 4090 (8.9).
+- **What a 4090 build would add: nothing yet.** Neither card has the FP8 or FP4 tensor cores the newest kernels need, so both use the same
+  kernels. The source differs only in how a few FP8 and NVFP4 weight values are unpacked.
+- **What we haven't done.** We test and tune on an RTX 3090 and a Tesla V100. No current release has been measured on a 4090,
+  and nothing is tuned for it, so the speeds in this project's tables are not 4090 speeds.
 
-- Native Windows `sm_89` server, CLI, and benchmark binaries compile and link.
-- The binaries contain native `sm_89` cubins rather than relying on PTX fallback.
-- Blackwell-only NVFP4/TMA kernels remain disabled. The proven pre-Hopper compatibility schedules
-  are retained for this first build.
-- On-device generation passed on an RTX 4090 using CUDA 12.8. Every request in the C1/C2/C4/C8
-  sweep completed exactly 1,024 output tokens.
-- This is compatibility-qualified, not Ada-optimized. Treat the numbers below as an early baseline.
+If you run one, [open an issue](https://github.com/ashalliants/ninfer-3090/issues) with what you see, good or bad.
 
-| Cohort | Total output | End-to-end | Decode | MTP acceptance | Mean TTFT | Peak VRAM |
-|---:|---:|---:|---:|---:|---:|---:|
-| C1 | 1,024 | 102.13 tok/s | 103.35 tok/s | 45.31% | 112 ms | 18,250 MiB |
-| C2 | 2,048 | 162.46 tok/s | 165.74 tok/s | 53.13% | 160 ms | 18,562 MiB |
-| C4 | 4,096 | 193.49 tok/s | 198.76 tok/s | 56.91% | 295 ms | 19,184 MiB |
-| C8 | 8,192 | 299.82 tok/s | 315.09 tok/s | 53.16% | 644 ms | 20,708 MiB |
+## Measure your card
 
-Test setup: Vast.ai RTX 4090, CUDA 12.8.93, Qwen3.8-27B INT8 artifact, INT8 KV,
-ReplaySSM/MTP3 with LM-head draft, greedy decoding, and prefix reuse disabled. C1-C4 used an 8K
-KV pool; C8 used 16K. Results include complete request-wave time and were collected on 2026-08-15.
-
-## Build
-
-```powershell
-cmake -S . -B build-sm89 -A x64 `
-  -DCMAKE_TOOLCHAIN_FILE=G:/python/custom-kernel-3090/.vcpkg-local/scripts/buildsystems/vcpkg.cmake `
-  -DCMAKE_CUDA_ARCHITECTURES=89 `
-  -DNINFER_BUILD_APPS=ON `
-  -DNINFER_BUILD_BENCHMARKS=ON
-cmake --build build-sm89 --config Release --parallel $env:NUMBER_OF_PROCESSORS
-```
-
-CUDA 12.8 or newer is required. Keep `CMAKE_CUDA_ARCHITECTURES=89`; a combined 86/89 fat binary is
-not part of this early package.
-
-## Reproduce the RTX 4090 qualification
-
-Use `tools/bench/run_qwen38_replayssm_sm89_cohort_sweep.py`. It launches separate C1, C2, C4, and C8
-server processes, sends 1,024 output tokens per request, polls peak GPU memory, and stores every
-command, response, server log, request log, and summary under a dedicated SM89 result directory.
-
-Run it on Linux with:
+From a [source checkout](building.md), with the server from the release archive and nothing else using the GPU:
 
 ```bash
-NINFER_MODEL=/workspace/qwen3_8_27b.ninfer \
-  uv run tools/bench/run_qwen38_replayssm_sm89_cohort_sweep.py
+NINFER_BENCH_SERVER=/path/to/ninfer-serve NINFER_BENCH_MODEL=/path/to/qwen3_8_27b.ninfer \
+  ./scripts/benchmark-qwen38-3090.sh
 ```
 
-The result table must report total output, end-to-end tok/s, decode tok/s, MTP acceptance, mean
-TTFT, and peak VRAM for C1/C2/C4/C8. Each request must complete exactly 1,024 output tokens.
+It serves Qwen3.8-27B to one, two, four and eight requests at once and writes the speeds under `benchmark_results/`. On Windows, set
+`SERVER` and `MODEL` at the top of `scripts\benchmark-qwen38-3090.bat` and run it.
+
+## Build for the 4090
+
+Only useful when working on the kernels:
+
+```bash
+./scripts/build.sh --arch 89 --build-dir build-sm89      # Windows: .\scripts\build.ps1 -Arch 89 -BuildDir build-sm89
+```
+
+Use a build folder of its own: a folder holds one architecture.
+
+## Early measurement (15 August 2026, v0.6)
+
+The one time this project ran on a 4090, months of speed work ago: a rented card, CUDA 12.8.93, an `sm_89` build, Qwen3.8-27B in INT8 with
+`int8` KV, MTP3 drafting and greedy output, 1,024 tokens a request. Kept as proof that it runs, not as today's speed.
+
+| Requests at once | End to end, total | Decode, total | Mean first token | Peak VRAM |
+|---:|---:|---:|---:|---:|
+| 1 | 102 tok/s | 103 tok/s | 112 ms | 18,250 MiB |
+| 2 | 162 tok/s | 166 tok/s | 160 ms | 18,562 MiB |
+| 4 | 193 tok/s | 199 tok/s | 295 ms | 19,184 MiB |
+| 8 | 300 tok/s | 315 tok/s | 644 ms | 20,708 MiB |
