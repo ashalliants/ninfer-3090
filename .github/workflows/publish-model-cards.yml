@@ -1,6 +1,10 @@
 # Push the model cards in model-cards/ to their Hugging Face repos whenever they change on master,
-# so the two never drift apart. Needs a repository secret HF_TOKEN with write access to the
-# WarlaxZ organisation; without it the job fails loudly instead of skipping.
+# so the two never drift apart. Needs a secret HF_TOKEN with write access to the WarlaxZ
+# organisation; without it the job fails loudly instead of skipping.
+#
+# HF_TOKEN belongs in the `huggingface` environment, whose deployment branches are limited to master,
+# not in the repository's secrets: a repository secret is readable by a workflow on any branch, so
+# anyone with write access could take it without a merge. To publish again, re-run the last run.
 name: Publish model cards
 
 on:
@@ -9,7 +13,9 @@ on:
     paths:
       - 'model-cards/**'
       - 'tools/sync_model_cards.py'
-  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: publish-model-cards
@@ -19,6 +25,7 @@ jobs:
   publish:
     name: Upload cards to Hugging Face
     runs-on: ubuntu-latest
+    environment: huggingface
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,7 +40,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           if [ -z "$HF_TOKEN" ]; then
-            echo "::error::The HF_TOKEN repository secret is not set (needs write access to the WarlaxZ org)"
+            echo "::error::The HF_TOKEN secret of the huggingface environment is not set (needs write access to the WarlaxZ org)"
             exit 1
           fi
           python3 tools/sync_model_cards.py --publish

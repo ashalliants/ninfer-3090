@@ -152,6 +152,10 @@ done
 echo "==> Pulling the archive back to $repo/dist"
 mkdir -p "$repo/dist"
 names="$("$root/vast-dev-ssh.sh" 'cd /root/ninfer-rel/dist && ls *linux*.tar.gz SHA256SUMS-*linux.txt' | tr -d '\r')"
+# The names come from the box and become local paths and part of a remote command: plain file names only.
+while IFS= read -r name; do
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { printf 'Refusing the file name the instance sent: %q\n' "$name" >&2; exit 1; }
+done <<< "$names"
 for name in $names; do
   "$root/vast-dev-ssh.sh" "cat /root/ninfer-rel/dist/$name" > "$repo/dist/$name"
 done

@@ -13,8 +13,12 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 $VersionFile = Join-Path $RepoRoot 'VERSION'
 if (-not (Test-Path -LiteralPath $VersionFile)) { throw "Missing $VersionFile" }
-$ReleaseTag = (Get-Content -LiteralPath $VersionFile -Raw).Trim()
+$ReleaseTag = (Get-Content -LiteralPath $VersionFile -Raw) -replace '\r?\n\z', ''
 if (-not $ReleaseTag) { throw "$VersionFile is empty" }
+# The tag names files and directories that are deleted and rewritten below, so it may hold no path.
+if ($ReleaseTag -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?\z') {
+    throw "$VersionFile is not a release tag such as 0.10.0-rtx3090: $ReleaseTag"
+}
 $ReleaseVersion = $ReleaseTag.Split('-')[0]
 $ReleaseNotes = "docs/release-notes/RELEASE_NOTES_$ReleaseVersion.md"
 # Checked before anything is deleted or built into dist, so a forgotten release-notes file costs

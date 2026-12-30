@@ -41,6 +41,9 @@ elif args[:2] == ["create", "instance"]:
     counter = os.path.join(root, "counter")
     n = int(open(counter).read()) + 1 if os.path.exists(counter) else 1001
     open(counter, "w").write(str(n))
+    onstart = open(args[args.index("--onstart") + 1]).read()
+    open(os.path.join(root, "onstart.sh"), "w").write(onstart)
+    open(os.path.join(root, "hostkeys"), "a").write(onstart.split("<<'HOSTKEY'\n")[1].split("HOSTKEY\n")[0] + "\0")
     print(json.dumps({"new_contract": n}))
 elif args[:2] == ["show", "instance"]:
     boots = os.environ.get("FAKE_BOOT", "").split(",")
@@ -72,7 +75,7 @@ def check(condition, message):
         print("FAIL:", message)
 
 
-def run(name, env=None, extra=None):
+def run(name, env=None, extra=None, locked=False):
     """Run vast-up.sh in a fresh sandbox; returns (exit code, output, calls, state file contents or None, leftovers)."""
     sandbox = tempfile.mkdtemp(prefix="vast-up-test-")
     try:
@@ -87,6 +90,9 @@ def run(name, env=None, extra=None):
             with open(path, "w") as f:
                 f.write(text)
             os.chmod(path, 0o755)
+        lock = os.path.join(state, "renting")
+        if locked:
+            os.mkdir(lock)
         key = os.path.join(sandbox, "key")
         open(key, "w").close()
         full = dict(os.environ, FAKE_ROOT=sandbox, NINFER_VAST_STATE=state, NINFER_VAST_KEY=key, TMPDIR=tmp,
@@ -98,11 +104,32 @@ def run(name, env=None, extra=None):
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         calls_path = os.path.join(sandbox, "calls.log")
         calls = open(calls_path).read().splitlines() if os.path.exists(calls_path) else []
+        check(os.path.exists(lock) == locked, "%s: the renting lock %s" % (name, "was taken from its owner" if locked else "was left behind"))
         state_path = os.path.join(state, "instance_id")
         state_text = open(state_path).read().strip() if os.path.exists(state_path) else None
+        if ids(calls, "create"):
+            check_host_key(name, sandbox, os.path.join(state, "known_hosts"))
         return done.returncode, done.stdout + done.stderr, calls, state_text, os.listdir(tmp)
     finally:
         shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def check_host_key(name, sandbox, known_hosts):
+    """The box is given the private half of the host key that ssh is told to expect, and no other box has it."""
+    onstart = os.path.join(sandbox, "onstart.sh")
+    if not os.path.exists(onstart):   # the rental itself failed
+        return
+    text = open(onstart).read()
+    key = os.path.join(sandbox, "hostkey")
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+        f.write(text.split("<<'HOSTKEY'\n")[1].split("HOSTKEY\n")[0])
+    public = subprocess.run(["ssh-keygen", "-y", "-f", key], capture_output=True, text=True).stdout.split()[:2]
+    pinned = open(known_hosts).read().split() if os.path.exists(known_hosts) else []
+    check(len(public) == 2 and pinned == ["ninfer-release"] + public,
+          "%s: pinned %r, but the box was given the key of %r" % (name, pinned, public))
+    keys = open(os.path.join(sandbox, "hostkeys")).read().split("\0")[:-1]
+    check(len(set(keys)) == len(keys), "%s: %d rentals were given %d host keys" % (name, len(keys), len(set(keys))))
+    check(text.index("killswitch.sh") < text.index("HOSTKEY"), "%s: the host key goes before the kill switch" % name)
 
 
 def ids(calls, verb):
@@ -182,6 +209,15 @@ check("Destroy FAILED" in out, "a failed destroy was not reported: %s" % out[-30
 rc, out, calls, state, tmpfiles = run("create-fails", {"FAKE_CREATE_FAIL": "1"})
 check(rc != 0 and state is None, "a failed create: rc %d, state %r" % (rc, state))
 check(tmpfiles == [], "a failed create left the on-start script behind: %r" % tmpfiles)
+
+# 12. A second run while one is renting rents nothing and leaves the first one's lock alone.
+rc, out, calls, state, _ = run("second-run", locked=True)
+check(rc != 0 and calls == [] and state is None and "Another vast-up.sh" in out, "second-run: rc %d, calls %r: %s" % (rc, calls, out[-300:]))
+
+# 13. The ssh options refuse a host that does not hold the pinned key.
+common = open(os.path.join(HERE, "vast-common.sh")).read()
+check("StrictHostKeyChecking=yes" in common and "UserKnownHostsFile=/dev/null" not in common,
+      "vast-common.sh does not check the box's host key")
 
 if FAILURES:
     print("%d failure(s)" % len(FAILURES))
