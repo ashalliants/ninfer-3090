@@ -7,15 +7,8 @@ machine: one RTX 3090 shared by many sessions at once.
 
 ## GPU lock
 
-Hold the lock for **anything that touches CUDA**: a server for its whole lifetime, benches,
-perplexity, `nsys`/`ncu`, GPU tests, Strata. Two processes on the card spoil each other's
-measurements and can run out of VRAM. Compiling, CPU-only conversions, reading logs and `cpu`-labelled
-tests don't need it.
-
-```powershell
-. tools/gpu-lock.ps1
-Invoke-WithGpuLock { ... GPU work ... }       # waits, runs, always releases, warns on VRAM spill
-```
+The rule and the commands are in `AGENTS.md`, "GPU lock". Compiling, CPU-only conversions, reading logs and
+`cpu`-labelled tests don't need the lock. On this machine:
 
 - **Take the lock and do the work in one tool call.** The lock is an open file handle, so it is gone
   when that PowerShell process exits.

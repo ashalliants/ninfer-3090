@@ -1,0 +1,27 @@
+{
+  "hooks": {
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$OS\" != Windows_NT ] || python \"$CLAUDE_PROJECT_DIR/.claude/hooks/gpu_lock_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$OS\" != Windows_NT ] || python \"$CLAUDE_PROJECT_DIR/.claude/hooks/gpu_lock_guard.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

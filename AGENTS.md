@@ -48,6 +48,22 @@ a boundary.
   string-driven execution, hidden device allocation, runtime weight repacking or placeholders for
   hypothetical targets.
 
+## GPU lock
+
+On the maintainer's Windows machine, one RTX 3090 is shared by many sessions. **Anything that touches CUDA
+holds the GPU lock**: a server for its whole lifetime, benches, perplexity, profilers and GPU tests. Without
+it you spoil other sessions' measurements and your own. Take it and do the work in one PowerShell call:
+
+```powershell
+. tools/gpu-lock.ps1
+Invoke-WithGpuLock { ... GPU work ... }                # waits, runs, always releases
+pwsh tools/run-tests.ps1 -GpuOnly -Regex '<area>'      # GPU tests: takes the lock itself
+```
+
+Pass this on when you hand GPU work to another agent. In Claude Code, `.claude/hooks/gpu_lock_guard.py` tells
+every subagent and refuses commands that start a GPU program without the lock.
+[Sharing the RTX 3090](docs/maintainer/shared-gpu.md) has the details.
+
 ## Making changes
 
 - Our own APIs, CLIs, tools, formats and docs keep no backward compatibility. When you replace

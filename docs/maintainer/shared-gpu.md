@@ -1,7 +1,7 @@
 # Sharing the RTX 3090 between sessions
 
-The maintainer's machine has one RTX 3090 and often several sessions working at once. `CLAUDE.md` has the
-rules; this page explains the lock and what to do when something looks wrong.
+The maintainer's machine has one RTX 3090 and often several sessions working at once. `AGENTS.md` and
+`CLAUDE.md` have the rules; this page explains the lock and what to do when something looks wrong.
 
 ## How the lock works
 
@@ -27,6 +27,21 @@ try { <# GPU work #> } finally { $lock.Dispose() }
   every 15 s waited hours behind faster ones.
 - For a server, keep the handle open until the server process exits, not just until it starts.
 - The lock is Windows-only. Share modes don't carry over to WSL `flock`.
+
+## The Claude Code guard
+
+`.claude/hooks/gpu_lock_guard.py` runs from `.claude/settings.json`. Explore and Plan subagents don't load
+`CLAUDE.md`, so wording alone can't reach every agent.
+
+- When a subagent starts, it adds the lock rule to that subagent's context.
+- Before a Bash or PowerShell command, it refuses one that starts a GPU program without the lock, and says how
+  to take it. It also reads a script the command names.
+- For a command that mentions a GPU program but never uses the card, set `CUDA_VISIBLE_DEVICES=-1`.
+
+It reads commands, so it can't see a program started some other way, for example through a variable or a
+script that calls another script. It works on Windows only, where the lock is, and needs `python` on `PATH`;
+if the hook itself fails, the command still runs. After changing it, run
+`python .claude/hooks/test_gpu_lock_guard.py`.
 
 ## Is the holder really working?
 

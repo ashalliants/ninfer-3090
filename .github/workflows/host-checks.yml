@@ -149,6 +149,15 @@ jobs:
       - name: Run tools/sync_model_cards.py --check
         run: python3 tools/sync_model_cards.py --check
 
+  gpu-lock-guard:
+    name: GPU lock guard reads commands correctly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The Claude Code hook that refuses GPU work without the shared lock (docs/maintainer/shared-gpu.md).
+      - name: Run .claude/hooks/test_gpu_lock_guard.py
+        run: python3 .claude/hooks/test_gpu_lock_guard.py
+
   host-tests:
     name: Host-only tests (no nvcc)
     runs-on: ubuntu-24.04
