@@ -43,7 +43,8 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
                              Tensor& key_record, Tensor& value_record, Tensor& gate_record,
                              Tensor& out, cudaStream_t stream,
-                             GdnHeadMap map = GdnHeadMap::Blocked);
+                             GdnHeadMap map = GdnHeadMap::Blocked,
+                             const Tensor& ancestor_masks = {});
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,

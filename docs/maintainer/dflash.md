@@ -269,7 +269,7 @@ target's; the only variation versus a fixed K is the numerical path of a differe
 
 ### Tree verification
 
-`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a round verifies,
+`--draft-tree auto` (the default; Muse Glimmer and Qwen3.8-27B, see below) changes what a round verifies,
 not how many columns it verifies. The selector's lattice E_i[p,c] defines a conditional law
 `log q_i(c | p) = log_softmax_c E_i[p,c]` for every predecessor rank p, not just the walked one.
 `candidate_selector_tree` grows a tree from the anchor best first: it keeps the open nodes (the
@@ -288,7 +288,8 @@ mask        1     bits of the column's ancestors and itself
 
 The target verifies all K+1 columns in one pass. Each column attends to the committed context and
 to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, one 64-bit mask per
-column, in the [128,32,2] grouped attention kernel, for BF16 and k8i4 caches). A column's RoPE position and its window
+column, in the [128,32,2] grouped attention kernel for BF16 and k8i4 caches, and in the [256,24,4]
+small-T kernel for rk4v4 ones). A column's RoPE position and its window
 are measured from its depth, so it sees exactly what it would see in a chain along its branch.
 
 `draft_tree_linearize` then follows the target's token for each column (the argmax, for a plain greedy
@@ -327,9 +328,26 @@ target most often keeps, and the rest covers where corrections land. The weight 
 `ninfer_draft_tree_test` checks the output law empirically, over whole rounds, with penalties and with masked rows beside the trees.
 
 Relaxed rows (`relaxed_threshold`) keep the walked chain, since relaxed drafting is defined on the
-walked window, and so do copy rounds. A row with a token mask (a constrained request) keeps it too: the
-host fills masks by position along a chain. The tree needs Glimmer's D128 cache geometry (BF16 or k8i4) for
-its attention route, and one device for its cache compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+walked window, and so do copy rounds. A row with a token mask (a constrained request) keeps it too: the host fills masks by
+position along a chain. The tree needs an attention route for the target's cache (Glimmer's BF16 or k8i4, the
+27B's rk4v4 at 4 to 8 columns, which is 3 to 7 drafts) and one device for its cache compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+The 27B has no route on a V100, whose verify runs in chunks or on its own tensor-core kernel.
+
+**Recurrent layers (Qwen3.8-27B).** 48 of the 27B's 64 layers are Gated DeltaNet, whose state is a running
+product over the columns, not a set of keys a mask can hide. The same ancestor masks drive them:
+
+- *Convolution* (`gdn_input_proj_conv_record`): a column's three previous inputs are its nearest ancestors',
+  then the committed history.
+- *Recurrence* (`gated_delta_net_replay_record`): a column whose parent is the column before it continues the
+  running state. Any other column rebuilds its parent's state from the round's initial one by applying its
+  ancestors' updates again. Each update is rank one (`state = alpha * state + delta * key`), and the kernel keeps
+  every column's alpha, delta and key scale in shared memory, so a rebuild reads no global memory.
+- *Commit*: nothing is written to the state during a verify. `gdn_replay_compact_tree` moves the accepted path's
+  ReplaySSM records to columns 1..A beside the cache rows, and the ordinary fold commits them as a chain's.
+
+Both are bit-identical to the chain along each column's branch; `ninfer_gated_delta_net_replay_record_test` and
+`ninfer_gdn_input_proj_conv_record_test` check that for every column of random trees. The kernels without masks are separate
+instantiations, so a chain round runs the code it always did.
 
 Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
 tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The

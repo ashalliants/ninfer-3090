@@ -498,14 +498,15 @@ void compose_record(const Tensor& x, const Tensor& conv_weight, const Tensor& co
                     const Tensor& valid_columns, const Tensor& initial_state_slots,
                     Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                     ConvGeometry geometry, WorkspaceArena& workspace, cudaStream_t stream,
-                    Project&& project) {
+                    Project&& project, const Tensor& ancestor_masks = {}) {
     auto scope         = workspace.scope();
     Tensor x_flat      = flatten_columns(x, x.ne[0], geometry);
     Tensor record_flat = flatten_columns(conv_record, conv_record.ne[0], geometry);
     Tensor z_flat      = flatten_columns(z, z.ne[0], geometry);
     project(x_flat, record_flat, z_flat);
     detail::gdn_projected_conv_record_launch(conv_record, conv_weight, conv_states, valid_columns,
-                                             initial_state_slots, query, key, value, stream);
+                                             initial_state_slots, query, key, value, stream,
+                                             ancestor_masks);
 }
 
 void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
@@ -1412,7 +1413,7 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                                 const Tensor& initial_state_slots, Tensor& conv_record,
                                 Tensor& query, Tensor& key, Tensor& value, Tensor& z,
                                 LinearPolicy policy, WorkspaceArena& workspace,
-                                cudaStream_t stream) {
+                                cudaStream_t stream, const Tensor& ancestor_masks) {
     validate_policy(policy);
     reject_scout_a4(policy);
     constexpr std::int32_t kHidden     = 5120;
@@ -1443,6 +1444,13 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
+    if (ancestor_masks.data != nullptr &&
+        (ancestor_masks.dtype != DType::I64 || !ancestor_masks.is_contiguous() ||
+         ancestor_masks.ne[0] != geometry.width || ancestor_masks.ne[1] != geometry.batch ||
+         ancestor_masks.ne[2] != 1 || ancestor_masks.ne[3] != 1)) {
+        throw std::invalid_argument("gdn_input_proj_conv_record: invalid ancestor masks");
+    }
+
     if (!ternary) { require_q4_q5_conv_admitted(geometry.width, geometry.batch); }
     compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                    query, key, value, z, geometry, workspace, stream,
@@ -1454,7 +1462,8 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
                            gdn_input_proj(x_flat, qk_weight, value_z_weight, record_flat, z_flat,
                                           stream);
                        }
-                   });
+                   },
+                   ancestor_masks);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& query_key_value_z_weight,

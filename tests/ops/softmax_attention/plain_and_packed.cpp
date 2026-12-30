@@ -110,7 +110,8 @@ static void packed_attention_oracle(const std::vector<float>& q, const std::vect
             [](int, int) { return true; },
             [&](int d, int head, int token, double value) {
                 out[index_of(begin + token, head, d)] = value;
-            });
+            },
+            oracle_worker_count());
     }
 }
 

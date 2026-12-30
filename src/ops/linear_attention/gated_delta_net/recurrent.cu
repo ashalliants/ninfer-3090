@@ -126,13 +126,14 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
     }
 }
 
-template <bool Masked, class StateT, GdnHeadMap Map>
+template <bool Masked, class StateT, GdnHeadMap Map, bool Tree = false>
 void launch_recurrent_record_typed(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    const Tensor& ssm_states, const Tensor& valid_columns,
                                    const Tensor& initial_state_slots, Tensor& key_record,
                                    Tensor& value_record, Tensor& gate_record, Tensor& out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream,
+                                   const unsigned long long* ancestor_masks = nullptr) {
     const auto heads = head_map<Map>::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
                     static_cast<unsigned>(kStateDim / kBlockDv));
@@ -157,7 +158,8 @@ void launch_recurrent_record_typed(const Tensor& q, const Tensor& k, const Tenso
         state_slot_stride,
         scale,
     };
-    recurrent_record_kernel<Masked, StateT, Map><<<grid, block, 0, stream>>>(access);
+    recurrent_record_kernel<Masked, StateT, Map, Tree><<<grid, block, 0, stream>>>(access,
+                                                                                   ancestor_masks);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -278,7 +280,26 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
                              const Tensor& beta, float scale, const Tensor& ssm_states,
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
                              Tensor& key_record, Tensor& value_record, Tensor& gate_record,
-                             Tensor& out, cudaStream_t stream, GdnHeadMap map) {
+                             Tensor& out, cudaStream_t stream, GdnHeadMap map,
+                             const Tensor& ancestor_masks) {
+    if (ancestor_masks.data != nullptr) {
+        // Instantiated for a DFlash2 round's call only: ragged rows, the blocked map.
+        if (valid_columns.data == nullptr || map != GdnHeadMap::Blocked) {
+            throw std::invalid_argument(
+                "GDN replay record: tree masks need valid columns and the blocked head map");
+        }
+        const auto* masks = static_cast<const unsigned long long*>(ancestor_masks.data);
+        if (ssm_states.dtype == DType::FP16) {
+            launch_recurrent_record_typed<true, __half, GdnHeadMap::Blocked, true>(
+                q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+                value_record, gate_record, out, stream, masks);
+        } else {
+            launch_recurrent_record_typed<true, float, GdnHeadMap::Blocked, true>(
+                q, k, v, g, beta, scale, ssm_states, valid_columns, initial_state_slots, key_record,
+                value_record, gate_record, out, stream, masks);
+        }
+        return;
+    }
     if (valid_columns.data == nullptr) {
         launch_recurrent_record_fixed<false>(q, k, v, g, beta, scale, ssm_states, valid_columns,
                                              initial_state_slots, key_record, value_record,

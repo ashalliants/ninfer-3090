@@ -32,11 +32,14 @@ void gdn_projection_snapshot(const Tensor& hidden, const GdnParameters& paramete
                              const Tensor& destination_slots, Tensor& query, Tensor& key,
                              Tensor& value, Tensor& z, WorkspaceArena& workspace,
                              cudaStream_t stream, InputBasis basis = InputBasis::Primal);
+// Whether gdn_projection_record takes a draft tree's ancestor_masks: the two-parent projections do.
+[[nodiscard]] bool gdn_projection_takes_tree(const GdnParameters& parameters) noexcept;
 void gdn_projection_record(const Tensor& hidden, const GdnParameters& parameters,
                            const GdnConfig& config, const Tensor& conv_states,
                            const Tensor& valid_columns, const Tensor& initial_slots,
                            Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
                            Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
-                           InputBasis basis = InputBasis::Primal);
+                           InputBasis basis = InputBasis::Primal,
+                           const Tensor& ancestor_masks = {});
 
 } // namespace ninfer::models::qwen3_5::execution

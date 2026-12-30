@@ -7,17 +7,21 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
 
-template <int Channels, int QueryRows, int KeyRows, int ValueRows, int StaticWidth, class Publish>
+// Tree: ancestor_masks I64 [width, B] is a draft tree's topology (CausalAttentionTree), and a
+// column's three previous inputs are its nearest ancestors' instead of the columns before it.
+template <int Channels, int QueryRows, int KeyRows, int ValueRows, int StaticWidth, bool Tree,
+          class Publish>
 __global__ void gdn_projected_conv_kernel(
     const __nv_bfloat16* __restrict__ projected, const __nv_bfloat16* __restrict__ conv_weight,
     const __nv_bfloat16* __restrict__ state_read, const std::int32_t* __restrict__ valid_columns,
     const std::int32_t* __restrict__ initial_state_slots, __nv_bfloat16* __restrict__ query,
     __nv_bfloat16* __restrict__ key, __nv_bfloat16* __restrict__ value, std::int32_t width,
-    Publish publish) {
+    const unsigned long long* __restrict__ ancestor_masks, Publish publish) {
     static_assert(Channels == QueryRows + KeyRows + ValueRows);
     const std::int32_t row = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= Channels) { return; }
@@ -32,6 +36,7 @@ __global__ void gdn_projected_conv_kernel(
     float s0       = __bfloat162float(state_read[initial_base + row]);
     float s1       = __bfloat162float(state_read[initial_base + Channels + row]);
     float s2       = __bfloat162float(state_read[initial_base + 2LL * Channels + row]);
+    const float h0 = s0, h1 = s1, h2 = s2;
     const float w0 = __bfloat162float(conv_weight[row]);
     const float w1 = __bfloat162float(conv_weight[Channels + row]);
     const float w2 = __bfloat162float(conv_weight[2LL * Channels + row]);
@@ -48,6 +53,24 @@ __global__ void gdn_projected_conv_kernel(
                 value[column * ValueRows + row - QueryRows - KeyRows] = __float2bfloat16_rn(0.0F);
             }
             continue;
+        }
+
+        if constexpr (Tree) {
+            unsigned long long ancestors = ancestor_masks[column] & ((1ULL << token) - 1ULL);
+            if (token > 0 && ((ancestors >> (token - 1)) & 1ULL) == 0) {
+                // The parent is not the previous column: walk the last three ancestors into the
+                // history, oldest first.
+                s0 = h0;
+                s1 = h1;
+                s2 = h2;
+                while (__popcll(ancestors) > 3) { ancestors &= ancestors - 1ULL; }
+                for (; ancestors != 0; ancestors &= ancestors - 1ULL) {
+                    const int earlier = __ffsll(static_cast<long long>(ancestors)) - 1;
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = __bfloat162float(projected[(column - token + earlier) * Channels + row]);
+                }
+            }
         }
 
         const float p              = __bfloat162float(projected[column * Channels + row]);
@@ -73,14 +96,15 @@ __global__ void gdn_projected_conv_kernel(
 template <int Channels, int QueryRows, int KeyRows, int ValueRows, class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& state_read,
             const Tensor& valid_columns, const Tensor& initial_state_slots, Tensor& query,
-            Tensor& key, Tensor& value, Publish publish, cudaStream_t stream) {
+            Tensor& key, Tensor& value, Publish publish, cudaStream_t stream,
+            const Tensor& ancestor_masks) {
     constexpr int kDefaultThreads = 256;
     const std::int32_t width      = projected.ne[1];
     const std::int32_t batch      = projected.ne[2];
     if constexpr (Channels == 10240) {
-        if (width == 4 && batch == 1) {
+        if (width == 4 && batch == 1 && ancestor_masks.data == nullptr) {
             constexpr int kT4Threads = 64;
-            gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4>
+            gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 4, false>
                 <<<(Channels + kT4Threads - 1) / kT4Threads, kT4Threads, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(projected.data),
                     static_cast<const __nv_bfloat16*>(conv_weight.data),
@@ -90,40 +114,57 @@ void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& st
                         : static_cast<const std::int32_t*>(valid_columns.data),
                     static_cast<const std::int32_t*>(initial_state_slots.data),
                     static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-                    static_cast<__nv_bfloat16*>(value.data), width, publish);
+                    static_cast<__nv_bfloat16*>(value.data), width, nullptr, publish);
             CUDA_CHECK(cudaGetLastError());
             return;
         }
     }
     const dim3 grid((Channels + kDefaultThreads - 1) / kDefaultThreads,
                     static_cast<unsigned>(batch));
-    gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0>
-        <<<grid, kDefaultThreads, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(projected.data),
-            static_cast<const __nv_bfloat16*>(conv_weight.data),
-            static_cast<const __nv_bfloat16*>(state_read.data),
-            valid_columns.data == nullptr ? nullptr
-                                          : static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<const std::int32_t*>(initial_state_slots.data),
-            static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), width, publish);
-    CUDA_CHECK(cudaGetLastError());
+    const auto launch_width = [&]<bool Tree>() {
+        gdn_projected_conv_kernel<Channels, QueryRows, KeyRows, ValueRows, 0, Tree>
+            <<<grid, kDefaultThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(projected.data),
+                static_cast<const __nv_bfloat16*>(conv_weight.data),
+                static_cast<const __nv_bfloat16*>(state_read.data),
+                valid_columns.data == nullptr
+                    ? nullptr
+                    : static_cast<const std::int32_t*>(valid_columns.data),
+                static_cast<const std::int32_t*>(initial_state_slots.data),
+                static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+                static_cast<__nv_bfloat16*>(value.data), width,
+                static_cast<const unsigned long long*>(ancestor_masks.data), publish);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (ancestor_masks.data == nullptr) {
+        launch_width.template operator()<false>();
+        return;
+    }
+    // Instantiated for the 27B's record call only.
+    if constexpr (Channels == 10240 && std::is_same_v<Publish, NoHistoryPublish>) {
+        launch_width.template operator()<true>();
+    } else {
+        throw std::invalid_argument("GDN projected-conv: tree masks need the 10240-channel record");
+    }
 }
 
 template <class Publish>
 void dispatch(const Tensor& projected, const Tensor& conv_weight, const Tensor& state_read,
               const Tensor& valid_columns, const Tensor& initial_state_slots, Tensor& query,
-              Tensor& key, Tensor& value, Publish publish, cudaStream_t stream) {
+              Tensor& key, Tensor& value, Publish publish, cudaStream_t stream,
+              const Tensor& ancestor_masks = {}) {
     if (projected.ne[0] == 10240 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
         value.ne[0] == 6144) {
         launch<10240, 2048, 2048, 6144>(projected, conv_weight, state_read, valid_columns,
-                                        initial_state_slots, query, key, value, publish, stream);
+                                        initial_state_slots, query, key, value, publish, stream,
+                                        ancestor_masks);
         return;
     }
     if (projected.ne[0] == 8192 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
         value.ne[0] == 4096) {
         launch<8192, 2048, 2048, 4096>(projected, conv_weight, state_read, valid_columns,
-                                       initial_state_slots, query, key, value, publish, stream);
+                                       initial_state_slots, query, key, value, publish, stream,
+                                       ancestor_masks);
         return;
     }
     throw std::invalid_argument("GDN projected-conv received an unregistered geometry");
@@ -147,9 +188,10 @@ void gdn_projected_conv_snapshot_launch(const Tensor& projected, const Tensor& c
 void gdn_projected_conv_record_launch(const Tensor& conv_record, const Tensor& conv_weight,
                                       const Tensor& conv_states, const Tensor& valid_columns,
                                       const Tensor& initial_state_slots, Tensor& query, Tensor& key,
-                                      Tensor& value, cudaStream_t stream) {
+                                      Tensor& value, cudaStream_t stream,
+                                      const Tensor& ancestor_masks) {
     dispatch(conv_record, conv_weight, conv_states, valid_columns, initial_state_slots, query, key,
-             value, NoHistoryPublish{}, stream);
+             value, NoHistoryPublish{}, stream, ancestor_masks);
 }
 
 } // namespace ninfer::ops::detail
