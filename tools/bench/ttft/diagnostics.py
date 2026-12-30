@@ -13,8 +13,8 @@ from typing import Any, Sequence
 # src/serve/request_log.h. Every field read here is present from version 23 (24 for the Replay
 # boundary counters) and later versions only add fields, so extend the range when the producer's
 # version moves and nothing this reader uses changed.
-REQUEST_LOG_SCHEMAS = tuple(range(23, 33))
-REQUEST_LOG_SCHEMAS_WITH_RUNTIME_COUNTERS = tuple(range(24, 33))
+REQUEST_LOG_SCHEMAS = tuple(range(23, 34))
+REQUEST_LOG_SCHEMAS_WITH_RUNTIME_COUNTERS = tuple(range(24, 34))
 
 SCHEDULING_FIELDS = (
     "preemptions", "snapshot_restores", "replay_restores", "replayed_tokens",

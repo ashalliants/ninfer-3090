@@ -47,6 +47,16 @@ void write_dashboard_page(httplib::Response& response);
 [[nodiscard]] bool matches_bearer_credential(std::string_view authorization,
                                              std::string_view api_key) noexcept;
 
+// The routes that change what the server holds rather than ask it to generate: loading, unloading,
+// sleeping, suspending and resuming a model, and flushing the context store. --admin-key guards them.
+[[nodiscard]] bool is_admin_request(std::string_view method, std::string_view path) noexcept;
+
+// The key check of every route, shared by the single-model server and the router: nullopt when the
+// request may go on. --admin-key is accepted wherever --api-key is, and when it is set the admin
+// routes accept nothing else. Without --admin-key they need what every other route needs.
+[[nodiscard]] std::optional<ApiError> refuse_credentials(const ServeOptions& options,
+                                                         const httplib::Request& request);
+
 // POST /v1/context-store/flush: the budget a body asks for (empty: the default 600 s); nullopt for
 // anything but a JSON object with at most an integer "budget_seconds" from 1 to 3600.
 [[nodiscard]] std::optional<std::chrono::seconds>

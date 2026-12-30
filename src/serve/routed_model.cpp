@@ -9,6 +9,7 @@ ServeOptions routed_model_options(ServeOptions model, const std::string& id) {
     model.host = "127.0.0.1";
     model.port = 0;
     model.api_key.clear();
+    model.admin_key.clear();
     // Keyless on loopback, so its Origin check is what keeps a browser page out; --cors (passed on
     // to every model with the other options) would switch that check off and allow any origin.
     model.enable_cors = false;

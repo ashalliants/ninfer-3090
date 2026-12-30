@@ -103,6 +103,18 @@ int config_refuses_api_key() {
                           message.find("\"api-key\"") != std::string::npos &&
                           message.find("sk-secret") == std::string::npos,
                       "config: an api-key in the file was not refused naming file and key");
+    // --admin-key: read, redacted, and refused when it would protect nothing.
+    const ServeOptions admin =
+        parse({"ninfer-serve", "model.ninfer", "--api-key", "sk-cli", "--admin-key", "sk-admin"});
+    failures += check(admin.admin_key == "sk-admin", "--admin-key was not read");
+    for (const auto* argv : {&admin.startup_argv, &admin.effective_argv}) {
+        failures += check(std::find(argv->begin(), argv->end(), "sk-admin") == argv->end(),
+                          "the admin key was not redacted from the logged arguments");
+    }
+    failures += check(!refusal({"ninfer-serve", "model.ninfer", "--admin-key", ""}).empty() &&
+                          !refusal({"ninfer-serve", "model.ninfer", "--api-key", "same",
+                                    "--admin-key", "same"}).empty(),
+                      "an empty admin key, or one equal to the API key, was accepted");
     // The key stays a command-line option beside a file, and stays redacted.
     const std::string port = config_file("port.json", R"({"port": 9000})");
     const ServeOptions keyed =

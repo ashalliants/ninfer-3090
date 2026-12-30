@@ -69,9 +69,9 @@ ConfigWords read_serve_config(const std::filesystem::path& path) {
         }
         // The key is a secret: it belongs on the command line (or a launcher's environment), never
         // in a file that is copied, shared and checked in. The value is never repeated.
-        if (key == "api-key") {
-            throw refuse(path, "\"api-key\" cannot be set in a config file; pass --api-key on the "
-                               "command line");
+        if (key == "api-key" || key == "admin-key") {
+            throw refuse(path, "\"" + key + "\" cannot be set in a config file; pass --" + key +
+                                   " on the command line");
         }
         if (key == "config") { throw refuse(path, "\"config\" cannot name another config file"); }
         const std::string flag = "--" + key;

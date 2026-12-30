@@ -25,13 +25,14 @@ std::string chat_identifier(std::string_view prefix) {
     return std::string(prefix) + buffer.data();
 }
 
+// Every client of a server shares its key, so a stored Response's ID is all that keeps one client
+// from reading or deleting another's. All 128 bits come from the system's random source: a
+// generator seeded with one 32-bit word would let a client work out the others from its own.
 std::string responses_identifier(std::string_view prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
-    std::uniform_int_distribution<std::uint64_t> distribution;
+    static thread_local std::random_device random;
     std::array<char, 48> buffer{};
-    std::snprintf(buffer.data(), buffer.size(), "%016llx%016llx",
-                  static_cast<unsigned long long>(distribution(random)),
-                  static_cast<unsigned long long>(distribution(random)));
+    std::snprintf(buffer.data(), buffer.size(), "%08x%08x%08x%08x", random(), random(), random(),
+                  random());
     return std::string(prefix) + "_" + buffer.data();
 }
 

@@ -544,11 +544,13 @@ void routed_models_leave_access_to_the_router() {
     started.host        = "0.0.0.0";
     started.port        = 9000;
     started.api_key     = "secret";
+    started.admin_key   = "boss";
     started.enable_cors = true;
     started.allowed_hosts.push_back("gpubox.lan");
     started.max_context      = 4096;
     const ServeOptions inner = routed_model_options(started, "small");
     expect(inner.host == "127.0.0.1" && inner.port == 0 && inner.api_key.empty() &&
+               inner.admin_key.empty() &&
                !inner.enable_cors && inner.allowed_hosts.empty() &&
                inner.model_id_override == std::optional<std::string>("small") &&
                inner.max_context == 4096,

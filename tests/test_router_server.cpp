@@ -209,7 +209,8 @@ struct Rig {
     // it, as the fallback.
     Rig(const std::vector<ModelSpec>& specs, std::string api_key = {}, bool cors = false,
         const std::function<void(const std::string&, Upstream&)>& customize = {},
-        std::uint32_t models_max = 2, std::size_t store_records = kDefaultResponseStoreRecords) {
+        std::uint32_t models_max = 2, std::size_t store_records = kDefaultResponseStoreRecords,
+        std::string admin_key = {}) {
         std::vector<ModelDefinition> definitions;
         std::map<std::string, bool> suspendable;
         for (const ModelSpec& spec : specs) {
@@ -242,6 +243,7 @@ struct Rig {
         options.host        = "127.0.0.1";
         options.port        = free_port();
         options.api_key     = std::move(api_key);
+        options.admin_key   = std::move(admin_key);
         options.enable_cors = cors;
         port                = options.port;
         router = std::make_unique<RouterServer>(options, *registry, ports, nullptr);
@@ -351,6 +353,56 @@ Json upstream_body(const Rig& rig, const std::string& id) {
 }
 
 const std::vector<Rig::ModelSpec> kTwoModels{{.id = "a", .aliases = {"alpha"}}, {.id = "b"}};
+
+// --admin-key: the API key every client holds opens inference but not the routes that change what
+// the server holds, the relayed context-store flush included.
+void admin_key_handling() {
+    const std::vector<Rig::ModelSpec> models{{.id = "a", .suspendable = true}, {.id = "b"}};
+    const std::vector<std::pair<std::string, std::string>> admin_routes{
+        {"/models/load", R"({"model":"a"})"},
+        {"/models/sleep", R"({"model":"a"})"},
+        {"/v1/models/a/resume", ""},
+        {"/v1/models/a/suspend", ""},
+        {"/v1/models/a%2Fb/suspend", ""},
+        {"/v1/context-store/flush", R"({"model":"a"})"},
+        {"/models/unload", R"({"model":"a"})"}};
+    const httplib::Headers client{{"Authorization", "Bearer secret"}};
+    const httplib::Headers admin{{"Authorization", "Bearer boss"}};
+    {
+        Rig rig(models, "secret", false, {}, 2, kDefaultResponseStoreRecords, "boss");
+        for (const auto& [path, body] : admin_routes) {
+            const Reply refused = post(rig, path, body, client);
+            expect(refused.status == 403 && refused.error_code() == "admin_key_required",
+                   "the API key does not open " + path);
+            expect(post(rig, path, body).status == 401, "no key does not open " + path);
+        }
+        expect(rig.state("a") == ModelState::Unloaded && rig.up("a").count() == 0,
+               "a refused admin request touches no model");
+        expect(post(rig, "/v1/chat/completions", R"({"model":"a"})", client).status == 200 &&
+                   get(rig, "/models", client).status == 200,
+               "the API key still opens inference and the model list");
+        expect(post(rig, "/v1/chat/completions", R"({"model":"a"})", admin).status == 200,
+               "the admin key opens inference too");
+        for (const auto& [path, body] : admin_routes) {
+            const int status = post(rig, path, body, admin).status;
+            expect(status != 401 && status != 403, "the admin key opens " + path);
+        }
+        expect(post(rig, "/models/load", R"({"model":"a"})", {{"x-api-key", "boss"}}).status == 200,
+               "the admin key is accepted as x-api-key");
+    }
+    {
+        Rig rig(models, {}, false, {}, 2, kDefaultResponseStoreRecords, "boss");
+        expect(post(rig, "/v1/chat/completions", R"({"model":"a"})").status == 200,
+               "without --api-key inference stays open");
+        expect(post(rig, "/models/unload", R"({"model":"a"})").error_code() == "admin_key_required",
+               "without --api-key the admin routes still need the admin key");
+    }
+    {
+        Rig rig(models, "secret");
+        expect(post(rig, "/models/load", R"({"model":"a"})", client).status == 200,
+               "without --admin-key the API key opens the admin routes, as before");
+    }
+}
 
 void api_key_handling() {
     Rig rig(kTwoModels, "secret");
@@ -1473,6 +1525,7 @@ void owner_map_keeps_each_models_quota() {
 int main() {
     try {
         api_key_handling();
+        admin_key_handling();
         cors_headers();
         selector_precedence();
         alias_fields_are_added();

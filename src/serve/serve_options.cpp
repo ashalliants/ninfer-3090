@@ -224,7 +224,7 @@ std::string serve_usage_text(const char* argv0) {
            "[options passed to every model]    (router mode: several models, no artifact path)\n"
            "   or: " +
            argv0 +
-           " <model.ninfer> [--profile auto|tuned|none] [--print-settings] [--config FILE] [--prefer OPTION[=VALUE]]... [--host H] [--port N] [--api-key KEY] "
+           " <model.ninfer> [--profile auto|tuned|none] [--print-settings] [--config FILE] [--prefer OPTION[=VALUE]]... [--host H] [--port N] [--api-key KEY] [--admin-key KEY] "
            "[--allowed-host NAME]... "
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--fit-context MIN] "
            "[--max-concurrency N] "
@@ -297,7 +297,10 @@ std::string serve_usage_text(const char* argv0) {
            "(\"max-context\": 65536, \"vision\": true; an array repeats a repeatable flag); the "
            "command line wins over the file, except that a repeatable flag (--graft, --lora, "
            "--allowed-host, --context-store-peer, --prefer) keeps the file's entries and adds the command line's. Not "
-           "--api-key\n"
+           "--api-key or --admin-key\n"
+           "       --admin-key is a second key for the endpoints that load, unload, sleep, suspend "
+           "or resume a model or flush the context store; with it set, --api-key no longer opens "
+           "them. It works everywhere --api-key does\n"
            "       --default-max-tokens fixes the output budget of requests that omit a limit; "
            "unset, such a request may run to the end of its context\n"
            "       --max-output-tokens caps the output budget of every request, including ones "
@@ -725,7 +728,9 @@ std::vector<std::string> redacted(const std::vector<std::string>& words) {
     std::vector<std::string> out;
     out.reserve(words.size());
     for (const std::string& word : words) {
-        out.push_back(!out.empty() && out.back() == "--api-key" ? "<redacted>" : word);
+        const bool secret =
+            !out.empty() && (out.back() == "--api-key" || out.back() == "--admin-key");
+        out.push_back(secret ? "<redacted>" : word);
     }
     return out;
 }
@@ -973,6 +978,12 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.port = parse_nonnegative_int(require_value("--port"), "port");
         } else if (arg == "--api-key") {
             options.api_key = require_value("--api-key");
+        } else if (arg == "--admin-key") {
+            options.admin_key = require_value("--admin-key");
+            // An empty one (an unset variable in a launcher) would leave the admin routes open.
+            if (options.admin_key.empty()) {
+                throw std::invalid_argument("--admin-key must not be empty");
+            }
         } else if (arg == "--allowed-host") {
             const std::string_view name = require_value("--allowed-host");
             // Only what the Host check can match: the port is not compared, and a scheme, path,
@@ -2216,6 +2227,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.profile_notice = std::move(notice);
     options.tuned_settings = std::move(tuned);
     options.unused_preferences = std::move(unused);
+    if (!options.admin_key.empty() && options.admin_key == options.api_key) {
+        throw std::invalid_argument("--admin-key must differ from --api-key: every client holds "
+                                    "the API key");
+    }
     options.startup_argv   = redacted(raw);
     options.effective_argv = redacted(words);
     if (config) {
@@ -2246,7 +2261,7 @@ std::string settings_json(const ServeOptions& options) {
         const bool drops_setting = option.rfind("no-", 0) == 0 &&
                                    droppable_setting(std::string_view(option).substr(3)) &&
                                    option != "no-prefill-cublas"; // an option of its own
-        if (option == "api-key" || option == "profile" || option == "print-settings" || drops_setting) { continue; }
+        if (option == "api-key" || option == "admin-key" || option == "profile" || option == "print-settings" || drops_setting) { continue; }
         if (repeatable_serve_option(option)) {
             out[option].push_back(value);
             continue;

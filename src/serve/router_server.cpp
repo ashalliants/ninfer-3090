@@ -62,7 +62,8 @@ void write_registry_error(const httplib::Request& req, httplib::Response& res,
 }
 
 // Discovery is reachable with the public key (or none), so a credential the model was started with
-// must not appear in it: `--api-key VALUE` and `--api-key=VALUE`, from the command line or a preset.
+// must not appear in it: `--api-key VALUE` and `--api-key=VALUE` (and `--admin-key`), from the command
+// line or a preset.
 std::vector<std::string> redact_credentials(const std::vector<std::string>& arguments) {
     std::vector<std::string> out;
     out.reserve(arguments.size());
@@ -71,11 +72,13 @@ std::vector<std::string> redact_credentials(const std::vector<std::string>& argu
         if (redact_next) {
             out.emplace_back("<redacted>");
             redact_next = false;
-        } else if (argument == "--api-key") {
+        } else if (argument == "--api-key" || argument == "--admin-key") {
             out.push_back(argument);
             redact_next = true;
         } else if (argument.rfind("--api-key=", 0) == 0) {
             out.emplace_back("--api-key=<redacted>");
+        } else if (argument.rfind("--admin-key=", 0) == 0) {
+            out.emplace_back("--admin-key=<redacted>");
         } else {
             out.push_back(argument);
         }
@@ -491,17 +494,10 @@ void RouterServer::register_routes() {
         if (reject_untrusted_request(host_policy_, options_, req, res)) {
             return httplib::Server::HandlerResponse::Handled;
         }
-        // The dashboard page holds no data; the requests its script makes carry the key.
-        if (options_.api_key.empty() || req.path == "/health" || req.method == "OPTIONS" ||
-            is_dashboard_request(req.method, req.path)) {
-            return httplib::Server::HandlerResponse::Unhandled;
-        }
-        const bool bearer_ok =
-            matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key);
-        const bool x_api_key_ok =
-            constant_time_equal(req.get_header_value("x-api-key"), options_.api_key);
-        if (!bearer_ok && !x_api_key_ok) {
-            write_error(req, res, 401, "invalid_api_key", "missing or invalid API key");
+        // Here, not in the models: they run keyless on loopback, so a relayed admin route (the
+        // context-store flush) is checked before it is forwarded.
+        if (const auto refused = refuse_credentials(options_, req)) {
+            write_error(req, res, refused->status, refused->code, refused->message);
             return httplib::Server::HandlerResponse::Handled;
         }
         return httplib::Server::HandlerResponse::Unhandled;

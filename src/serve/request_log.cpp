@@ -807,6 +807,7 @@ std::string format_server_start_json(
              {"port", options.port},
              {"public_model_id", public_model_id},
              {"api_key_configured", !options.api_key.empty()},
+             {"admin_key_configured", !options.admin_key.empty()},
              {"cors_enabled", options.enable_cors},
              {"max_request_bytes", options.max_request_bytes},
              {"media_cache_bytes", options.media_cache_bytes},
