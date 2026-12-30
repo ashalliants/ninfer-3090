@@ -21,6 +21,34 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Muse Glimmer 1.5: an INT8 attention kernel for k8i4 prompts (RTX 3090, 2026-12-30)
+
+With the `k8i4` cache, prompt chunks wider than 256 tokens expanded the keys and values to 16-bit floats and ran the BF16
+attention kernel. They now run a kernel written for this cache, by [dnllln](https://github.com/dnllln) in
+[#886](https://github.com/ashalliants/ninfer-3090/pull/886): it multiplies INT8 queries by the cache's INT8 keys, unpacks the
+INT4 values in registers, and undoes their rotation on the output. Narrower calls, decode and draft trees are unchanged.
+
+Setup as in the entry below, whose build is "before". No thermal slowdown sampled in these runs.
+
+| Prompt, tok/s | Before | After |
+|---|---:|---:|
+| 4,453 tokens, no drafting | 2,818 | **2,900** (+2.9%) |
+| 16,399 tokens, no drafting | 2,854 | **3,015** (+5.7%) |
+| 4,103 tokens, DFlash2 | 3,005 | **3,094** (+3.0%) |
+| 15,074 tokens, DFlash2 | 2,828 | **2,982** (+5.4%) |
+| 79,125 tokens, DFlash2 | 2,036 | **2,428** (+19.3%) |
+
+**Quality is level.** The kernel rounds queries to INT8, which the old route did not. Both columns are the `k8i4` cache,
+compared with the exact BF16 cache on four texts from this repository:
+
+| | Before | After |
+|---|---:|---:|
+| KLD, mean (4 chunks of 4,096 tokens, 8,188 scored, decode window 8) | 0.00621 | 0.00595 |
+| KLD, median | 0.00067 | 0.00065 |
+| KLD, 99th percentile | 0.069 | 0.075 |
+| Same top choice | 97.44% | 97.34% |
+| Perplexity over the same texts, 17,527 tokens at 8,192 context (BF16: 3.3676) | 3.3769 | 3.3757 |
+
 ## Muse Glimmer 1.5: faster prompts and more context from the Q4_K prefill route (RTX 3090, 2026-12-30)
 
 Three changes to the cuBLAS int8 prefill route, two of them by [dnllln](https://github.com/dnllln) in
@@ -2879,7 +2907,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](../tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](../tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **262,144** plain, **157,696** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.81k tok/s** at 4.5K and 2.87k at 16K (3.02k at 4.1K and 2.83k at 15K with DFlash2; `k8i4` KV), cuBLAS int8 with rotated weights and activations | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **262,144** plain, **157,696** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.90k tok/s** at 4.5K and 3.02k at 16K (3.09k at 4.1K, 2.98k at 15K and 2.43k at 79K with DFlash2; `k8i4` KV), cuBLAS int8 with rotated weights and activations | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,

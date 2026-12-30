@@ -98,7 +98,7 @@ BF16 cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back to the exact ca
 |---|---:|---:|
 | Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **162.5 tok/s** (32% of drafts accepted, 4.16 tokens a round) |
 | Code: an ISO 8601 parser with tests, 1,536 tokens | | **253.1 tok/s** (252.5 in a second pass) |
-| Prefill, served (`k8i4` KV, native Windows, 2026-12-30) | 2.81k tok/s at 4.5K tokens, **2.87k** at 16K | **3.02k** at 4.1K, 2.83k at 15K |
+| Prefill, served (`k8i4` KV, native Windows, 2026-12-30) | 2.90k tok/s at 4.5K tokens, **3.02k** at 16K | **3.09k** at 4.1K, 2.98k at 15K, 2.43k at 79K |
 | Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | 262,144 tokens | 157,696 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
