@@ -13,7 +13,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 $VersionFile = Join-Path $RepoRoot 'VERSION'
 if (-not (Test-Path -LiteralPath $VersionFile)) { throw "Missing $VersionFile" }
-$ReleaseTag = (Get-Content -LiteralPath $VersionFile -Raw).Trim()
+$ReleaseTag = (Get-Content -LiteralPath $VersionFile -Raw) -replace '[\r\n]+\z', ''
 if (-not $ReleaseTag) { throw "$VersionFile is empty" }
 # The tag names files and directories that are deleted and rewritten below, so it may hold no path.
 if ($ReleaseTag -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?\z') {
