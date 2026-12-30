@@ -344,6 +344,7 @@ public:
 
 std::string prepare_json_schema(std::string_view source) {
     Schema schema;
+    if (json_too_deep(source)) fail(Kind::InvalidJsonSchema, {}, "schema is nested too deeply");
     try {
         auto parsed = parse_json_numbers(source);
         if (const auto pointer = inexact_schema_number(parsed))

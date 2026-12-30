@@ -2,6 +2,7 @@
 #include "json_number.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <utility>
 
 namespace ninfer::text {
@@ -166,6 +167,7 @@ std::optional<std::string> find(const Json& node, const std::string& path,
 } // namespace
 
 ParsedJsonNumbers parse_json_numbers(std::string_view source) {
+    if (json_too_deep(source)) throw std::invalid_argument("JSON is nested too deeply");
     ParsedJsonNumbers parsed;
     NumberSax sax(parsed);
     Json::sax_parse(source, &sax);

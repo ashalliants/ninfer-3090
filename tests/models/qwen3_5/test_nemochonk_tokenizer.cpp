@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -125,6 +126,14 @@ void the_tekken_shape_loads_and_splits() {
     expect(t.encode("1234") == std::vector<int>({d1, t23, d4}), "four digits split 1|234 (and 234 merges 23 first)");
     expect(t.encode("12345") == std::vector<int>({t12, t345}), "five digits split 12|345");
     expect(t.encode("123456") == std::vector<int>({t123, t45, d6}), "six digits split 123|456");
+    // Each run is counted afresh, however many come before it, and a long run takes time in line with its length.
+    expect(t.encode("1234x12345") == std::vector<int>({d1, t23, d4, id_of(t, "x"), t12, t345}),
+           "a second run splits by its own length");
+    const std::string long_run(400000, '1');
+    const auto started = std::chrono::steady_clock::now();
+    expect(t.encode(long_run).size() >= long_run.size() / 3, "a long run of digits is encoded");
+    expect(std::chrono::steady_clock::now() - started < std::chrono::seconds(20),
+           "a long run of digits does not take quadratic time");
     const auto led = t.encode("x12345");
     expect(led.size() == 3 && led[1] == t12 && led[2] == t345, "a letter ends before the digit run");
     // No contraction suffix: "don't" is "don" + "'t" (the apostrophe starts a new word), unlike Inkling-2.

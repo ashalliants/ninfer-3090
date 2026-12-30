@@ -1,6 +1,7 @@
 #include "runtime/engine/compaction/summary_strategy.h"
 
 #include "runtime/engine/compaction/vcc_projector.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -39,7 +40,7 @@ constexpr ToolRename kToolRenames[] = {
 };
 
 std::string rename_key(const std::string& arguments, std::string_view from, std::string_view to) {
-    if (from.empty()) { return arguments; }
+    if (from.empty() || text::json_too_deep(arguments)) { return arguments; }
     nlohmann::ordered_json parsed = nlohmann::ordered_json::parse(arguments, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains(from) ||
         parsed.contains(to)) {

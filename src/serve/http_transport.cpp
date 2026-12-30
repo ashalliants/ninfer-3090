@@ -30,6 +30,7 @@ void set_socket_option(socket_t socket, int level, int option, const T& value) n
 
 RequestJson parse_json_body(const httplib::Request& request) {
     text::ParsedJsonNumbers parsed;
+    if (text::json_too_deep(request.body)) { bad_request("request body is nested too deeply"); }
     try {
         parsed = text::parse_json_numbers(request.body);
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }

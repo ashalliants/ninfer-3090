@@ -2,6 +2,7 @@
 #include "product/constraint_observation.h"
 
 #include "serve/generation_service.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -46,6 +47,9 @@ std::vector<ToolCall> materialize_tool_calls(const GenerationOutcome& outcome) {
 }
 
 OrderedJson parse_tool_input(const ToolCall& call) {
+    if (text::json_too_deep(call.arguments_json)) {
+        throw std::runtime_error("the model's tool input is nested too deeply");
+    }
     OrderedJson input = OrderedJson::parse(call.arguments_json, nullptr, false);
     if (input.is_discarded() || !input.is_object()) {
         throw std::logic_error("Engine produced non-object Anthropic tool input");

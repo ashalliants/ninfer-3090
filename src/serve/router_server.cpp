@@ -5,6 +5,7 @@
 #include "serve/http_transport.h"
 #include "product/version/version.h"
 #include "serve/openai_common.h"
+#include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
 
@@ -135,6 +136,8 @@ std::string requested_model(const httplib::Request& req, std::optional<Json>& bo
     // Whatever Content-Type the client sent: the model parses its JSON body without looking at the
     // header (parse_json_body), so a body it would accept is also read here, for the selector, the
     // rewrite and the Responses routing alike.
+    // One nested too deeply is refused here: no model accepts it, and it cannot be read for the selector.
+    if (text::json_too_deep(req.body)) { throw EmptySelector("request body is nested too deeply"); }
     if (!req.body.empty()) {
         try {
             Json parsed = Json::parse(req.body);

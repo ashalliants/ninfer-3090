@@ -175,6 +175,33 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// What FFmpeg itself refuses to allocate a frame for. A codec pads its frames to whole blocks, so this leaves room
+// above the limit; the frame's own size is checked against the limit exactly.
+std::int64_t codec_pixel_limit(std::uint64_t max_decoded_pixels) {
+    constexpr std::uint64_t kMaximum = std::numeric_limits<int>::max(); // FFmpeg's default
+    constexpr std::uint64_t kPadding = 1ULL << 20U;
+    if (max_decoded_pixels > kMaximum / 2) { return kMaximum; }
+    return static_cast<std::int64_t>(std::min(kMaximum, max_decoded_pixels + max_decoded_pixels / 4 + kPadding));
+}
+
+// One option dictionary for each stream, as avformat_find_stream_info takes them.
+class StreamOptions {
+public:
+    StreamOptions(unsigned int streams, std::int64_t max_pixels) : options_(streams) {
+        for (AVDictionary*& option : options_) { av_dict_set_int(&option, "max_pixels", max_pixels, 0); }
+    }
+    ~StreamOptions() {
+        for (AVDictionary*& option : options_) { av_dict_free(&option); }
+    }
+    StreamOptions(const StreamOptions&)            = delete;
+    StreamOptions& operator=(const StreamOptions&) = delete;
+
+    [[nodiscard]] AVDictionary** data() noexcept { return options_.empty() ? nullptr : options_.data(); }
+
+private:
+    std::vector<AVDictionary*> options_;
+};
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels)
@@ -197,16 +224,31 @@ public:
             int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
             format_              = raw;
             if (rc < 0) { throw_invalid_media("failed to open media: " + av_error(rc)); }
-            if ((rc = avformat_find_stream_info(format_, nullptr)) < 0) {
+            // Inspecting a stream may decode a frame of it, so the limit goes to that decoder too.
+            StreamOptions options(format_->nb_streams, codec_pixel_limit(max_decoded_pixels));
+            if ((rc = avformat_find_stream_info(format_, options.data())) < 0) {
                 throw_invalid_media("failed to inspect media: " + av_error(rc));
             }
             stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
             if (stream_index_ < 0) { throw_invalid_media("media has no decodable video stream"); }
             stream_              = format_->streams[stream_index_];
+            if (stream_->codecpar->width > 0 && stream_->codecpar->height > 0 &&
+                static_cast<std::uint64_t>(stream_->codecpar->width) *
+                        static_cast<std::uint64_t>(stream_->codecpar->height) >
+                    max_decoded_pixels) {
+                throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+            }
             const AVCodec* codec = avcodec_find_decoder(stream_->codecpar->codec_id);
             if (codec == nullptr) { throw_invalid_media("media codec is not supported"); }
             codec_ = avcodec_alloc_context3(codec);
             if (codec_ == nullptr) { throw std::bad_alloc(); }
+            if ((codec->capabilities & AV_CODEC_CAP_DR1) != 0) {
+                // This codec asks for each frame's buffer, so the refusal can say why.
+                codec_->opaque      = this;
+                codec_->get_buffer2 = limited_buffer;
+            } else {
+                codec_->max_pixels = codec_pixel_limit(max_decoded_pixels);
+            }
             if ((rc = avcodec_parameters_to_context(codec_, stream_->codecpar)) < 0 ||
                 (rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
                 throw_invalid_media("failed to open media codec: " + av_error(rc));
@@ -241,6 +283,7 @@ public:
         auto receive = [&] {
             while (true) {
                 const int rc = avcodec_receive_frame(codec_, frame_);
+                check_budget();
                 if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) { return true; }
                 if (rc < 0) {
                     throw_invalid_media("failed to decode media frame: " + av_error(rc));
@@ -264,6 +307,7 @@ public:
             if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
             if (packet_->stream_index == stream_index_) {
                 const int send = avcodec_send_packet(codec_, packet_);
+                check_budget();
                 if (send < 0 && send != AVERROR(EAGAIN)) {
                     av_packet_unref(packet_);
                     throw_invalid_media("failed to submit media packet: " + av_error(send));
@@ -276,6 +320,7 @@ public:
             av_packet_unref(packet_);
         }
         const int flush = avcodec_send_packet(codec_, nullptr);
+        check_budget();
         if (flush < 0 && flush != AVERROR_EOF) {
             throw_invalid_media("failed to flush media decoder: " + av_error(flush));
         }
@@ -374,6 +419,22 @@ public:
     }
 
 private:
+    static int limited_buffer(AVCodecContext* codec, AVFrame* frame, int flags) {
+        auto& decoder = *static_cast<Decoder*>(codec->opaque);
+        if (static_cast<std::int64_t>(frame->width) * frame->height >
+            codec_pixel_limit(decoder.max_decoded_pixels_)) {
+            decoder.over_budget_ = true;
+            return AVERROR(EINVAL);
+        }
+        return avcodec_default_get_buffer2(codec, frame, flags);
+    }
+
+    void check_budget() const {
+        if (over_budget_) {
+            throw Error(ErrorKind::BudgetExceeded, "decoded media pixels exceed processor limit");
+        }
+    }
+
     void cleanup() noexcept {
         sws_freeContext(sws_);
         sws_ = nullptr;
@@ -394,20 +455,26 @@ private:
     BufferCursor cursor_;
     int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;
+    bool over_budget_                 = false; // a frame above the limit was refused its buffer
 };
+
+// Whole degrees within a turn; a file may give any number, or none.
+int whole_degrees(double value) {
+    return std::isfinite(value) ? static_cast<int>(std::nearbyint(std::fmod(value, 360.0))) : 0;
+}
 
 int rotation_of(const AVStream* stream) {
     int rotation                 = 0;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
     if (tag != nullptr) {
-        rotation = static_cast<int>(std::nearbyint(std::strtod(tag->value, nullptr)));
+        rotation = whole_degrees(std::strtod(tag->value, nullptr));
     }
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
     if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
-        rotation = static_cast<int>(std::nearbyint(
-            -av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data))));
+        rotation = whole_degrees(
+            -av_display_rotation_get(reinterpret_cast<const std::int32_t*>(side->data)));
     }
     rotation %= 360;
     if (rotation < 0) { rotation += 360; }
@@ -463,7 +530,9 @@ std::vector<int> sample_indices(int total, double source_fps, double target_fps,
         max_frames < min_frames) {
         throw std::invalid_argument("invalid video sampling configuration");
     }
-    int count = static_cast<int>(static_cast<double>(total) / source_fps * target_fps);
+    // Bounded before the conversion: a source rate near zero gives a number no int holds.
+    int count = static_cast<int>(std::min(static_cast<double>(total) / source_fps * target_fps,
+                                          static_cast<double>(max_frames)));
     count     = std::min({std::max(count, min_frames), max_frames, total});
     std::vector<int> indices(static_cast<std::size_t>(count));
     if (count == 1) {
@@ -496,11 +565,15 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
                             ? static_cast<int>(probe.stream()->nb_frames)
                             : 0;
     plan.duration     = probe.duration_seconds();
-    if (plan.total_frames == 0 && plan.duration > 0.0) {
-        plan.total_frames = static_cast<int>(std::nearbyint(plan.duration * plan.fps));
-    }
     if (plan.duration > policy.max_video_duration_seconds) {
         throw Error(ErrorKind::BudgetExceeded, "video duration exceeds processor limit");
+    }
+    if (plan.total_frames == 0 && plan.duration > 0.0) {
+        const double frames = std::nearbyint(plan.duration * plan.fps);
+        if (frames > policy.max_video_source_frames) {
+            throw Error(ErrorKind::BudgetExceeded, "video source frame count exceeds processor limit");
+        }
+        plan.total_frames = static_cast<int>(frames);
     }
     if (plan.total_frames == 0) { plan.total_frames = count_frames(bytes, policy); }
     if (plan.total_frames == 0) { throw_invalid_media("video contains no decoded frame"); }

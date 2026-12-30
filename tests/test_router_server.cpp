@@ -502,6 +502,9 @@ void selector_precedence() {
     reply = post(rig, path + "?model=", R"({"messages":[]})");
     expect(reply.status == 400 && reply.error_code() == "invalid_request",
            "an empty query selector is refused");
+    reply = post(rig, path, R"({"model":"a","x":)" + std::string(100'000, '[') + std::string(100'000, ']') + "}");
+    expect(reply.status == 400 && reply.error_code() == "invalid_request",
+           "a body nested too deeply to read is refused");
     expect(rig.up("a").count() + rig.up("b").count() == before,
            "a refused selector reaches no model");
 

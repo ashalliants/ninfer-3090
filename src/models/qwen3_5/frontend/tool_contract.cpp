@@ -98,17 +98,27 @@ bool compile_schema_types(const Json& schema, TypeSet& types) {
     return true;
 }
 
-const Json& resolve(const Json& node, const Json& document, std::set<std::string>& seen) {
-    if (!node.is_object()) return node;
-    if (node.contains("$ref") && node["$ref"].is_string()) {
-        const auto ref = node["$ref"].get<std::string>();
-        if ((ref != "#" && !ref.starts_with("#/")) || !seen.insert(ref).second)
-            fail("tool schema requires resolvable local references");
-        return resolve(document.at(Json::json_pointer(ref.substr(1))), document, seen);
+// The references followed to reach one node, and the nodes a whole walk may visit: a few definitions that each
+// name the next one twice describe a tree far larger than their text.
+constexpr std::size_t kMaximumReferences = 64;
+constexpr int kMaximumDomainVisits       = 4096;
+
+const Json& resolve(const Json& start, const Json& document, std::set<std::string>& seen) {
+    const Json* node = &start;
+    while (node->is_object()) {
+        if (node->contains("$ref") && (*node)["$ref"].is_string()) {
+            const auto ref = (*node)["$ref"].get<std::string>();
+            if ((ref != "#" && !ref.starts_with("#/")) || !seen.insert(ref).second)
+                fail("tool schema requires resolvable local references");
+            if (seen.size() > kMaximumReferences) fail("tool schema follows too many references");
+            node = &document.at(Json::json_pointer(ref.substr(1)));
+        } else if (node->contains("allOf") && (*node)["allOf"].is_array() && (*node)["allOf"].size() == 1) {
+            node = &(*node)["allOf"][0];
+        } else {
+            break;
+        }
     }
-    if (node.contains("allOf") && node["allOf"].is_array() && node["allOf"].size() == 1)
-        return resolve(node["allOf"][0], document, seen);
-    return node;
+    return *node;
 }
 
 std::uint8_t value_type(const Json& value) {
@@ -124,7 +134,8 @@ std::uint8_t value_type(const Json& value) {
     return type_bit(integer ? SchemaType::Integer : SchemaType::Number);
 }
 
-std::uint8_t domain(const Json& source, const Json& document, std::set<std::string> seen = {}) {
+std::uint8_t domain(const Json& source, const Json& document, int& visits, std::set<std::string> seen = {}) {
+    if (++visits > kMaximumDomainVisits) fail("tool schema has too many alternatives");
     if (source.is_boolean()) return source.get<bool>() ? 0x7f : 0;
     const Json& node = resolve(source, document, seen);
     if (!node.is_object()) return node.is_boolean() && !node.get<bool>() ? 0 : 0x7f;
@@ -144,11 +155,11 @@ std::uint8_t domain(const Json& source, const Json& document, std::set<std::stri
     for (const char* key : {"anyOf", "oneOf"}) {
         if (!node.contains(key) || !node[key].is_array()) continue;
         std::uint8_t combined = 0;
-        for (const auto& branch : node[key]) combined |= domain(branch, document, seen);
+        for (const auto& branch : node[key]) combined |= domain(branch, document, visits, seen);
         types &= combined;
     }
     if (node.contains("allOf"))
-        for (const auto& branch : node["allOf"]) types &= domain(branch, document, seen);
+        for (const auto& branch : node["allOf"]) types &= domain(branch, document, visits, seen);
     return types;
 }
 
@@ -178,7 +189,8 @@ void prepare_strict_parameters(Contract::Tool& tool) {
         parameter.name = name;
         if (compile_schema_types(schema, parameter.types))
             parameter.policy = NormalizationPolicy::DeclaredTypes;
-        const auto types  = domain(schema, document);
+        int visits        = 0;
+        const auto types  = domain(schema, document, visits);
         const bool string = (types & type_bit(SchemaType::String)) != 0;
         if (string && types != type_bit(SchemaType::String))
             fail("strict tool '" + tool.name + "' parameter '" + name +
@@ -197,6 +209,8 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons) {
     std::set<std::string> names;
     for (std::size_t i = 0; i < tool_jsons.size(); ++i) {
         try {
+            if (text::json_too_deep(tool_jsons[i]))
+                fail("tool declaration is nested too deeply", "/" + std::to_string(i));
             const auto parsed       = text::parse_json_numbers(tool_jsons[i]);
             const auto& declaration = parsed.value;
             const auto& function    = declaration.at("function");

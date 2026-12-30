@@ -160,6 +160,17 @@ int test_schema_number_precision() {
     return failures;
 }
 
+int test_nesting_is_bounded() {
+    httplib::Request request;
+    request.body = R"({"model":)" + std::string(100'000, '[') + std::string(100'000, ']') + "}";
+    try {
+        (void)ninfer::serve::parse_json_body(request);
+    } catch (const ninfer::serve::ApiException& error) {
+        return check(error.error().status == 400, "a deeply nested body was not a client error");
+    }
+    return check(false, "a deeply nested body was admitted");
+}
+
 #if defined(__linux__)
 class Socket final {
 public:
@@ -232,7 +243,8 @@ int test_inherited_socket_liveness() {
 
 int main() {
     int failures = test_sse_transport() + test_sse_response_headers() +
-                   test_prompt_json_member_order() + test_schema_number_precision();
+                   test_prompt_json_member_order() + test_schema_number_precision() +
+                   test_nesting_is_bounded();
 #if defined(__linux__)
     failures += test_inherited_socket_liveness();
 #endif
