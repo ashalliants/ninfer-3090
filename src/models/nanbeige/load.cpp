@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -33,10 +34,10 @@ class Bindings {
 public:
     explicit Bindings(artifact::Binder& binder) : binder_(binder) {}
 
-    WeightId parameter(std::string name, Shape shape, Residency residency = Residency::Device) {
+    WeightId parameter(std::string name, Shape shape, std::optional<QType> format = std::nullopt) {
         if (ids_.contains(name)) { throw ArtifactError(name + ": duplicate parameter declaration"); }
         PendingWeight pending;
-        pending.reference = binder_.parameter(name, std::move(shape), residency, std::nullopt);
+        pending.reference = binder_.parameter(name, std::move(shape), Residency::Device, format);
         const WeightId id{weights.size()};
         ids_.emplace(std::move(name), id);
         weights.push_back(std::move(pending));
@@ -56,23 +57,27 @@ LayerWeights bind_layer(Bindings& b, const TextConfig& c, const std::string& pre
     const std::uint64_t kv = std::uint64_t(c.kv_heads) * c.head_dim;
     const std::uint64_t intermediate = c.intermediate_size;
     LayerWeights out;
-    // Stored [output, input] (the converter's layout); the forward declares each {K, N}.
+    // Stored [output, input] (the converter's layout); the forward declares each {K, N}, and reads the words of
+    // every projection as BF16.
+    const auto projection = [&](const char* name, Shape shape) {
+        return b.parameter(prefix + name, std::move(shape), QType::BF16);
+    };
     out.attention.input_norm      = b.parameter(prefix + "input_norm", {h});
-    out.attention.query           = b.parameter(prefix + "attention/query", {q, h});
-    out.attention.key             = b.parameter(prefix + "attention/key", {kv, h});
-    out.attention.value           = b.parameter(prefix + "attention/value", {kv, h});
-    out.attention.output          = b.parameter(prefix + "attention/output", {h, q});
+    out.attention.query           = projection("attention/query", {q, h});
+    out.attention.key             = projection("attention/key", {kv, h});
+    out.attention.value           = projection("attention/value", {kv, h});
+    out.attention.output          = projection("attention/output", {h, q});
     out.attention.post_attention_norm = b.parameter(prefix + "post_attention_norm", {h});
-    out.mlp.gate                  = b.parameter(prefix + "mlp/gate", {intermediate, h});
-    out.mlp.up                    = b.parameter(prefix + "mlp/up", {intermediate, h});
-    out.mlp.down                  = b.parameter(prefix + "mlp/down", {h, intermediate});
+    out.mlp.gate                  = projection("mlp/gate", {intermediate, h});
+    out.mlp.up                    = projection("mlp/up", {intermediate, h});
+    out.mlp.down                  = projection("mlp/down", {h, intermediate});
     return out;
 }
 
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
     out.token_embedding = b.parameter("text/token_embedding", {c.vocab_size, c.hidden_size});
-    out.output_head     = b.parameter("text/output_head", {c.vocab_size, c.hidden_size});
+    out.output_head     = b.parameter("text/output_head", {c.vocab_size, c.hidden_size}, QType::BF16);
     out.final_norm      = b.parameter("text/final_norm", {c.hidden_size});
     for (std::uint32_t i = 0; i < c.num_hidden_layers; ++i) {
         const std::string prefix = "text/layers/" + std::to_string(i) + "/";

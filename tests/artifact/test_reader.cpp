@@ -465,6 +465,8 @@ void invalid_directories() {
     rejects([] { (void)parse_json("{\"a\":[{\"x\":1},{\"y\":1,\"y\":2}]}", "duplicate"); },
             "duplicate JSON key inside an array accepted");
     rejects([] { (void)parse_json("{\"a\":1", "truncated"); }, "truncated JSON accepted");
+    rejects([] { (void)parse_json(std::string(65, '[') + std::string(65, ']'), "deep"); }, "deep JSON accepted");
+    (void)parse_json(std::string(64, '[') + std::string(64, ']'), "deep");
     {
         // The same key in sibling or nested objects is not a duplicate, and the SAX handler must
         // build exactly the tree Json::parse does, for every value type.
@@ -499,6 +501,35 @@ void invalid_directories() {
 
 } // namespace
 
+#ifndef _WIN32
+// Direct reads open the path a second time: a file put there since is refused, not read.
+void a_replaced_file_is_refused() {
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("ninfer_replaced_file_" + std::to_string(std::random_device{}()) + ".bin");
+    const auto write = [](const std::filesystem::path& target) {
+        std::ofstream out(target, std::ios::binary);
+        out << std::string(kPayloadAlignment, 'x');
+        require(out.good(), "could not write the replaced-file fixture");
+    };
+    write(path);
+    alignas(kPayloadAlignment) static std::byte buffer[kPayloadAlignment];
+    {
+        const InputFile same(path);
+        require(same.read_direct(0, buffer) == kPayloadAlignment, "the same file is read directly");
+        const InputFile file(path);
+        const std::filesystem::path other = path.string() + ".new";
+        write(other);
+        std::filesystem::rename(other, path);
+        std::string refusal;
+        try {
+            (void)file.read_direct(0, buffer);
+        } catch (const ArtifactError& error) { refusal = error.what(); }
+        require(refusal.find("was replaced") != std::string::npos, "a replaced file was read");
+    }
+    std::filesystem::remove(path);
+}
+#endif
+
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
@@ -508,6 +539,9 @@ int main(int argc, char** argv) {
         v41_flash_records();
         invalid_directories();
         concurrent_reads();
+#ifndef _WIN32
+        a_replaced_file_is_refused();
+#endif
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

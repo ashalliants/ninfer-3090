@@ -14,6 +14,7 @@ include(models/dsv4/tests.cmake)
 include(models/nemochonk/tests.cmake)
 include(models/nanbeige/tests.cmake)
 include(models/inkling2/tests.cmake)
+include(models/tests.cmake)
 include(ops/tests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)

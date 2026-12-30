@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <iterator>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace ninfer::models::dsv4 {
@@ -27,8 +27,13 @@ constexpr std::uint32_t kVersion = 1;
 std::vector<std::uint8_t> read_bytes(const std::filesystem::path& path, std::uint64_t limit) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) { throw ArtifactError("Engram folder: cannot open " + path.string()); }
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
-    if (bytes.size() > limit) { throw ArtifactError("Engram folder: " + path.string() + " is larger than expected"); }
+    std::error_code ec;
+    const std::uint64_t size = std::filesystem::file_size(path, ec);
+    if (ec) { throw ArtifactError("Engram folder: cannot read the size of " + path.string()); }
+    if (size > limit) { throw ArtifactError("Engram folder: " + path.string() + " is larger than expected"); }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    stream.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(size));
+    if (static_cast<std::uint64_t>(stream.gcount()) != size) { throw ArtifactError("Engram folder: cannot read " + path.string()); }
     return bytes;
 }
 

@@ -131,12 +131,18 @@ TextConfig text(const Json& value) {
         layer.engram         = contains(engram, i);
         layer.clamp_experts  = clamp_e[i].get<float>();
         layer.clamp_shared   = clamp_s[i].get<float>();
+        // The tokens pooled into one row are buffered, and row arithmetic multiplies by it in 32 bits.
+        if (layer.compress_ratio > 1024) { throw ArtifactError("a compress ratio exceeds 1024"); }
         if (layer.kv_source && !layer.compress_ratio) { throw ArtifactError("a kv source layer needs a compress ratio"); }
         if (layer.index_source && !layer.compress_ratio) { throw ArtifactError("an index source layer needs a compress ratio"); }
         out.layers.push_back(layer);
     }
     std::int32_t owner = -1;
+    bool indexed       = false; // whether some layer of this kv source's group so far selects the rows the later ones read
     for (std::uint32_t i = 0; i < n; ++i) {
+        // A selection names rows of its own group's table, so a new group needs one of its own.
+        indexed = out.layers[i].index_source || (indexed && !out.layers[i].kv_source);
+        if (out.layers[i].compress_ratio && !indexed) { throw ArtifactError("a compressing layer precedes every index source"); }
         if (out.layers[i].kv_source) { owner = static_cast<std::int32_t>(i); }
         if (out.layers[i].compress_ratio && owner < 0) { throw ArtifactError("a compressing layer precedes every kv source"); }
         out.kv_owner.push_back(out.layers[i].compress_ratio ? static_cast<std::uint32_t>(owner) : 0);
