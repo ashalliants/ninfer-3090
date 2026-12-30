@@ -87,13 +87,8 @@ bool q4k_small_t_route(std::int32_t n, std::int32_t k, std::int32_t t, bool deco
 // prefill GEMM's shapes (all of Glimmer's Q4_K linears but the vocabulary head, which prefill reads
 // for one token). Its weight is materialised per call, so it opens only from a width where that
 // pass is paid back; narrower calls keep the GEMM.
-bool ggml_q4k_cublas_shape(std::int32_t n, std::int32_t k) {
+bool q4k_cublas_shape(std::int32_t n, std::int32_t k) {
     return kCardProfile.ggml_q4k_tensor_cores && ggml_q4k_gemm_supported(n, k, kGgmlQ4kSmallTMaxTokens + 1);
-}
-
-bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t) {
-    return t >= kGgmlQ4kCublasMinTokens && ggml_q4k_cublas_shape(w.n, w.k) &&
-           w4_cublas_prefill_supported(w, t);
 }
 
 void ggml_q4k_cublas_launch(const Tensor& x, const Weight& w, Tensor& out, bool residual,
@@ -138,8 +133,7 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
             ggml_q4k_small_t_launch(codes, xb, ob, w.n, w.k, t, residual, *workspace, stream);
             return;
         }
-        if (!decode_mma && workspace != nullptr && ggml_q4k_cublas_route(w, t) &&
-            w4_cublas_prefill_fits(*workspace, w.n, w.k, t)) {
+        if (!decode_mma && workspace != nullptr && ggml_q4k_cublas_route(w, t, *workspace)) {
             ggml_q4k_cublas_launch(x, w, out, residual, *workspace, stream);
             return;
         }
@@ -185,6 +179,21 @@ void run(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool deco
 
 } // namespace
 
+bool ggml_q4k_cublas_width(QType format, std::int32_t n, std::int32_t k, std::int32_t t) {
+    return format == QType::GGML_Q4_K && t >= kGgmlQ4kCublasMinTokens && q4k_cublas_shape(n, k);
+}
+
+bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t, const WorkspaceArena& workspace) {
+    return ggml_q4k_cublas_width(w.qtype, w.n, w.k, t) && w4_cublas_prefill_supported(w, t) &&
+           w4_cublas_prefill_fits(workspace, w.n, w.k, t);
+}
+
+void ggml_q4k_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
+                                   WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_weight(gate_up);
+    w4_cublas_swiglu_launch(x, gate_up, out, workspace, stream, /*round_halves=*/true);
+}
+
 void ggml_require_registered(QType format, std::int32_t n, std::int32_t k, bool linear_add,
                              bool a8_admitted) {
     if (!ggml_linear_registered(format, n, k, linear_add)) {
@@ -227,8 +236,7 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
         return std::max(small_t, ggml_decode_staging_bytes(format, k, max_tokens));
     }
     // The cuBLAS route's materialised weight, activations and output tile at the widest call.
-    if (format == QType::GGML_Q4_K && ggml_q4k_cublas_shape(n, k) &&
-        max_tokens >= kGgmlQ4kCublasMinTokens) {
+    if (ggml_q4k_cublas_width(format, n, k, max_tokens)) {
         small_t =
             std::max(small_t, w4_cublas_prefill_workspace_capacity_bytes(
                                   n, k, std::max(min_tokens, kGgmlQ4kCublasMinTokens), max_tokens));

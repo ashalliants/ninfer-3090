@@ -23,6 +23,7 @@
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ninfer/ops/weight_input.h"
 
 #include "core/arena.h"
@@ -54,7 +55,7 @@ using namespace ninfer::test;
 
 constexpr std::int32_t kHidden = 6656, kQRows = 4096, kKvRows = 256, kParentRows = 8704;
 constexpr std::int32_t kGateUpRows = 39936, kIntermediate = kGateUpRows / 2;
-constexpr std::int32_t kTokens[]   = {1, 3, 8, 9, 16, 128, 300};
+constexpr std::int32_t kTokens[]   = {1, 3, 8, 9, 16, 128, 300, 767, 768, 901, 2100};
 
 int g_failures = 0;
 
@@ -390,6 +391,16 @@ void swiglu() {
                 bad += !(error <= limit);
                 if (ideal != 0.0) worst = std::max(worst, error / std::abs(ideal));
             }
+        }
+        // The cuBLAS prefill route fuses the SwiGLU: exactly silu_mul over the plane the Linear writes.
+        {
+            DeviceBuffer d_plane = to_device(plane), d_split(got.size() * 2);
+            Tensor gate_up(d_plane.p, DType::BF16, {kGateUpRows, t}), split(d_split.p, DType::BF16, {kIntermediate, t});
+            ops::silu_mul(gate_up.slice(0, 0, kIntermediate), gate_up.slice(0, kIntermediate, kIntermediate), split,
+                          nullptr);
+            cuda_synchronize();
+            check(from_device<std::uint16_t>(d_split, got.size()) == got,
+                  "linear_swiglu ggml_q4_k T=" + std::to_string(t) + ": differs from the Linear followed by silu_mul");
         }
         check(bad == 0, "linear_swiglu ggml_q4_k [39936,6656] T=" + std::to_string(t) + ": " + std::to_string(bad) +
                             " outputs beyond one BF16 rounding of SwiGLU over the parent Linear (worst relative " +

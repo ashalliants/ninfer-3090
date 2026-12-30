@@ -118,7 +118,7 @@ scripts/run.sh glimmer15                   # scripts\run.bat glimmer15
 
 That decodes 3.3x faster than without the drafter: 162.5 tok/s over eight chats and 253.1 on code
 (measured with the `bf16` cache). It is this command, which fits the context to the card:
-142,336 tokens on a Windows desktop with 2 GB of the card in use.
+157,696 tokens on a Windows desktop with 2 GB of the card in use.
 
 ```
 ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
@@ -136,7 +136,7 @@ only while it encodes. A new 1280x720 image takes 0.85 s to encode, a
 video. A `glimmer15.ninfer` downloaded before 2026-12-24 is text only and still runs; download again for images.
 
 `NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 262,144 tokens, at 49.2
-tok/s, with prefill at 2.61k tok/s (both speeds with `bf16`). The launcher keeps 1 GiB of the card free, which matters under WSL
+tok/s (with `bf16`), reading prompts at 2.8k tok/s. The launcher keeps 1 GiB of the card free, which matters under WSL
 and Windows, where the default lets the KV pool spill into system RAM. To build the artifact yourself,
 convert Meta's checkpoint ([steps](maintainer/glimmer-model.md#weights)).
 
