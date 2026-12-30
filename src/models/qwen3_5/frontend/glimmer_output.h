@@ -67,9 +67,11 @@ struct GlimmerToolCallParse {
 // parameter, or any parameter of a tool without a contract, is VALUE as JSON when it parses as JSON and the
 // string VALUE otherwise: the checkpoint's own parser (tokenizer_config.json response_template, value_parser
 // json with allow_non_json and no strip). Names are attribute values: the template escapes & " ' < > as
-// entities, which are decoded. A null `contract`, or one that declares no tools, accepts any valid name;
-// otherwise the name must be declared, or be a declared tool's name with a suffix the model added (`Read.Read`,
-// `Read.call`), which is returned as the declared name unless declared tools share the `Read.` namespace.
+// entities, which are decoded. A constrained request's strict tool (glimmer_grammar.h) says how each value was
+// written: a raw string, or JSON, whose strings may hold `</atem:parameter>`. A null `contract`, or one that
+// declares no tools, accepts any valid name; otherwise the name must be declared, or be a declared tool's name with
+// a suffix the model added (`Read.Read`, `Read.call`), which is returned as the declared name unless declared tools
+// share the `Read.` namespace.
 [[nodiscard]] GlimmerToolCallParse parse_glimmer_tool_calls(std::string_view body,
                                                             const ToolCallOutputContract* contract,
                                                             std::size_t max_tool_name_length);
