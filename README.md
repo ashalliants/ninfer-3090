@@ -33,7 +33,7 @@ Tokens per second on **one card**. Most people read at 5 to 10.
 
 | Model | | RTX 3090 (24 GB) | Tesla V100 (32 GB) |
 |---|---|---:|---:|
-| **Qwen3.8-27B**<br>best all-rounder | writing code<br>chat<br>8 requests at once | **194**<br>133<br>**477** in total | 147<br>103<br>— |
+| **Qwen3.8-27B**<br>best all-rounder | writing code<br>chat<br>8 requests at once | **194**<br>136<br>**477** in total | 147<br>103<br>— |
 | **Qwen4-35B-A3B**<br>newest mixture of experts | mixed prompts | **269** | 156 |
 | **Qwen3.6-35B-A3B**<br>quick, and shares well | chat<br>reading your prompt | 271-286<br>**8,848** | 192<br>3,984 |
 | **Muse Glimmer 1.5 30B**<br>Meta's dense model | writing code<br>chat | **253**<br>162 | — |
