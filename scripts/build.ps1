@@ -108,6 +108,8 @@ try {
     $BenchmarksOption = if ($BuildBenchmarks) { 'ON' } else { 'OFF' }
     $configureArgs = @('-S', '.', '-B', $BuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                        "-DCMAKE_CUDA_ARCHITECTURES=$Arch", "-DNINFER_BUILD_BENCHMARKS=$BenchmarksOption")
+    # Tests are off by default. Only turned on here, so a plain build leaves an existing tree's setting alone.
+    if ($Test) { $configureArgs += '-DBUILD_TESTING=ON' }
     if ($env:VCPKG_ROOT) {
         $configureArgs += @("-DCMAKE_TOOLCHAIN_FILE=$($env:VCPKG_ROOT)/scripts/buildsystems/vcpkg.cmake",
                             '-DVCPKG_TARGET_TRIPLET=x64-windows')
