@@ -6,7 +6,7 @@ description: Cut a NInfer-3090 GitHub release end to end. Asks for the version (
 # Cut a NInfer-3090 release
 
 The mechanics and every known trap are in `docs/maintainer/release-process.md`; read it first, and
-`AGENTS.md` "Windows build environment" for the VS 2022 import. This skill is the order of operations
+`docs/maintainer/windows-dev-machine.md` for the VS 2022 import. This skill is the order of operations
 and the judgement calls. If the doc and this skill disagree, the doc wins; fix the skill.
 
 Outward-facing steps (pushing, merging, tagging, creating the release) are listed below with a
@@ -17,7 +17,7 @@ confirmation point. Everything before that is local.
 `build-linux` tree, and `checks/` for unpacked archives, smoke-test folders, `ldd` lists, logs and
 helper scripts. v0.19.0 left `~/ninfer-rel-0.19.0`, `~/ninfer-rel-0.19.0-v100`, `~/v100-unpack`,
 `~/lsmoke` and `~/ldd70.txt`/`~/ldd86.txt` in the home folder, and earlier releases left more. The
-folder is under `$HOME`, so ccache's `base_dir` still applies (see `AGENTS.md`). The parent
+folder is under `$HOME`, so ccache's `base_dir` still applies (see `docs/maintainer/windows-dev-machine.md`). The parent
 `~/.cache/ninfer-release/` also holds the Vast `instance_id`, so only ever delete the version folder.
 Step 8 deletes it once the release is published.
 
@@ -131,7 +131,7 @@ retry, so match each event to the task id you are waiting on.
 ## 3. Prepare the release branch
 
 Branch `release/vX.Y.Z` from `origin/master` (use a worktree if the main checkout is busy, with its own
-build tree per `AGENTS.md`). Set `VERSION`, add the notes, refresh the README highlights if a headline
+build tree per `docs/maintainer/windows-dev-machine.md`). Set `VERSION`, add the notes, refresh the README highlights if a headline
 number or capability changed. Commit with a conventional subject (`docs: release vX.Y.Z`) and the
 attribution lines from the session. Do not push yet.
 
@@ -154,7 +154,7 @@ both, 524 MB without (v0.21.0 release tree; quote the figure from the tree you s
 every CUDA object (the flags changed, so ccache misses): allow about twice the usual build time once. The GPU is usually
 loaded by the user's server, but compiling needs none (the V100 build needs no V100 either).
 
-**Windows** (PowerShell): import the VS 2022 BuildTools environment (AGENTS.md), use the existing
+**Windows** (PowerShell): import the VS 2022 BuildTools environment (`docs/maintainer/windows-dev-machine.md`), use the existing
 `build-ninja` tree without reconfiguring, ensure `NINFER_BUILD_BENCHMARKS` is ON, then
 `cmake --build . --target ninfer ninfer-serve ninfer_bench`. Run as a background task; ccache makes
 most of it hits. Check that the tree compiles the release commit's source (worktree trap in memory

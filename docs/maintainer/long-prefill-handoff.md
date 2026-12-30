@@ -39,7 +39,7 @@ Read `AGENTS.md`, `CLAUDE.md`, `PR_POLICY.md`, `.github/pull_request_template.md
   unless asked. Say in the PR which tests ran and why the rest did not.
 - **Risky features are opt-in, default off.** Report honestly: label anything unrun, do not call a prediction a
   measurement. No unrelated cleanup.
-- Windows build recipe (`build-ninja`, VS2022 vcvars) is in `AGENTS.md`.
+- Windows build recipe (`build-ninja`, VS2022 vcvars) is in `docs/maintainer/windows-dev-machine.md`.
 - Linux/WSL with no card can build and run the CPU tests (`libcuda` stub needed); that is how all of this was checked.
 
 ## The PR stack (all Draft, against the user's fork `ashalliants/ninfer-3090`)

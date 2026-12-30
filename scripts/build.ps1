@@ -42,6 +42,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 # powershell -File (build.bat) hands `a,b` over as one string, not a list.
 if ($Target) { $Target = @($Target -split ',') }
+if ($Test -and $Target) { throw '-Test runs the whole suite, so it needs everything built: leave out -Target.' }
 if (-not $BuildDir) { $BuildDir = Join-Path $RepoRoot 'build-ninja' }
 
 # The packager ships bench\ninfer_bench.exe alongside the CLI and the server, but
@@ -108,6 +109,8 @@ try {
     $BenchmarksOption = if ($BuildBenchmarks) { 'ON' } else { 'OFF' }
     $configureArgs = @('-S', '.', '-B', $BuildDir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
                        "-DCMAKE_CUDA_ARCHITECTURES=$Arch", "-DNINFER_BUILD_BENCHMARKS=$BenchmarksOption")
+    # Tests are off by default. Only turned on here, so a plain build leaves an existing tree's setting alone.
+    if ($Test) { $configureArgs += '-DBUILD_TESTING=ON' }
     if ($env:VCPKG_ROOT) {
         $configureArgs += @("-DCMAKE_TOOLCHAIN_FILE=$($env:VCPKG_ROOT)/scripts/buildsystems/vcpkg.cmake",
                             '-DVCPKG_TARGET_TRIPLET=x64-windows')
@@ -117,16 +120,16 @@ try {
 
     $buildArgs = @('--build', $BuildDir)
     # A release is exactly these three products; building `all` also compiles tools the archive
-    # does not ship.
-    if (-not $Target -and $Package) { $Target = @('ninfer', 'ninfer-serve', 'ninfer_bench') }
+    # does not ship. -Test needs `all`.
+    if (-not $Target -and $Package -and -not $Test) { $Target = @('ninfer', 'ninfer-serve', 'ninfer_bench') }
     if ($Target) { $buildArgs += @('--target') + $Target }
     cmake @buildArgs
     if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
     if ($Test) {
-        # One GPU, so keep the parallelism low: unrelated CUDA tests contend for memory and
-        # produce failures that do not reproduce when the test is run on its own.
-        ctest --test-dir $BuildDir -j2 --output-on-failure
+        # The runner hides the GPU from cpu tests and takes the shared GPU lock for each gpu test, one at a
+        # time: tests that share the card fail in ways that do not reproduce on their own.
+        & (Join-Path $RepoRoot 'tools\run-tests.ps1') -BuildDir $BuildDir
         if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
     }
 

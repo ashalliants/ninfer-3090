@@ -1,5 +1,5 @@
 <#
-The shared GPU lock, as one reusable helper (protocol and reasons: CLAUDE.md, "GPU lock").
+The shared GPU lock, as one reusable helper (rules: CLAUDE.md, "GPU lock"; how it works: docs/maintainer/shared-gpu.md).
 
   . "$PSScriptRoot\gpu-lock.ps1"            # from another script
   Invoke-WithGpuLock { ...GPU work... }     # wait, run the block, always release

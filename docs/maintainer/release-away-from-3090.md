@@ -13,7 +13,7 @@ this covers only what changes when the only machine to hand is a Mac.
   - **Windows archive:** build and package on a GPU-less x64 Windows mini PC (GMKtec K8 Plus, Ryzen 7
     8845HS, Radeon iGPU, Windows 11 Pro) that the maintainer can reach.
 - **CUDA 12.8.1 on both platforms.** It is what the Vast image `vastai/base-image:cuda-12.8.1-auto`
-  carries, `AGENTS.md` and `build.ps1` pin 12.8, and the Windows zip ships `cublas64_12.dll` from the
+  carries, `docs/maintainer/windows-dev-machine.md` and `build.ps1` pin 12.8, and the Windows zip ships `cublas64_12.dll` from the
   toolkit. Do not move to a newer toolkit for speed without measuring it on the card.
 
 ## The one thing that cannot be done: run the Windows binaries
