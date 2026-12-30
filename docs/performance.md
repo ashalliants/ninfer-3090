@@ -39,7 +39,7 @@ Follow-up turns skip what is already cached.
 | **Qwen3.8-27B** | **3,222** at 4K · 1,899 at 98K | 1,020 at 4K |
 | **Qwen4-35B-A3B** | — | 965 at 9K · 1,617 at 99K<br>**4,840** at 8K with the UD-Q4_K_XL build |
 | Qwen3.6-35B-A3B | **8,848** at 4K | 3,984 at 4K · 3,118 at 40K |
-| Muse Glimmer 1.5 30B | 2,814 at 4K · **2,870** at 16K | — |
+| Muse Glimmer 1.5 30B | 2,900 at 4K · **3,015** at 16K | — |
 | Inkling-2-Mini 26B | 2,421 at 8K | 2,727 at 8K (2,170 by default) |
 | Qwen3.8-Flash-Next, 2-bit | 2,345 at 4K · 2,372 at 128K | 990 at 4K |
 | Ternary Bonsai 27B | 2,905 at 1K · 2,618 at 16K | 1,095 at 1K · 979 at 16K |
@@ -152,7 +152,7 @@ Reading a new 1280x720 image takes 0.85 s, on Windows, and text speed doesn't ch
 [Conditions](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-tree-verification-for-dflash2-2026-12-21) ·
 [several requests](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20) ·
 [images](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24) ·
-[prompts](performance/measurement-log.md#muse-glimmer-15-faster-prompts-and-more-context-from-the-q4_k-prefill-route-rtx-3090-2026-12-30) ·
+[prompts](performance/measurement-log.md#muse-glimmer-15-an-int8-attention-kernel-for-k8i4-prompts-rtx-3090-2026-12-30) ·
 [context](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)
 
 ### Inkling-2-Mini
