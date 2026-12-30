@@ -150,14 +150,37 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     }
 }
 
+// The candidate rank drawn for a tree column from its law (one rank a lane, lanes 0..15): the column
+// index is the counter, so columns at one position draw apart, and apart from the walked chain (0).
+__device__ int draft_tree_draw(float q, unsigned long long seed, int frontier, int column) {
+    const int lane = threadIdx.x & 31;
+    const float uniform = sampling_uniform(seed, frontier, kSamplePurposeDFlash2Proposal,
+                                           static_cast<unsigned>(column) + 1U);
+    float cumulative = q;
+#pragma unroll
+    for (int offset = 1; offset < kCandidates; offset *= 2) {
+        const float previous = __shfl_up_sync(kFullWarpMask, cumulative, offset);
+        if (lane >= offset) cumulative += previous;
+    }
+    const unsigned hits = __ballot_sync(kFullWarpMask, lane < kCandidates && uniform < cumulative);
+    return hits ? __ffs(hits) - 1 : kCandidates - 1;
+}
+
 // Tree selection (candidate_selector_tree). One warp per row over the lattice edges: an open node
 // is a (parent column, lattice position, rank) whose summed log q is in `value`; each step takes the
 // largest (ties to the lower open index, which was opened earlier or is the lower rank) and opens
 // its children. At most 1 + 15 parents of 16 children are ever open.
 constexpr int kTreeOpen = 16 * 16;
 
+// A sampled row's children weigh kTreeDrawShare on the token drawn for their parent, which the
+// target accepts outright when it can, and the rest by the drafter's law: where a rejection's
+// correction lands. 1 would be the walked chain, 0 the greedy tree. It only shapes the tree; the
+// output law does not depend on it.
+constexpr float kTreeDrawShare = 0.5F;
+
 struct TreeArgs {
-    const std::int32_t* ids;
+    std::int32_t* ids;
+    float* q;
     const float* edges;
     const std::int32_t* positions;
     const std::int32_t* extents;
@@ -170,10 +193,10 @@ struct TreeArgs {
     int steps;
 };
 
-// Exactly the rows speculative acceptance decides from the target's raw argmax: their verdict at a
-// node depends on its prefix alone, so any branch can be accepted.
+// Every row but a masked one, whose masks the host fills along a chain, and a relaxed one: relaxed drafting keeps a draft for what the walked window before it
+// holds, a rule defined for one proposal per position.
 __device__ bool tree_eligible(const SamplingConfig& c) {
-    return !(c.temperature > 0.0F) && sampling_uses_raw_logits(c);
+    return c.mask.words == nullptr && !(c.temperature > 0.0F && c.relaxed_threshold > 0.0F);
 }
 
 __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
@@ -181,7 +204,8 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
     __shared__ short open_parent[kTreeOpen];
     __shared__ unsigned char open_position[kTreeOpen], open_rank[kTreeOpen];
     __shared__ unsigned long long column_mask[16];
-    __shared__ int column_position[16], column_rank[16];
+    __shared__ int candidates[15 * kCandidates]; // the lattice's ids; a.ids is rewritten below
+    __shared__ int column_position[16];
     const int lane = threadIdx.x, batch = blockIdx.x, k = a.steps, width = k + 1;
     const int extent = min(k, max(0, a.extents[batch]));
     // The anchor's RoPE position as the host wrote it (frontier plus the sequence's offset); the
@@ -198,20 +222,35 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
         }
         return;
     }
-    // log q of each child of (position, predecessor rank), from the edge row; lanes 0..15 hold one.
-    const auto child_log_q = [&](int position, int predecessor) {
+    const float temperature       = a.configs[batch].temperature;
+    const bool sampled            = temperature > 0.0F;
+    const unsigned long long seed = a.configs[batch].seed;
+    for (int i = lane; i < k * kCandidates; i += 32)
+        candidates[i] = a.ids[batch * k * kCandidates + i];
+    __syncwarp();
+    // The log weight of each child of (position, predecessor rank), from the edge row; lanes 0..15
+    // hold one. A sampled row also draws the parent column's token here, after the column was placed,
+    // and publishes the law it was drawn from (draft_tree_resolve repeats the draw).
+    const auto child_log_weight = [&](int parent, int position, int predecessor) {
         const float edge =
             lane < kCandidates
                 ? a.edges[((static_cast<std::int64_t>(batch) * k + position) * kCandidates +
                            predecessor) * kCandidates + lane]
                 : -CUDART_INF_F;
         const float maximum = warp_max(edge);
-        const float sum     = warp_sum(lane < kCandidates ? __expf(edge - maximum) : 0.0F);
-        return edge - maximum - __logf(sum);
+        const float scale   = sampled ? 1.0F / temperature : 1.0F;
+        const float weight  = lane < kCandidates ? __expf((edge - maximum) * scale) : 0.0F;
+        const float sum     = warp_sum(weight);
+        if (!sampled) return edge - maximum - __logf(sum);
+        const float q = weight / sum;
+        if (lane < kCandidates) a.q[(batch * k + parent) * kCandidates + lane] = q;
+        const int drawn = draft_tree_draw(q, seed, a.positions[batch], parent);
+        const float mix = (1.0F - kTreeDrawShare) * q + (lane == drawn ? kTreeDrawShare : 0.0F);
+        return __logf(fmaxf(mix, 1.0e-30F));
     };
     int open = 0;
     const auto open_children = [&](int parent, int position, int predecessor, float parent_value) {
-        const float log_q = child_log_q(position, predecessor);
+        const float log_q = child_log_weight(parent, position, predecessor);
         if (lane < kCandidates) {
             value[open + lane]         = parent_value + log_q;
             open_parent[open + lane]   = static_cast<short>(parent);
@@ -246,14 +285,14 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
             const auto mask       = column_mask[parent] | (1ull << n);
             column_mask[n]        = mask;
             column_position[n]    = position;
-            column_rank[n]        = rank;
             masks[n]              = mask;
             parents[n - 1]        = parent;
-            a.drafts[batch * k + n - 1] = a.ids[(batch * k + position) * kCandidates + rank];
+            a.drafts[batch * k + n - 1] = candidates[position * kCandidates + rank];
             a.rope[batch * width + n]   = base + position + 1;
         }
         __syncwarp();
-        if (position + 1 < extent) open_children(n, position + 1, rank, best);
+        // The last column can have no children, whatever its law would draw.
+        if (n < extent && position + 1 < extent) open_children(n, position + 1, rank, best);
     }
     for (int n = lane; n < width; n += 32) {
         if (n == 0) {
@@ -264,11 +303,24 @@ __global__ __launch_bounds__(32) void selector_tree_kernel(TreeArgs a) {
             a.rope[batch * width + n] = base + extent;
         }
     }
+    if (!sampled) return;
+    // Column n's law over the candidates of its children's position; no mass where it has none. Which
+    // columns have one is settled before their token is drawn, so the draw stays a fair one.
+    __syncwarp();
+    for (int i = lane; i < k * kCandidates; i += 32) {
+        const int n = i / kCandidates, slot = i % kCandidates;
+        const int position = n == 0 ? 0 : (n < extent ? column_position[n] + 1 : extent);
+        if (n < extent && position < extent) {
+            a.ids[batch * k * kCandidates + i] = candidates[position * kCandidates + slot];
+        } else {
+            a.q[batch * k * kCandidates + i] = 0.0F;
+        }
+    }
 }
 
 } // namespace
 
-void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scores,
+void candidate_selector_tree_launch(Tensor& candidate_ids, const Tensor& unary_scores,
                                     const Tensor& projected_hidden, const Tensor& anchors,
                                     const Tensor& predecessor_codebook,
                                     const Tensor& successor_codebook, const Tensor& base_positions,
@@ -294,7 +346,8 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
     CUDA_CHECK(cudaGetLastError());
     selector_lattice_walk_kernel<<<batch, 32, 0, stream>>>(args, edges);
     CUDA_CHECK(cudaGetLastError());
-    const TreeArgs tree{static_cast<const std::int32_t*>(candidate_ids.data),
+    const TreeArgs tree{static_cast<std::int32_t*>(candidate_ids.data),
+                        static_cast<float*>(proposal_q.data),
                         edges,
                         static_cast<const std::int32_t*>(base_positions.data),
                         static_cast<const std::int32_t*>(current_extents.data),

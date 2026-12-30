@@ -21,6 +21,38 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Muse Glimmer 1.5: the k8i4 cache by default, and draft trees for it and for sampled requests (RTX 3090, 2026-12-30)
+
+Tree verification took only greedy requests without penalties, on the BF16 cache. It now runs on `k8i4` too, and for sampled
+and penalised requests. With that, the launcher's Glimmer profile moved from BF16 at up to 65,536 tokens to `k8i4` with the
+context fitted to the card. Native Windows 11, driver defaults, 315 W, `glimmer15-vision.ninfer`, one request, DFlash2 15/7
+with n-gram copies. Two servers an arm, in mirrored order; no thermal slowdown while a request ran, nothing in system RAM.
+
+| Decode, tok/s (tokens a round) | `k8i4` chain | `k8i4` tree | BF16 tree |
+|---|---:|---:|---:|
+| Eight chat prompts, greedy | 100.4, 102.4 (2.64) | **111.5**, 109.7 (2.89) | 106.7, 113.0 (2.93) |
+| Four 28K-token prompts, greedy, 1,024 tokens each | 113.5, 114.9 (3.13) | 128.4, **133.5** (3.61) | 130.2, 130.2 (3.56) |
+| Eight chat prompts, temperature 1, 512 tokens | 117.6, 111.1 (2.94) | 119.9, **121.2** (3.09) | not run |
+| Four chat prompts with penalties, two of them greedy | 106.3 | 121.1 | not run |
+
+- **Greedy:** 9% and 15% faster than the chain, and as fast as the BF16 cache. Measured 2026-12-29.
+- **Temperature 1:** 5.6% over both servers. The arms draw different text, so part of the spread is the text. The penalties
+  row is one server an arm.
+- **These are not the published 162.5 and 253.1 tok/s,** which are other prompts, under WSL.
+
+The launcher's defaults (`--profile tuned`) with about 2 GB of the card in use by the desktop:
+
+| | Context, before | Context, now | Free after start |
+|---|---:|---:|---:|
+| DFlash2, one lane | 65,536 | **142,336** | 1.2 GiB |
+| DFlash2, eight lanes, shared | 18,432 | **32,768** | 3.5 GiB |
+| No drafting, one lane | 134,144 | **262,144** (the model's limit) | 1.2 GiB |
+
+The "before" figures are the earlier entries', under WSL. A 132,561-token prompt with one fact near its start was answered
+correctly at DFlash2's default: reading at 1.57k tok/s, 84 s to the first token, then 111 tok/s, with the free memory
+unchanged. That is one check, not a measure of long-context quality. The cache's accuracy was measured on 2026-12-23 over
+18,423 tokens of text: KLD 0.00945 from the BF16 cache, 97.43% the same top choice.
+
 ## Overlay Vision and hot-embedding buffers in registered private memory (RTX 3090, 2026-12-26)
 
 The large pinned buffers a Qwen3.8-27B server still had in `cudaHostAlloc` memory, identified by tracing each pinned
@@ -2821,7 +2853,7 @@ Decode is one stream unless the column says otherwise.
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | RTX 3090 | 32,768 tested | not measured | v0.24.0, the published build (newer builds measured 1-2% faster on this file with MTP2; [UD-IQ4_XS](#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06) is faster again): **220.3 tok/s** on code, 236.6 thinking, 199.7 story, 203.0 Chinese, 194.5 French (MTP2, 600 tokens, one request, WSL, 315 W; throttle sampled only at the end of each run, not yet validated as thermal-clean); 129 plain (one story run, measured before the in-place expert decode); **with RadixArk's DFlash2 drafter beside MTP, 223.6 tok/s against 206.2 with MTP2 alone** on a newer prompt set (greedy mean of five prompts, same sitting): 312.9 on a word problem (+34%), 271.7 on maths (+21%), 231.2 French (+10%), but 4-5% slower on code and story, output identical (315 W, throttle sampled through the run, power cap only); [conditions](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#measurements), [DFlash2](../../model-cards/Qwen4-35B-A3B-UD-Q4_K_XL-NInfer-3090/README.md#dflash2-drafter-beside-mtp) | |
 | **Qwen4-35B-A3B, UD-Q4_K_XL** (new) | Tesla V100 32 GB | 262,144 tested | **4,840 tok/s** at 7.9K, 4,839 at 28.9K (`--prefill-chunk 4096 --prefill-batch-tokens 4096`, MTP2, 200 W; 3,165 and 2,989 before the volta-revival-35B port) | **305.6 tok/s** greedy returning an edited file (DFlash2 + MTP + n-gram copies, against 263.4 without), 193.2 code, 104.6 story (262,144 context, 200 W); the batch preset (MTP2 + n-gram copies, no drafter, one request) **509 tok/s** on an edited Python file and 513 on a shell script, against 195 and 194 without copies (2026-12-16); [conditions](../tesla-v100.md#qwen4-35b-a3b) | batch labelling: **7.79-8.21 requests/s** with 8 in flight (`--prefill-batch-tokens 4096 --prefill-chunk 4096 --ngram-ram-mib auto`, MTP2, 200 W), against 4.82-4.85 without batching and 6.67 for Qwen3.6-35B-A3B on the same job; 5.37-5.38 one at a time; [conditions](../tesla-v100.md#qwen4-35b-a3b) |
 | **Inkling-2-Mini** (new) | RTX 3090 | **137,216** plain, 89,088 with DSpark and vision; **262,144** with both on `--kv-dtype rk4v4` (lossy, opt-in) | **2,421 tok/s** at 8.4K, 65,536 context with vision (Windows; 2,410 under WSL); 2,416 at 1.2K | **104 tok/s** plain (12 chats, WSL; 101.8 on Windows); 115.5 best with DSpark (code) | **282 tok/s** at C8 (plain, WSL; 277 on Windows) |
-| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **134,144** plain, 65,536 with DFlash2 (BF16 KV, `--fit-context 32768`, `--prefill-chunk 4096`; `--vram-headroom-mib 1024` plain) | **2.61k tok/s** at 4.5K and 17K (2.52k with DFlash2), cuBLAS int8 with rotated weights and activations, KLD unchanged | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
+| **Muse Glimmer 1.5** (new, dense 30B, INT4 QAT) | RTX 3090 | **262,144** plain, **142,336** with DFlash2 (`k8i4` KV, native Windows, `--fit-context 32768`, `--prefill-chunk 4096`, `--vram-headroom-mib 1024`) | **2.61k tok/s** at 4.5K and 17K (2.52k with DFlash2), cuBLAS int8 with rotated weights and activations, KLD unchanged | **162.5 tok/s** on chat (8 prompts, 1,024 tokens), **253.1** on code (DFlash2 15/7 adaptive + n-gram copies + tree verification, greedy, BF16 KV, 315 W, WSL); 49.2 plain | **486 tok/s** at C8 (DFlash2, 7 drafts), 446 at C4, 361 at C2; 292 plain at C8 (sampled, 315 W, WSL) |
 | **Inkling-2-Mini** (new) | Tesla V100 32 GB | **262,144** with DSpark and vision | **2,727 tok/s** at 8K, 131,072 context, `--prefill-chunk 8192` (200 W); 2,170 at the default chunk (1,962 at 1K, 1,339 at 100K); 2,125 at 8K at the full 262,144 with DSpark and vision | **120.7 tok/s** (DSpark, maths, 250 W); 112.5 average over 12 chats, 79.8 plain (262,144 with vision, INT8 KV, 200 W) | **198 tok/s** at C8 (plain) |
 
 RTX 3090 rows use the Linux launcher defaults (`rk4v4` KV) unless marked Windows. The 27B's code,

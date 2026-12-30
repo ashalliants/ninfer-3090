@@ -309,8 +309,10 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
     // smaller chunks.
     const bool many = dflash2 && lanes >= 5;
     s.set("max-concurrency", 1U);
-    s.set("max-context", dflash2 ? 65536U : 262144U);
-    s.set("kv-dtype", "bf16");
+    // k8i4 takes 0.4 of BF16's bytes a token, for a small loss (docs/maintainer/glimmer-model.md).
+    // The context is a ceiling: the fit below starts at what the card holds.
+    s.set("max-context", 262144U);
+    s.set("kv-dtype", "k8i4");
     s.set("prefill-chunk", many ? 1024U : 4096U);
     s.queue();
     if (dflash2) {
@@ -320,11 +322,10 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
         s.set("draft-tokens", lanes >= 3 ? 7U : 15U);
         s.set("adaptive-draft-tokens", lanes >= 3 ? 0U : 7U);
         if (lanes == 1) { s.set("ngram-draft-tokens", 15U); }
-    } else {
-        // Without drafting the pool would fill the card and spill into system RAM under WSL and
-        // Windows.
-        s.set("vram-headroom-mib", 1024U);
     }
+    // The pool would otherwise fill the card and spill into system RAM under WSL and Windows. The
+    // graphs of five or more drafting lanes leave too little for that margin.
+    if (!many) { s.set("vram-headroom-mib", 1024U); }
     if (a.vision && !given.dropped.contains("vision")) {
         s.set("vision");
         // The 3.6 GiB tower stays in host memory and borrows cold weights for each image.

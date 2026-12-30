@@ -35,7 +35,15 @@ void speculative_accept_sparse_drafts_launch(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept);
+    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept,
+    const std::int32_t* tree_rows);
+
+void draft_tree_resolve_launch(const Tensor& logits, const Tensor& drafts, const Tensor& tree_rows,
+                               const Tensor& parents, const Tensor& candidate_ids,
+                               const Tensor& proposal_q, const Tensor& current_extents,
+                               const Tensor& frontiers, Tensor& target_tokens,
+                               std::int32_t token_domain, const SamplingConfig* configs,
+                               DeviceSpan workspace, cudaStream_t stream);
 
 void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tensor& selectors,
                                                Tensor& out, cudaStream_t stream);

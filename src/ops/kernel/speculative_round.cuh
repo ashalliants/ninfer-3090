@@ -607,17 +607,22 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
     }
 }
 
+// tree_rows (nullable) flags the rows draft_tree_resolve decides. The Tree instance is that Op's:
+// it takes only those rows, and a column's penalties count its own branch, through parents. The
+// other instance is the acceptance Ops', for which those rows' targets are already final.
+template <bool Tree>
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
     const __nv_bfloat16* logits, const std::int32_t* drafts, const std::int32_t* current_extents,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t cols, std::int32_t k, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride) {
+    std::size_t workspace_row_stride, const std::int32_t* tree_rows, const std::int32_t* parents) {
     const int row     = static_cast<int>(blockIdx.z);
     const int col     = static_cast<int>(blockIdx.y);
     const int partial = static_cast<int>(blockIdx.x);
     int extent        = current_extents[row];
     extent            = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
+    if ((tree_rows != nullptr && tree_rows[row] != 0) != Tree) { return; }
     const SamplingConfig cfg = configs[row];
     const bool greedy        = !(cfg.temperature > 0.0f);
     const bool raw_scores    = sampling_uses_raw_logits(cfg);
@@ -658,6 +663,17 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
         return;
     }
 
+    if constexpr (Tree) {
+        // The tokens of column col's branch; the scoring reads `col` entries, so pad with no token.
+        __shared__ std::int32_t branch[kSparseSpeculativeCandidates];
+        if (threadIdx.x == 0) {
+            int depth = 0;
+            for (int c = col; c > 0; c = parents[row * k + c - 1]) { branch[depth++] = row_drafts[c - 1]; }
+            while (depth < col) { branch[depth++] = -1; }
+        }
+        __syncthreads();
+        row_drafts = branch;
+    }
     unsigned long long keys[kSamplerItemsPerThread];
     // Column col's penalty overlay is the first `col` drafts (see accept loop), and its token mask
     // is the col-th mask; applying both before top-k selection lets them change the candidate set,
@@ -703,7 +719,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_counts, std::int32_t* accepted, const SamplingConfig* configs,
     std::int32_t token_domain, std::int32_t cols, std::int32_t partial_blocks,
     std::int32_t group_count, std::int32_t physical_rows, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride, std::int32_t* relaxed_kept) {
+    std::size_t workspace_row_stride, std::int32_t* relaxed_kept, const std::int32_t* tree_rows) {
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
     const int col   = static_cast<int>(blockIdx.y);
@@ -719,7 +735,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     if (token_domain <= kSamplerTileItems) { return; }
     const bool greedy = !(cfg.temperature > 0.0f);
 
-    if (greedy && sampling_uses_raw_logits(cfg)) {
+    // draft_tree_resolve left a tree row's final tokens in target_tokens: the same prefix match.
+    if ((greedy && sampling_uses_raw_logits(cfg)) || (tree_rows != nullptr && tree_rows[row] != 0)) {
         if constexpr (SparseProposal) {
             if (tid < 32 && col == 0 && group == 0)
                 speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors,
@@ -998,6 +1015,93 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             *workspace.speculative_finalize_count = 0;
         }
     }
+}
+
+// The final token of one tree column (draft_tree_resolve): the partial launch's Tree instance before
+// it left each column's top candidates in the workspace.
+__launch_bounds__(kSamplerGroupBlock) __global__ void draft_tree_resolve_kernel(
+    const __nv_bfloat16* logits, const std::int32_t* tree_rows, const std::int32_t* candidate_ids,
+    const float* proposal_q, const std::int32_t* current_extents, const std::int32_t* frontiers,
+    const SamplingConfig* configs, std::int32_t* target_tokens, std::int32_t token_domain,
+    std::int32_t cols, std::int32_t partial_blocks, std::int32_t physical_rows,
+    SamplingWorkspace workspace, std::size_t workspace_row_stride) {
+    const int row = static_cast<int>(blockIdx.z), col = static_cast<int>(blockIdx.y);
+    const int group = static_cast<int>(blockIdx.x), tid = threadIdx.x, k = cols - 1;
+    const int extent = min(k, max(0, current_extents[row]));
+    if (tree_rows[row] == 0 || col > extent) { return; }
+    const SamplingConfig cfg = configs[row];
+    const bool greedy        = !(cfg.temperature > 0.0f);
+    if (greedy && sampling_uses_raw_logits(cfg)) { return; }
+    workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
+
+    __shared__ SamplingMergeStorage merge_storage;
+    __shared__ float cand_val[kSamplerCandidateCap], prob[kSamplerCandidateCap];
+    __shared__ int cand_idx[kSamplerCandidateCap];
+    __shared__ int n_support, arrived;
+    const int cap = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
+    if (group >= sampler_active_groups(partial_blocks, cap)) { return; }
+    const int root = sampling_tree_merge(workspace, col, partial_blocks, cap, group, merge_storage, &arrived);
+    if (root < 0) { return; }
+    if (tid < cap) {
+        const unsigned long long key = workspace.partial_keys[sampling_partial_offset(workspace, col, root, tid)];
+        cand_val[tid]                = sampling_key_float(key);
+        cand_idx[tid]                = sampling_key_index(key);
+    }
+    __syncthreads();
+    if (!greedy) { sampling_normalize_support(cfg, cand_val, cand_idx, prob, &n_support, cap); }
+    if (tid != 0) { return; }
+
+    int token = cand_idx[0];
+    if (!greedy) {
+        const int frontier = frontiers[row];
+        const auto uniform = [&](int purpose) {
+            return sampling_uniform(cfg.seed, frontier, purpose, static_cast<unsigned>(col) + 1u);
+        };
+        const int* ids = candidate_ids + (row * k + col) * kSparseSpeculativeCandidates;
+        const float* q = proposal_q + (row * k + col) * kSparseSpeculativeCandidates;
+        float law      = 0.0f;
+        for (int c = 0; col < extent && c < kSparseSpeculativeCandidates; ++c) { law += q[c]; }
+        if (!(law > 0.0f)) {
+            token = sampling_pick_from_support(cand_idx, prob, n_support, -1,
+                                               uniform(kSamplePurposeSpeculativeBonus));
+        } else {
+            // The selector's draw for this column (draft_tree_draw), then the exact rule on it.
+            const float u    = uniform(kSamplePurposeDFlash2Proposal);
+            int rank         = 0;
+            float cumulative = q[0];
+            while (rank < kSparseSpeculativeCandidates - 1 && !(u < cumulative)) { cumulative += q[++rank]; }
+            const int drawn = ids[rank];
+            float drawn_p   = 0.0f;
+            for (int j = 0; j < n_support; ++j) {
+                if (cand_idx[j] == drawn) { drawn_p = prob[j]; }
+            }
+            if (exact_accept(drawn_p, q[rank], uniform(kSamplePurposeSpeculativeAccept))) {
+                token = drawn;
+            } else {
+                float mass = 0.0f;
+                for (int j = 0; j < n_support; ++j) {
+                    cand_val[j] = fmaxf(prob[j] - speculative_sparse_probability(ids, q, cand_idx[j]), 0.0f);
+                    mass += cand_val[j];
+                }
+                const float goal = uniform(kSamplePurposeSpeculativeCorrection) * mass;
+                float below      = 0.0f;
+                for (int j = 0; j < n_support; ++j) {
+                    if (!(cand_val[j] > 0.0f)) { continue; }
+                    below += cand_val[j];
+                    token = cand_idx[j];
+                    if (goal < below) { break; }
+                }
+            }
+        }
+    }
+    // A diverged column, or a mask that licensed nothing, matches no child and fails the round if
+    // the walk ends on it.
+    const std::int64_t base = (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
+    const bool valid = sampling_selected_logit_is_finite(logits, base, cand_idx[0]) &&
+                       sampling_selected_logit_is_finite(logits, base, token) &&
+                       sampling_token_licensed(cfg, col, token);
+    target_tokens[row * cols + col] = valid ? token : kSamplerNonFiniteToken;
+    sampling_clear_merge_counters(workspace, col);
 }
 
 __global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* hidden,

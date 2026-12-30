@@ -38,7 +38,7 @@ std::size_t candidate_selector_tree_workspace_bytes(std::int32_t k, std::int32_t
     return static_cast<std::size_t>(kCandidates) * kCandidates * k * batch * sizeof(float) + 256;
 }
 
-void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_scores,
+void candidate_selector_tree(Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const Tensor& current_extents,
@@ -148,15 +148,21 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     require_matrix(kv_table_rows, DType::I32, batch, 1, op, "kv_table_rows");
     detail::KvCompactTreeArgs args{};
     const Tensor& tables = layers.front().block_tables;
+    const KvCacheStorage storage = layers.front().storage;
+    const bool k8i4              = storage == KvCacheStorage::Int8KeyInt4Value;
+    if (!k8i4 && storage != KvCacheStorage::BFloat16) refuse(op, "the cache must be BF16 or k8i4");
     for (std::size_t l = 0; l < layers.size(); ++l) {
         const auto& layer = layers[l];
-        if (layer.storage != KvCacheStorage::BFloat16 || layer.head_dim != 128 ||
-            layer.num_kv_heads != 2 || layer.block_tables.data != tables.data ||
-            layer.k_pages.data == nullptr || layer.v_pages.data == nullptr) {
-            refuse(op, "every layer must be a BF16 [128, 2 heads] cache over one table matrix");
+        if (layer.storage != storage || layer.head_dim != 128 || layer.num_kv_heads != 2 ||
+            layer.block_tables.data != tables.data || layer.k_pages.data == nullptr ||
+            layer.v_pages.data == nullptr ||
+            (k8i4 && (layer.k_scale_pages.data == nullptr || layer.v_scale_pages.data == nullptr))) {
+            refuse(op, "every layer must be a [128, 2 heads] cache of one storage over one table matrix");
         }
-        args.keys[l]   = static_cast<__nv_bfloat16*>(layer.k_pages.data);
-        args.values[l] = static_cast<__nv_bfloat16*>(layer.v_pages.data);
+        args.keys[l]         = layer.k_pages.data;
+        args.values[l]       = layer.v_pages.data;
+        args.key_scales[l]   = layer.k_scale_pages.data;
+        args.value_scales[l] = layer.v_scale_pages.data;
     }
     args.tables         = static_cast<const std::int32_t*>(tables.data);
     args.table_rows     = static_cast<const std::int32_t*>(kv_table_rows.data);
@@ -164,7 +170,7 @@ void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const 
     args.path           = static_cast<const std::int32_t*>(path.data);
     args.table_stride   = tables.ne[0];
     args.width          = width;
-    detail::kv_cache_compact_tree_launch(args, static_cast<int>(layers.size()), batch, stream);
+    detail::kv_cache_compact_tree_launch(args, k8i4, static_cast<int>(layers.size()), batch, stream);
 }
 
 } // namespace ninfer::ops

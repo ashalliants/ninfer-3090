@@ -96,11 +96,11 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
     const SamplingWorkspace scratch   = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
                             static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
-    speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
+    speculative_sampling_partial_topk_kernel<false><<<partial_grid, kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
-        physical_rows, cols, drafts.ne[0], scratch, layout.bytes);
+        physical_rows, cols, drafts.ne[0], scratch, layout.bytes, nullptr, nullptr);
     CUDA_CHECK(cudaGetLastError());
     const dim3 batched_group_grid(static_cast<unsigned int>(groups),
                                   static_cast<unsigned int>(cols),
@@ -116,7 +116,7 @@ void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const 
             static_cast<std::int32_t*>(licensed_tokens.data),
             static_cast<std::int32_t*>(licensed_counts.data),
             static_cast<std::int32_t*>(accepted.data), configs, token_domain, cols, partial_blocks,
-            groups, physical_rows, scratch, layout.bytes, relaxed_kept);
+            groups, physical_rows, scratch, layout.bytes, relaxed_kept, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -125,7 +125,8 @@ void speculative_accept_sparse_drafts_launch(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept) {
+    bool raw_greedy, DeviceSpan workspace, cudaStream_t stream, std::int32_t* relaxed_kept,
+    const std::int32_t* tree_rows) {
     const std::int32_t batch         = drafts.ne[1];
     const std::int32_t k             = drafts.ne[0];
     const std::int32_t cols          = k + 1;
@@ -152,11 +153,11 @@ void speculative_accept_sparse_drafts_launch(
     const SamplingWorkspace scratch      = layout.bind(workspace);
     const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
                             static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
-    speculative_sampling_partial_topk_kernel<<<partial_grid, kSamplerBlock, 0, stream>>>(
+    speculative_sampling_partial_topk_kernel<false><<<partial_grid, kSamplerBlock, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(logits.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain, logits.ne[0],
-        cols, k, scratch, layout.bytes);
+        cols, k, scratch, layout.bytes, tree_rows, nullptr);
     CUDA_CHECK(cudaGetLastError());
 
     const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(cols),
@@ -177,8 +178,35 @@ void speculative_accept_sparse_drafts_launch(
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data),
         static_cast<std::int32_t*>(accepted_drafts.data), configs, token_domain, cols,
-        partial_blocks, groups, physical_rows, scratch, layout.bytes, relaxed_kept);
+        partial_blocks, groups, physical_rows, scratch, layout.bytes, relaxed_kept, tree_rows);
 
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void draft_tree_resolve_launch(const Tensor& logits, const Tensor& drafts, const Tensor& tree_rows,
+                               const Tensor& parents, const Tensor& candidate_ids,
+                               const Tensor& proposal_q, const Tensor& current_extents,
+                               const Tensor& frontiers, Tensor& target_tokens,
+                               std::int32_t token_domain, const SamplingConfig* configs,
+                               DeviceSpan workspace, cudaStream_t stream) {
+    const std::int32_t k = drafts.ne[0], batch = drafts.ne[1], cols = k + 1;
+    const SamplingWorkspaceLayout layout = make_sampling_workspace_layout(token_domain, cols);
+    const std::int32_t partial_blocks    = div_up(token_domain, kSamplerPartialTileItems);
+    const SamplingWorkspace scratch      = layout.bind(workspace);
+    const auto grid = [&](std::int32_t blocks) {
+        return dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(cols),
+                    static_cast<unsigned int>(batch));
+    };
+    const auto i32 = [](const Tensor& t) { return static_cast<const std::int32_t*>(t.data); };
+    const auto* values = static_cast<const __nv_bfloat16*>(logits.data);
+    speculative_sampling_partial_topk_kernel<true><<<grid(partial_blocks), kSamplerBlock, 0, stream>>>(
+        values, i32(drafts), i32(current_extents), configs, token_domain, logits.ne[0], cols, k,
+        scratch, layout.bytes, i32(tree_rows), i32(parents));
+    CUDA_CHECK(cudaGetLastError());
+    draft_tree_resolve_kernel<<<grid(sampler_group_count(partial_blocks)), kSamplerGroupBlock, 0, stream>>>(
+        values, i32(tree_rows), i32(candidate_ids), static_cast<const float*>(proposal_q.data),
+        i32(current_extents), i32(frontiers), configs, static_cast<std::int32_t*>(target_tokens.data),
+        token_domain, cols, partial_blocks, logits.ne[0], scratch, layout.bytes);
     CUDA_CHECK(cudaGetLastError());
 }
 

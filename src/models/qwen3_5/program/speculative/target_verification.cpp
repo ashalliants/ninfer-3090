@@ -37,7 +37,8 @@ void target_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
             frame.proposal_q, frame.current_extents, frame.frontiers, frame.anchors,
             frame.licensed_tokens, frame.licensed_counts, frame.accepted_drafts,
             dimension(execution.parameters.model.resources().public_token_count), frame.sampling,
-            {false}, execution.work, execution.device.stream, relaxed_kept);
+            {false}, execution.work, execution.device.stream, relaxed_kept,
+            frame.tree_rows.data != nullptr ? &frame.tree_rows : nullptr);
     } else {
         ops::speculative_accept_greedy_drafts(
             frame.target_tokens, frame.target_logits, frame.drafts, frame.current_extents,

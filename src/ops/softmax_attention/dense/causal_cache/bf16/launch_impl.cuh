@@ -38,7 +38,8 @@ void grouped(const CausalAttentionOperands& p, Bf16KvCacheView<Writable> cache, 
 #if defined(NINFER_SM70)
         if constexpr (Quantized == kQuantizedK8I4Code &&
                       !MultiBatch && !Windowed && !Writable) {
-            if (p.width <= 8 && p.visible_capacity <= 8192) {
+            // That kernel reads every key up to a column's own; a tree's columns need the masks.
+            if (tree_masks == nullptr && p.width <= 8 && p.visible_capacity <= 8192) {
                 launch(K8i4DecodePartition{plan.partition});
                 return;
             }
@@ -177,6 +178,8 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
     if (cache.storage == KvCacheStorage::Int8KeyInt4Value) {
         // Quantize-append first, then read back through the cached routes (their loaders
         // dequantize on stage). The grouped in-kernel append write is BF16-only.
+        if (tree_masks && !plan.grouped())
+            throw std::invalid_argument("k8i4 attention: tree masks need a grouped plan");
         kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache, stream);
         if (!plan.grouped()) {
             bf16_kv_impl::tiled<G>(
@@ -184,8 +187,8 @@ void bf16_kv_append_attention_for(const Tensor& q, const Tensor& k, const Tensor
                 bf16_kv_cache_view<false>(cache, &valid_columns, &table_rows), plan, stream);
         } else {
             bf16_kv_impl::execute_grouped<G>(q, CausalCachedInput{}, positions, scale, cache,
-                                             &valid_columns, &table_rows, plan, workspace, out, nullptr,
-                                             stream);
+                                             &valid_columns, &table_rows, plan, workspace, out,
+                                             tree_masks, stream);
         }
         return;
     }

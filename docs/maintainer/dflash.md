@@ -269,7 +269,7 @@ target's; the only variation versus a fixed K is the numerical path of a differe
 
 ### Tree verification
 
-`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a greedy round verifies,
+`--draft-tree auto` (the default; Muse Glimmer only, see below) changes what a round verifies,
 not how many columns it verifies. The selector's lattice E_i[p,c] defines a conditional law
 `log q_i(c | p) = log_softmax_c E_i[p,c]` for every predecessor rank p, not just the walked one.
 `candidate_selector_tree` grows a tree from the anchor best first: it keeps the open nodes (the
@@ -288,10 +288,11 @@ mask        1     bits of the column's ancestors and itself
 
 The target verifies all K+1 columns in one pass. Each column attends to the committed context and
 to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, one 64-bit mask per
-column, in the BF16 [128,32,2] grouped attention kernel). A column's RoPE position and its window
+column, in the [128,32,2] grouped attention kernel, for BF16 and k8i4 caches). A column's RoPE position and its window
 are measured from its depth, so it sees exactly what it would see in a chain along its branch.
 
-`draft_tree_linearize` then follows the target's argmax down the tree: from column 0, it moves to
+`draft_tree_linearize` then follows the target's token for each column (the argmax, for a plain greedy
+row) down the tree: from column 0, it moves to
 the child whose token equals the current column's target token, while one exists. With A steps, it
 rewrites the round as the chain `[d at path[1], ..., d at path[A]]`. It sets the next draft to a
 token that cannot match, so acceptance stops at A, and it gathers the target tokens of the path's
@@ -306,12 +307,29 @@ attention sums the same keys in another grouping. On twelve prompts the first di
 top-1/top-2 logit gap of 0 to 0.25 in both runs (zero to two BF16 steps at that scale; median gap
 4.9).
 
-Only rows whose acceptance compares drafts with the raw argmax take a tree: greedy, no presence or
-frequency penalty, no token mask. Their verdict at a node depends on the node's prefix alone. A
-sampled row's rejection rule is defined for one proposal per position, so sampled, penalised and
-constrained rows keep the walked chain in the same round. Copy rounds keep the chain too. The tree
-needs Glimmer's BF16 cache geometry for its attention route, and one device for its cache
-compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
+Sampled and penalised rows need one step more, `draft_tree_resolve`: before the walk, it
+settles the one token each column emits, given that column's own branch.
+
+- **Penalties.** Column n's penalties count the committed tokens and its ancestors' drafts. A greedy
+  row then takes the argmax.
+- **Sampling.** When the selector opens column n's children it knows their law q_n (the lattice row at
+  the request's temperature), and draws one token d_n from it. The target keeps d_n with probability
+  min(1, p_n(d_n)/q_n(d_n)), and otherwise draws from normalized max(p_n - q_n, 0). So the emitted
+  token follows p_n exactly, by the usual rejection argument, whatever the tree holds: the tree only
+  decides whether a column for that token exists and the walk goes on. A column that cannot have
+  children (the last, or one at the last position) has no q and draws from p_n.
+- **Independence.** A column's q is fixed before its token is drawn, and each column has its own random
+  numbers (seed, the round's frontier, the column). Whether column n + 1 exists, or where, may depend on
+  d_n; whether column n used the rejection rule may not.
+
+A sampled row's children weigh q/2, plus 1/2 for d_n (`kTreeDrawShare`): the drawn token is the one the
+target most often keeps, and the rest covers where corrections land. The weight affects speed only.
+`ninfer_draft_tree_test` checks the output law empirically, over whole rounds, with penalties and with masked rows beside the trees.
+
+Relaxed rows (`relaxed_threshold`) keep the walked chain, since relaxed drafting is defined on the
+walked window, and so do copy rounds. A row with a token mask keeps it too: the host fills masks by
+position along a chain, and Muse Glimmer refuses constrained output, so no request has one today. The tree needs Glimmer's D128 cache geometry (BF16 or k8i4) for
+its attention route, and one device for its cache compaction; `--draft-tree on` refuses to start anywhere else, and `off` keeps the chain.
 
 Sizing: on 12,271 greedy rounds replayed offline from 60 prompts at K=15, the chain accepted 4.23
 tokens a round, the best-first tree of 15 nodes 4.86, of 31 nodes 5.31 and of 63 nodes 5.64. The

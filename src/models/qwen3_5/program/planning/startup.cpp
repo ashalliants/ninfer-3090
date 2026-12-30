@@ -58,7 +58,7 @@ bool lookup_cache(Storage storage) {
 }
 
 // DFlash2 tree verification (ninfer/ops/draft_tree.h, SpeculativeOptions::draft_tree): the tree's
-// attention route is Muse Glimmer's BF16 cache, and its cache compaction runs on one device.
+// attention route is Muse Glimmer's BF16 or k8i4 cache, and its cache compaction runs on one device.
 bool draft_tree_enabled(const EngineOptions& options, const execution::Parameters& parameters) {
     using Mode       = SpeculativeOptions::DraftTree;
     const Mode mode  = options.speculative.draft_tree;
@@ -66,10 +66,11 @@ bool draft_tree_enabled(const EngineOptions& options, const execution::Parameter
     const bool supported = options.speculative.backend == SpeculativeBackend::DFlash2 &&
                            parameters.model.config().text.glimmer &&
                            options.devices.size() <= 1 && options.kv_layers.empty() &&
-                           options.kv_cache == KvCacheStorage::BFloat16;
+                           (options.kv_cache == KvCacheStorage::BFloat16 ||
+                            options.kv_cache == KvCacheStorage::Int8KeyInt4Value);
     if (mode == Mode::On && !supported) {
         throw std::invalid_argument("--draft-tree on needs Muse Glimmer with --spec dflash2, the bf16 "
-                                    "KV cache and one device");
+                                    "or k8i4 KV cache and one device");
     }
     return supported;
 }

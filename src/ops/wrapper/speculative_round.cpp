@@ -1,4 +1,5 @@
 #include "ninfer/ops/speculative_round.h"
+#include "ninfer/ops/draft_tree.h"
 #include "ops/launcher/speculative_round.h"
 
 #include <algorithm>
@@ -228,7 +229,7 @@ void speculative_accept_sparse_drafts(
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
     SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
-    Tensor* relaxed_kept) {
+    Tensor* relaxed_kept, const Tensor* tree_rows) {
     constexpr const char* op = "speculative_accept_sparse_drafts";
     if (!sparse_domain_registered(token_domain)) {
         throw std::invalid_argument(
@@ -258,6 +259,7 @@ void speculative_accept_sparse_drafts(
         throw std::invalid_argument("speculative_accept_sparse_drafts: configs must be non-null");
     }
     if (relaxed_kept != nullptr) { require_vector(*relaxed_kept, DType::I32, batch, op, "relaxed_kept"); }
+    if (tree_rows != nullptr) { require_vector(*tree_rows, DType::I32, batch, op, "tree_rows"); }
 
     auto scratch_scope      = workspace.scope();
     const std::size_t bytes = speculative_accept_sparse_drafts_workspace_capacity_bytes(
@@ -267,7 +269,34 @@ void speculative_accept_sparse_drafts(
         target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, round_lengths,
         round_anchors, licensed_tokens, licensed_counts, accepted_drafts, token_domain, configs,
         envelope.all_rows_greedy_without_penalties, scratch, stream,
-        relaxed_kept != nullptr ? static_cast<std::int32_t*>(relaxed_kept->data) : nullptr);
+        relaxed_kept != nullptr ? static_cast<std::int32_t*>(relaxed_kept->data) : nullptr,
+        tree_rows != nullptr ? static_cast<const std::int32_t*>(tree_rows->data) : nullptr);
+}
+
+void draft_tree_resolve(const Tensor& logits, const Tensor& drafts, const Tensor& tree_rows,
+                        const Tensor& parents, const Tensor& candidate_ids, const Tensor& proposal_q,
+                        const Tensor& current_extents, const Tensor& frontiers, Tensor& target_tokens,
+                        std::int32_t token_domain, const SamplingConfig* configs,
+                        WorkspaceArena& workspace, cudaStream_t stream) {
+    constexpr const char* op = "draft_tree_resolve";
+    const std::int32_t k = drafts.ne[0], batch = drafts.ne[1];
+    const std::size_t bytes = speculative_accept_sparse_drafts_workspace_capacity_bytes(
+        token_domain, {false}, k, k, batch, batch); // refuses an unregistered domain, K or B
+    if (bytes == 0) { throw std::invalid_argument("draft_tree_resolve: token_domain is too small"); }
+    require_tensor3(logits, DType::BF16, sparse_physical_rows(token_domain), k + 1, batch, op, "logits");
+    require_matrix(drafts, DType::I32, k, batch, op, "drafts");
+    require_vector(tree_rows, DType::I32, batch, op, "tree_rows");
+    require_matrix(parents, DType::I32, k, batch, op, "parents");
+    require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
+    require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");
+    require_vector(current_extents, DType::I32, batch, op, "current_extents");
+    require_vector(frontiers, DType::I32, batch, op, "frontiers");
+    require_matrix(target_tokens, DType::I32, k + 1, batch, op, "target_tokens");
+    if (configs == nullptr) { throw std::invalid_argument("draft_tree_resolve: configs must be non-null"); }
+    auto scope = workspace.scope();
+    detail::draft_tree_resolve_launch(logits, drafts, tree_rows, parents, candidate_ids, proposal_q,
+                                      current_extents, frontiers, target_tokens, token_domain, configs,
+                                      workspace.alloc_bytes(bytes), stream);
 }
 
 void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors, Tensor& out,

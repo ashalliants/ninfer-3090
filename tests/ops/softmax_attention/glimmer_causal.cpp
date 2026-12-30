@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <numeric>
@@ -815,7 +816,7 @@ int run_kv_cache_append_case() {
 std::uint16_t f32_to_f16(float value) {
     std::uint32_t x = 0;
     static_assert(sizeof(x) == sizeof(value));
-    __builtin_memcpy(&x, &value, sizeof(x));
+    std::memcpy(&x, &value, sizeof(x));
     const std::uint32_t sign = (x >> 31) & 1u;
     std::int32_t exp         = static_cast<std::int32_t>((x >> 23) & 0xffu) - 112;
     std::uint32_t mant       = x & 0x7fffffu;
@@ -854,7 +855,7 @@ float f16_to_f32(std::uint16_t h) {
         x = (sign << 31) | (static_cast<std::uint32_t>(exp + 112) << 23) | (mant << 13);
     }
     float out = 0.0f;
-    __builtin_memcpy(&out, &x, sizeof(out));
+    std::memcpy(&out, &x, sizeof(out));
     return out;
 }
 

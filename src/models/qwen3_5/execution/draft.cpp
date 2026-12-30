@@ -415,7 +415,7 @@ void propose_dflash2_batch(DFlashBatchContext& state, qwen3_5::DFlashDecodeState
         Tensor drafts     = frame.draft_tokens.slice(1, 0, batch);
         Tensor proposal_q = frame.proposal_q.slice(2, 0, batch);
         if (frame.tree_masks.data != nullptr && !state.copy_round) {
-            // Greedy rows replace the walked path with the best-first tree of the same lattice; the
+            // Rows replace the walked path with the best-first tree of the same lattice; the
             // Op walks every row's path first, so it stands in for candidate_selector_path.
             Tensor parents   = frame.tree_parents.slice(1, 0, batch);
             Tensor masks     = frame.tree_masks.slice(1, 0, batch);
@@ -840,10 +840,17 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 // Rewrite each tree row as the chain of the path its target accepts, and move
                 // that path's columns (logits, hidden, drafter features, cache rows) into the
                 // chain's places; acceptance and publication then see an ordinary chain.
-                Tensor path = frame.tree_path.slice(1, 0, batch_size);
+                Tensor path      = frame.tree_path.slice(1, 0, batch_size);
+                Tensor tree_rows = frame.tree_rows.slice(0, 0, batch_size);
+                Tensor parents   = frame.tree_parents.slice(1, 0, batch_size);
+                ops::draft_tree_resolve(
+                    target_logits, drafts, tree_rows, parents, verify.candidate_ids,
+                    verify.proposal_q, extents, frontiers, target_tokens,
+                    dimension(state.execution.parameters.model.resources().public_token_count),
+                    frame.sampling, state.execution.work, state.execution.device.stream);
+                verify.tree_rows = tree_rows;
                 ops::draft_tree_linearize(
-                    frame.tree_rows.slice(0, 0, batch_size), frame.tree_parents.slice(1, 0, batch_size),
-                    extents, drafts, target_tokens, path,
+                    tree_rows, parents, extents, drafts, target_tokens, path,
                     dimension(state.execution.parameters.model.resources().public_token_count),
                     state.execution.device.stream);
                 ops::draft_tree_compact_columns(path, Tensor{}, target_logits,

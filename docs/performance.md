@@ -72,7 +72,7 @@ The longest context measured, and the system RAM to have. Try your own combinati
 | **Qwen3.8-27B** | **262,144**; 188,416 on a Windows desktop | 262,144 | 8 GiB cache by default; you can lower it |
 | **Qwen4-35B-A3B** | 32,768 tested | **1,048,576** | 32 GB on the 3090; 64 GB on the V100 (32 GiB is pinned) |
 | Qwen3.6-35B-A3B | 262,144; 212,992 on a Windows desktop | 65,536 tested | 8 GiB cache by default; you can lower it |
-| Muse Glimmer 1.5 30B | 65,536; 134,144 without drafting | — | nothing special |
+| Muse Glimmer 1.5 30B | 142,336 on a Windows desktop; 262,144 without drafting | — | nothing special |
 | Inkling-2-Mini 26B | 137,216; 262,144 with low-bit KV | 262,144 | 8 GiB cache by default |
 | Qwen3.8-Flash-Next, 2-bit | 32,768 by default | 262,144 | **64 GB** (about 40 GiB free) and an NVMe drive |
 | NemoChonk-Nano-95B | 32,768 for each of 4 requests | — | **64 GB** (about 50 GiB free) and an NVMe drive |
@@ -147,11 +147,12 @@ Commands, ranges and every earlier result are behind the links.
 
 ### Muse Glimmer 1.5 30B
 
-RTX 3090 only, 315 W, WSL: **162.5** tok/s over eight chats, **253.1** on code and 49.2 without drafting.
+RTX 3090 only, 315 W, WSL, with the `bf16` cache: **162.5** tok/s over eight chats, **253.1** on code and 49.2 without drafting.
 Reading a new 1280x720 image takes 0.85 s, on Windows, and text speed doesn't change with images on.
 [Conditions](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-tree-verification-for-dflash2-2026-12-21) ·
 [several requests](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-several-requests-at-once-2026-12-20) ·
-[images](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24)
+[images](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24) ·
+[context](performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)
 
 ### Inkling-2-Mini
 

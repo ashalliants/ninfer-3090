@@ -200,8 +200,8 @@ std::string usage_text(const char* argv0) {
            "CUDA Graphs (startup refuses when they do not fit); output is still verified by the "
            "target. 0 (the default) disables it.\n"
            "--draft-tree auto|on|off: Muse Glimmer with --spec dflash2 verifies the best tree of the "
-           "drafter's candidates for greedy requests instead of one chain, at the same verify width; "
-           "auto (the default) uses it where it is supported (the bf16 KV cache, one device), on "
+           "drafter's candidates instead of one chain, at the same verify width; "
+           "auto (the default) uses it where it is supported (the bf16 or k8i4 KV cache, one device), on "
            "refuses to start elsewhere, off keeps the chain.\n"
            "--mtp-batch-drafts auto|off|N,N,... With --spec mtp, how many drafts a round makes when several requests decode together: entry i is for i + 1 requests, the last repeats, and 0 decodes without drafting while keeping the MTP head current. Drafting pays when one request decodes, but a batch of several verifies every draft of every request, and on the 35B-A3B their experts then cover most of the bank. auto (the default) uses the measured table where there is one (Qwen3.6-35B-A3B on a Tesla V100), else --draft-tokens at every width; off always uses --draft-tokens. Output is the same either way.\n"
            "--kv-capacity auto leaves " +

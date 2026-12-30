@@ -88,26 +88,29 @@ tower was added to that file afterwards, every other object unchanged.
 
 One RTX 3090 (24 GB) at a 315 W power limit, Linux under WSL, one request, BF16 KV, greedy: DFlash2
 decode on 2026-12-21 with tree verification (the engine's default), the rest on 2026-12-20. The throttle
-state was sampled every second; the figures below are from runs with no thermal slowdown.
+state was sampled; the figures below are from runs with no thermal slowdown.
+
+Since 2026-12-30 the launcher uses the `k8i4` KV cache (INT8 keys, packed INT4 rotated values), which holds 2.5 times the
+tokens of BF16 and decoded as fast in a same-day comparison. It is slightly lossy: over 18,423 tokens of text its top choice matched the
+BF16 cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back to the exact cache, with less context.
 
 | | Plain | DFlash2 (15 drafts, adaptive 7, n-gram copies, tree verification) |
 |---|---:|---:|
 | Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **162.5 tok/s** (32% of drafts accepted, 4.16 tokens a round) |
 | Code: an ISO 8601 parser with tests, 1,536 tokens | | **253.1 tok/s** (252.5 in a second pass) |
 | Prefill, served | **2.61k tok/s** at 4.5K tokens, 2.61k at 17K | 2.52k at 4.5K, 2.55k at 17K |
-| Context | 134,144 tokens (with 1 GiB of the card kept free) | 65,536 tokens |
+| Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | 262,144 tokens | 142,336 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
 most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
 rotated block by block (a Hadamard transform), which measured the same KL divergence from the BF16 model
-as the slower route before it (0.000757). For a greedy request DFlash2 verifies a tree of the drafter's
+as the slower route before it (0.000757). DFlash2 verifies a tree of the drafter's
 best candidates rather than a single chain, at the same cost a round, so more drafts survive (12-16%
 faster than the chain on these prompts). These figures need an engine build from 2026-12-21 or later;
-the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context
-(146,432 tokens without DFlash2).
+the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context.
 
 Several requests at once share one KV pool, with their prefill and decode batched. These figures are
-from the launcher's defaults, sampled at temperature 1.0 on a coding prompt:
+from the launcher's defaults of 2026-12-20, with BF16 KV, sampled at temperature 1.0 on a coding prompt:
 
 | Requests at once | 1 | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
@@ -115,9 +118,9 @@ from the launcher's defaults, sampled at temperature 1.0 on a coding prompt:
 | Plain, all requests together | 49 | 89 | 166 | 292 |
 | Context shared by them, DFlash2 / plain | 65,536 / 134,144 | 43,008 / 134,144 | 39,936 / 133,120 | 18,432 / 132,096 |
 
-Four prompts arriving together prefill at 2.78k tok/s in all.
+Four prompts arriving together prefill at 2.78k tok/s in all. With `k8i4`, eight requests with DFlash2 share 32,768 tokens.
 
-Images, on 2026-12-24 under native Windows with the launcher's defaults (one request, 65,536 tokens of context,
+Images, on 2026-12-24 under native Windows with that day's launcher defaults (one request, BF16 KV, 65,536 tokens of context,
 three passes, no thermal slowdown):
 
 | New image | Encode | First token |
@@ -144,7 +147,7 @@ OpenAI-compatible API on `http://127.0.0.1:8080/v1` with DFlash2 on. `NINFER_SPE
 context instead, and `NINFER_CONCURRENCY=4` serves four requests at once. Direct use:
 
 ```bash
-ninfer-serve models/glimmer15-vision.ninfer --kv-dtype bf16 --max-context 65536 --kv-capacity 65536 --prefill-chunk 4096 \
+ninfer-serve models/glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
   --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
   --vision --vision-residency overlay
 ```
@@ -165,9 +168,8 @@ sources. Converting the same sources again gives the same bytes apart from the a
 
 ## Limits
 
-- On a 24 GB card, DFlash2 with eight requests at once leaves 18,432 tokens of context for all of them.
-- BF16 KV is the default. The D128 attention path also supports opt-in `--kv-dtype k8i4`
-  (INT8 keys and packed INT4 Hadamard-rotated values). Every layer keeps the
+- On a 24 GB card, DFlash2 with eight requests at once leaves 32,768 tokens of context for all of them.
+- The launcher's `k8i4` KV cache is slightly lossy; `--kv-dtype bf16` is exact. Every layer keeps the
   whole context, though 39 of the 52 only read the last 2,048 tokens.
 - Images, not video: send frames as images. An image takes up to 4,096 tokens. One CUDA device. No CPU offload, and NInfer does not execute generated tool calls.
 
