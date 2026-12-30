@@ -1207,7 +1207,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         gdn_projection_record(projection_input, p, *config_.gdn, conv_states, valid,
                               *active_linear_state_source_slots_, records.conv, query_output,
                               key_output, value_output, gate_output, work_, s,
-                              projection_basis);
+                              projection_basis,
+                              active_tree_masks_ != nullptr ? *active_tree_masks_ : Tensor{});
     } else {
         gdn_projection_snapshot(
             projection_input, p, *config_.gdn, conv_states, valid,
@@ -1249,7 +1250,8 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
             static_cast<float>(
                 1.0 / std::sqrt(static_cast<double>(config_.gdn->linear_key_head_dim))),
             recurrent_states, valid, *active_linear_state_source_slots_, records.key,
-            records.value, records.gate, out_batch, s);
+            records.value, records.gate, out_batch, s, GdnHeadMap::Blocked,
+            active_tree_masks_ != nullptr ? *active_tree_masks_ : Tensor{});
     } else {
         ops::gated_delta_net_batch_update(
             q_batch, k_batch, v_batch, g_batch, beta_batch,

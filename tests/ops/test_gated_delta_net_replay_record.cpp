@@ -418,6 +418,122 @@ int tiled_rejects_masked_rows() {
     return 1;
 }
 
+// A draft tree's masks (ancestor_masks): every column's output is, bit for bit, the last column of the
+// chain of its ancestors, and the records are the inputs in column order whatever the tree.
+int run_tree_case(std::int32_t width, std::int32_t batch, DType state_dtype, std::uint32_t seed) {
+    constexpr std::int32_t kQk = 16, kValue = 48, kSlots = 4, kChains = 8;
+    const std::string label = "tree T=" + std::to_string(width) + " B=" + std::to_string(batch) +
+                              (state_dtype == DType::FP16 ? " fp16 state" : " fp32 state");
+    const std::size_t qk = kStateDim * kQk, vv = kStateDim * kValue, gg = kValue;
+    const std::size_t columns = static_cast<std::size_t>(width) * batch;
+    const auto q = make_bf16(qk * columns, seed), k = make_bf16(qk * columns, seed + 1);
+    const auto v = make_bf16(vv * columns, seed + 2);
+    std::vector<float> g(gg * columns), beta(gg * columns);
+    fill_uniform(g, seed + 3, -1.2F, -0.02F);
+    fill_uniform(beta, seed + 4, 0.02F, 0.98F);
+    const std::size_t state_elements = static_cast<std::size_t>(kStateDim) * kStateDim * kValue * kSlots;
+    std::vector<float> state(state_elements);
+    fill_uniform(state, seed + 5, -0.03F, 0.03F);
+    DeviceBuffer d_state;
+    if (state_dtype == DType::FP16) {
+        std::vector<std::uint16_t> half(state_elements);
+        for (std::size_t i = 0; i < half.size(); ++i) { // FP16 with exponent -6 and either sign
+            half[i] = static_cast<std::uint16_t>((i * 2654435761U >> 7 & 0x83ffU) | 0x2400U);
+        }
+        d_state = to_device(half);
+    } else {
+        d_state = to_device(state);
+    }
+    // Random trees; row 0 of a wide enough block also branches at the root.
+    std::vector<unsigned long long> masks(columns);
+    std::uint32_t draw = seed;
+    for (std::int32_t b = 0; b < batch; ++b) {
+        for (std::int32_t n = 0; n < width; ++n) {
+            draw = draw * 1664525U + 1013904223U;
+            const std::int32_t parent = n == 0 ? 0 : static_cast<std::int32_t>((draw >> 8) % n);
+            masks[b * width + n] = n == 0 ? 1ULL : masks[b * width + parent] | (1ULL << n);
+        }
+    }
+    std::vector<std::int32_t> slots(batch), valid(batch, width);
+    for (std::int32_t b = 0; b < batch; ++b) { slots[b] = (b * 3 + 1) % kSlots; }
+
+    struct Outputs {
+        std::vector<std::uint16_t> out, key, value;
+        std::vector<float> gate;
+    };
+    const Tensor states(d_state.p, state_dtype, {kStateDim, kStateDim, kValue, kSlots});
+    const auto run = [&](const std::vector<std::uint16_t>& q_in, const std::vector<std::uint16_t>& k_in,
+                         const std::vector<std::uint16_t>& v_in, const std::vector<float>& g_in,
+                         const std::vector<float>& beta_in, const std::vector<std::int32_t>& slot_in,
+                         const std::vector<std::int32_t>& valid_in,
+                         const std::vector<unsigned long long>* mask_in) {
+        const auto rows = static_cast<std::int32_t>(slot_in.size());
+        const std::size_t n = static_cast<std::size_t>(width) * rows;
+        auto d_q = to_device(q_in), d_k = to_device(k_in), d_v = to_device(v_in);
+        auto d_g = to_device(g_in), d_beta = to_device(beta_in);
+        auto d_slots = to_device(slot_in), d_valid = to_device(valid_in);
+        DeviceBuffer d_masks, d_out(vv * n * 2), d_key(qk * n * 2), d_value(vv * n * 2), d_gate(gg * n * 8);
+        if (mask_in != nullptr) { d_masks = to_device(*mask_in); }
+        Tensor key(d_key.p, DType::BF16, {kStateDim, kQk, width, rows});
+        Tensor value(d_value.p, DType::BF16, {kStateDim, kValue, width, rows});
+        Tensor gate(d_gate.p, DType::FP32, {2, kValue, width, rows});
+        Tensor out(d_out.p, DType::BF16, {kStateDim, kValue, width, rows});
+        ops::gated_delta_net_replay_record(
+            Tensor(d_q.p, DType::BF16, {kStateDim, kQk, width, rows}),
+            Tensor(d_k.p, DType::BF16, {kStateDim, kQk, width, rows}),
+            Tensor(d_v.p, DType::BF16, {kStateDim, kValue, width, rows}),
+            Tensor(d_g.p, DType::FP32, {kValue, width, rows}),
+            Tensor(d_beta.p, DType::FP32, {kValue, width, rows}), 1.0F / std::sqrt(128.0F), states,
+            Tensor(d_valid.p, DType::I32, {rows}), Tensor(d_slots.p, DType::I32, {rows}), key, value,
+            gate, out, nullptr, GdnHeadMap::Blocked,
+            mask_in != nullptr ? Tensor(d_masks.p, DType::I64, {width, rows}) : Tensor{});
+        cuda_synchronize();
+        return Outputs{from_device<std::uint16_t>(d_out, vv * n), from_device<std::uint16_t>(d_key, qk * n),
+                       from_device<std::uint16_t>(d_value, vv * n), from_device<float>(d_gate, gg * n * 2)};
+    };
+    const Outputs tree = run(q, k, v, g, beta, slots, valid, &masks);
+    int failures       = 0;
+    failures += verify_equal(label + " key record", tree.key, k);
+    failures += verify_equal(label + " value record", tree.value, v);
+    for (std::size_t i = 0; i < g.size(); ++i) {
+        if (tree.gate[2 * i] != g[i] || tree.gate[2 * i + 1] != beta[i]) {
+            std::cerr << label << ": gate record differs\n";
+            ++failures;
+            break;
+        }
+    }
+    // Each column's chain, up to kChains of them a launch.
+    for (std::size_t first = 0; first < columns; first += kChains) {
+        const std::size_t count = std::min<std::size_t>(kChains, columns - first);
+        const std::size_t n     = count * width;
+        std::vector<std::uint16_t> cq(qk * n), ck(qk * n), cv(vv * n);
+        std::vector<float> cg(gg * n), cb(gg * n);
+        std::vector<std::int32_t> cs(count), cl(count);
+        for (std::size_t c = 0; c < count; ++c) {
+            const std::size_t column = first + c, row = column / width;
+            cs[c] = slots[row];
+            for (std::int32_t i = 0; i < width; ++i) {
+                if (((masks[column] >> i) & 1ULL) == 0) { continue; }
+                const std::size_t from = row * width + i, to = c * width + cl[c]++;
+                std::copy_n(&q[from * qk], qk, &cq[to * qk]);
+                std::copy_n(&k[from * qk], qk, &ck[to * qk]);
+                std::copy_n(&v[from * vv], vv, &cv[to * vv]);
+                std::copy_n(&g[from * gg], gg, &cg[to * gg]);
+                std::copy_n(&beta[from * gg], gg, &cb[to * gg]);
+            }
+        }
+        const Outputs chain = run(cq, ck, cv, cg, cb, cs, cl, nullptr);
+        for (std::size_t c = 0; c < count; ++c) {
+            const std::size_t last = c * width + cl[c] - 1;
+            if (!std::equal(&chain.out[last * vv], &chain.out[last * vv] + vv, &tree.out[(first + c) * vv])) {
+                std::cerr << label << ": column " << first + c << " is not its branch's chain\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -448,6 +564,12 @@ int main() {
     failures += run_case(48, 16, 8, {}, 1831U, 16, GdnHeadMap::Tiled);
     failures += tiled_matches_expanded(6, 3, {}, 1841U);
     failures += tiled_rejects_masked_rows();
+    for (const DType state : {DType::FP32, DType::FP16}) {
+        failures += run_tree_case(8, 1, state, 1851U);
+        failures += run_tree_case(8, 3, state, 1861U);
+        failures += run_tree_case(4, 2, state, 1871U);
+        failures += run_tree_case(16, 2, state, 1881U);
+    }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record\n";
     return failures == 0 ? 0 : 1;
 }

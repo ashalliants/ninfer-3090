@@ -76,7 +76,7 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
     const bool packed_values = cache_v.dtype == DType::U8;
     const bool packed_keys   = cache_k.dtype == DType::U8;
 #if defined(NINFER_SM70)
-    if constexpr (Geometry::QHeads == 24) {
+    if constexpr (Geometry::QHeads == 24 && !CacheInput::tree) {
         if (causal_sm70_verify_hmma(Geometry::QHeads, TokenTile, cache.storage,
                                     static_cast<std::uint32_t>(implementation_window))) {
             launch_hmma_partial_i8<Geometry, TokenTile, MultiBatch, Masked>(
@@ -122,7 +122,9 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
                 logical_capacity, scale, static_cast<float*>(partial_acc.data),
                 static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data));
         };
-        if (packed_keys) {
+        if constexpr (CacheInput::tree) {
+            issue.template operator()<true, true>(); // rk4v4 only (causal_tree_small_t)
+        } else if (packed_keys) {
             issue.template operator()<true, true>();
         } else if (packed_values) {
             issue.template operator()<true, false>();
@@ -201,6 +203,26 @@ void small_t_i8_slice(const SmallTI8SliceArgs& args) {
                               static_cast<const __nv_bfloat16*>(args.append_v)});
     } else {
         run(CausalCachedInput{});
+    }
+}
+
+// The draft-tree form of a slice: a DFlash2 round's call, so always with valid columns.
+template <typename Geometry, int Tokens>
+void small_t_i8_tree_slice(const SmallTI8SliceArgs& args) {
+    const CausalTreeAppendInput input{
+        static_cast<const __nv_bfloat16*>(args.append_k),
+        static_cast<const __nv_bfloat16*>(args.append_v),
+        static_cast<const unsigned long long*>(args.invocation.ancestor_masks->data)};
+    const auto launch = [&]<bool MultiBatch>() {
+        launch_tc_partial_i8<Geometry, Tokens, MultiBatch, true>(
+            args.q, input, args.pos, args.scale, args.cache, args.invocation, args.logical_capacity,
+            args.implementation_window, args.splits, args.partial_acc, args.partial_m,
+            args.partial_l, args.stream);
+    };
+    if (args.invocation.batch_size == 1) {
+        launch.template operator()<false>();
+    } else {
+        launch.template operator()<true>();
     }
 }
 

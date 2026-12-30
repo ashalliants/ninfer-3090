@@ -26,6 +26,8 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(70|80|86|89)$")
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g24_t6.cu"
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g24_t7.cu"
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g24_t8.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g24_tree_t4_6.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g24_tree_t7_8.cu"
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g16_t1_3.cu"
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g16_t4.cu"
     "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/small_t_i8_g16_t5.cu"

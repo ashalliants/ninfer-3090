@@ -108,12 +108,13 @@ __device__ __forceinline__ void compact_plane_piece(void* plane, const std::int3
     }
 }
 
-// One CTA per (layer, row); 32 threads, each moving one or two pieces.
+// One CTA per (layer, row); 32 threads, each moving a few pieces.
 //   BF16: a head's K and V rows are 256 bytes each, 16 pieces of 16 bytes.
 //   k8i4: K codes 128 bytes a head, V codes 64, and FP16 scales, 2 for K and 4 for V.
-template <bool K8I4>
+//   rk4v4 D256: K and V codes 128 bytes a head each, and FP16 scales, 4 for K and 8 for V.
+template <KvCompactStorage Storage>
 __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTreeArgs a) {
-    constexpr int Heads = 2;
+    constexpr int Heads = Storage == KvCompactStorage::Rk4v4D256 ? 4 : 2;
     const int layer = blockIdx.x, batch = blockIdx.y, t = threadIdx.x;
     const std::int32_t* path = a.path + batch * a.width;
     const int base           = a.base_positions[batch];
@@ -122,7 +123,14 @@ __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTree
     const auto move = [&]<class Unit, int RowUnits>(void* plane, int piece) {
         compact_plane_piece<Unit, RowUnits, Heads>(plane, table, path, a.width, base, piece);
     };
-    if constexpr (K8I4) {
+    if constexpr (Storage == KvCompactStorage::Rk4v4D256) {
+        move.template operator()<int4, 8>(a.keys[layer], t);
+        move.template operator()<int4, 8>(a.values[layer], t);
+        if (t < Heads) {
+            move.template operator()<int2, 1>(a.key_scales[layer], t);
+            move.template operator()<int4, 1>(a.value_scales[layer], t);
+        }
+    } else if constexpr (Storage == KvCompactStorage::K8i4D128) {
         if (t < 16) {
             move.template operator()<int4, 8>(a.keys[layer], t);
         } else if (t < 24) {
@@ -135,6 +143,26 @@ __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTree
     } else {
         move.template operator()<int4, 16>(a.keys[layer], t);
         move.template operator()<int4, 16>(a.values[layer], t);
+    }
+}
+
+// The path's ReplaySSM records, all planes of one (layer, row): thread i of the grid's x moves unit i
+// of the planes laid end to end. A path never points backwards, as above.
+__global__ __launch_bounds__(256) void gdn_replay_compact_tree_kernel(ReplayCompactTreeArgs a) {
+    const int layer = blockIdx.z, batch = blockIdx.y;
+    const std::int32_t* path = a.path + batch * a.width;
+    int unit                 = blockIdx.x * blockDim.x + threadIdx.x;
+    int plane                = 0;
+    while (plane < kReplayCompactPlanes && unit >= a.column_units[plane]) {
+        unit -= a.column_units[plane++];
+    }
+    if (plane == kReplayCompactPlanes) return;
+    const std::int64_t stride = a.column_units[plane];
+    int4* row                 = static_cast<int4*>(a.planes[plane]) +
+                (static_cast<std::int64_t>(layer) * a.record_capacity + batch) * a.width * stride + unit;
+    for (int i = 1; i < a.width; ++i) {
+        const int from = path[i];
+        if (from != i) row[i * stride] = row[from * stride];
     }
 }
 
@@ -157,14 +185,29 @@ void draft_tree_compact_launch(const DraftTreeCompactArgs& args, int batch, bool
     CUDA_CHECK(cudaGetLastError());
 }
 
-void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, bool k8i4, int layers, int batch,
-                                  cudaStream_t stream) {
+void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, KvCompactStorage storage,
+                                  int layers, int batch, cudaStream_t stream) {
     const dim3 grid(layers, batch);
-    if (k8i4) {
-        kv_cache_compact_tree_kernel<true><<<grid, 32, 0, stream>>>(args);
-    } else {
-        kv_cache_compact_tree_kernel<false><<<grid, 32, 0, stream>>>(args);
+    switch (storage) {
+    case KvCompactStorage::Bf16D128:
+        kv_cache_compact_tree_kernel<KvCompactStorage::Bf16D128><<<grid, 32, 0, stream>>>(args);
+        break;
+    case KvCompactStorage::K8i4D128:
+        kv_cache_compact_tree_kernel<KvCompactStorage::K8i4D128><<<grid, 32, 0, stream>>>(args);
+        break;
+    case KvCompactStorage::Rk4v4D256:
+        kv_cache_compact_tree_kernel<KvCompactStorage::Rk4v4D256><<<grid, 32, 0, stream>>>(args);
+        break;
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_replay_compact_tree_launch(const ReplayCompactTreeArgs& args, int layers, int batch,
+                                    cudaStream_t stream) {
+    int units = 0;
+    for (const std::int32_t plane : args.column_units) units += plane;
+    const dim3 grid((units + 255) / 256, batch, layers);
+    gdn_replay_compact_tree_kernel<<<grid, 256, 0, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
 }
 
