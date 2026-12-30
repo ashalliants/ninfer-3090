@@ -3,8 +3,7 @@
 This guide builds the `sm_86` runtime for one NVIDIA GeForce RTX 3090 or RTX 3090 Ti.
 NInfer-3090 v0.6.1 publishes a Linux x64 archive built for this exact SM86 target.
 
-Do not change `CMAKE_CUDA_ARCHITECTURES` to `89`.
-The RTX 4090 fork uses Ada-specific schedules that do not apply to the RTX 3090.
+The same build runs on an RTX 4090 ([details](rtx-4090-early.md)). An `sm_89` build does not run on an RTX 3090.
 
 ## Container build
 

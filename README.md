@@ -74,6 +74,7 @@ speculative decoding on both sides.
 ## Quick start
 
 You need an RTX 3090 or 3090 Ti, a recent NVIDIA driver and about 20 GB of disk. Nothing to build.
+An RTX 4090 uses the same download, but we [haven't measured current releases on one](docs/rtx-4090-early.md).
 
 **1. Download** the archive for your system from [the latest release](https://github.com/ashalliants/ninfer-3090/releases/latest)
 and unpack it.
