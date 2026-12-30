@@ -3944,8 +3944,10 @@ void test_a_sibling_that_comes_too_late_prefills_for_itself() {
 
 void test_a_waiting_sibling_survives_the_first_being_cancelled() {
     // The first request is cancelled before it reaches the capture: the waiter prefills instead,
-    // and the third request then shares the waiter's work.
-    Rig rig({.chunk = 1024, .lanes = 3, .context_cache = true});
+    // which needs none of the first one's work. The slow chunks leave time for the cancellation, which
+    // the caller's thread polls for, to arrive before the capture.
+    Rig rig({.chunk = 1024, .lanes = 3, .prefill_sleep = std::chrono::milliseconds(50),
+             .context_cache = true});
     rig.hold_at([](const Event& e) { return e.kind == Event::Kind::Prefill && e.request == 1; });
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     auto first  = rig.run_prompt(document_request(1), 4, cancel);
@@ -3955,7 +3957,7 @@ void test_a_waiting_sibling_survives_the_first_being_cancelled() {
     rig.release();
     drain(first, std::chrono::seconds(20));
     require(finished(second), "the waiting sibling never ran\n" + rig.dump());
-    require(prefill_tally(rig).total.at(2) == 6000,
+    require(rig.events_of(1, Event::Kind::Capture).empty() && prefill_tally(rig).total.at(2) == 6000,
             "the waiting sibling did not prefill its whole prompt\n" + rig.dump());
 }
 
