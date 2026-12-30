@@ -21,6 +21,31 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Qwen3.8-27B: draft trees for DFlash2 (RTX 3090, 2026-12-30)
+
+`--draft-tree auto` now verifies the drafter's best tree of seven nodes in place of its one chain of seven
+on the 27B too ([how it works](../maintainer/dflash.md#tree-verification)). The verify is as wide as
+before, so a round costs about the same and keeps more drafts.
+
+| Prompts, greedy | Chain | Tree | Gain | Tokens per round |
+|---|---:|---:|---:|---:|
+| Eight short chat prompts, 512 tokens each | 98.5 tok/s | **109.2 tok/s** | +10.8% | 2.96 → 3.27 |
+| Four questions over 25-30K tokens of this repository, 512 tokens each | 96.2 tok/s | **105.1 tok/s** | +9.3% | 3.16 → 3.47 |
+
+**Conditions.** RTX 3090 at 315 W, native Windows, `ninfer-serve` through `tools/bench/run_chat_decode.py`: thinking
+off, one request at a time, `--spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --kv-dtype rk4v4
+--gdn-state-fp16 --prefill-cublas --prefill-chunk 4096`, against the same build with `--draft-tree off`. Means of four alternated
+runs an arm on chat (chain 95.4-100.7, tree 108.0-111.5) and two on the long prompts (chain 96.1-96.3, tree 104.0-106.2).
+Throttle reasons were sampled every second: power cap only. These are not the eight prompts of the
+[133 tok/s chat figure](#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26), which are longer and easier to draft.
+
+**Cost of the tree.** By kernel time (Nsight Systems, three of the chat prompts), a round gains about 0.35 ms of
+some 28: 0.16 in the recurrence, 0.09 in the convolution, the rest in building the tree and moving
+the accepted path. Attention costs the same per call.
+
+**Sizing.** Offline, over 2,091 greedy rounds from 28 prompts, the chain kept 3.30 tokens a round, a tree of 7 nodes 3.56, of
+15 nodes 4.07 and of 31 nodes 4.37. Wider rounds cost more than they keep: 24.1, 26.8 and 31.0 ms at 3, 7 and 12 drafts.
+
 ## Muse Glimmer 1.5: images encode in 40% less time (RTX 3090, 2026-12-30)
 
 The vision tower's matrices had no tuned kernels and ran the general route's 32x64 tile. They now have their own table,
