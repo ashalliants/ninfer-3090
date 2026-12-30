@@ -26,7 +26,7 @@ std::optional<CheckpointHandle> ProgramImpl::detach_checkpoint(SequenceState& st
     auto handle = reserve_checkpoint();
     if (!handle) { return std::nullopt; }
     if (state_store->role(state.state.read) == StateImageRole::ActiveMutable) {
-        state_store->freeze(state.state.read);
+        state_store->freeze(state.state.read, frontier);
     }
     // Acquire the new content owner before dropping this request's read lease. That lease may
     // be the only remaining owner after the original cache checkpoint has been evicted.

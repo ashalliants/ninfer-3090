@@ -148,6 +148,48 @@ bool scout_planned(const SequencePlanImpl& plan) {
            !plan.parameters->text.split_execution() && !plan.causal_scoring;
 }
 
+// The layers whose KV a sliding ring holds (state/sliding_kv_ring.h), as indices into the attention layers: the
+// sliding-window layers of a model that has them (Muse Glimmer), on one device, once the rings of every state
+// slot take fewer pages than one full context would. Below that the paged cache is the smaller one.
+struct SlidingRingPlan {
+    std::vector<bool> layers;
+    std::optional<qwen3_5::SlidingKVRingSpec> spec;
+};
+
+SlidingRingPlan plan_sliding_ring(const SequencePlanImpl& plan, std::int32_t state_slots) {
+    const auto& config = plan.parameters->model.config().text;
+    SlidingRingPlan out;
+    if (!config.glimmer || plan.parameters->text.split_execution() || !plan.kv_layers.empty()) {
+        return out;
+    }
+    const std::vector<bool>& sliding = config.glimmer->sliding;
+    const auto ringed = static_cast<std::uint32_t>(std::count(sliding.begin(), sliding.end(), true));
+    // Every Glimmer layer is an attention layer, so the text layer is the attention index.
+    if (ringed == 0 || ringed == sliding.size() || sliding.size() != config.full_attention_layers) {
+        return out;
+    }
+    const std::uint32_t widest_round = std::max(
+        {max_verify_drafts(plan.round_shapes) + 1U, plan.ngram_draft_tokens + 1U,
+         plan.scoring_decode_window});
+    const qwen3_5::SlidingKVRingSpec spec{
+        .layers   = ringed,
+        .window   = config.glimmer->sliding_window,
+        .pass     = std::max(std::min(plan.prefill_chunk, plan.capacity), widest_round),
+        .capacity = plan.capacity,
+        .slots    = state_slots,
+        .kv_heads = dimension(config.attention->num_key_value_heads),
+        .head_dim = dimension(config.attention->head_dim),
+        .storage  = plan.kv_storage,
+    };
+    if (static_cast<std::uint64_t>(spec.pages_per_slot()) * static_cast<std::uint64_t>(state_slots) >=
+        page_count(plan.capacity)) {
+        return out;
+    }
+    out.layers = sliding;
+    out.spec   = spec;
+    return out;
+}
+
 PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
     const auto& config     = parameters.model.config().text;
@@ -204,6 +246,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         }
     }
 
+    const SlidingRingPlan ring = plan_sliding_ring(plan, state_image_slots);
     PersistentLayout out;
     out.decoder = qwen3_5::plan_decoder_state(
         builder_pointers,
@@ -220,6 +263,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             .text_physical_page_groups = physical_pages,
             .mtp_physical_page_groups  = mtp_physical_pages,
             .text_layer_rank           = std::move(attention_layer_rank),
+            .text_ring_layers          = ring.layers,
         });
     qwen3_5::StateImageSpec state_image_spec{
         .linear =
@@ -234,7 +278,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 .conv_dtype     = DType::BF16,
                 .recurrent_dtype = plan.features.gdn_state_fp16 ? DType::FP16 : DType::FP32,
             },
-        .hidden = dimension(config.hidden_size),
+        .hidden       = dimension(config.hidden_size),
+        .sliding_ring = ring.spec,
     };
     {
         const auto* draft =
@@ -413,7 +458,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             kArenaAlign, ("persistent layout, device " + std::to_string(rank)).c_str()));
     }
     out.kv_payload_bytes =
-        out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0);
+        out.decoder.kv_payload_bytes() + (out.dflash ? out.dflash->kv_payload_bytes() : 0) +
+        (out.state_images.sliding_ring ? out.state_images.sliding_ring->payload_bytes() : 0);
     // Only Main KV pages fund an overlay Vision window, and only on page-major planes, where a page
     // run is one contiguous block per plane.
     if (out.decoder.text_kv.pages.spec.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {

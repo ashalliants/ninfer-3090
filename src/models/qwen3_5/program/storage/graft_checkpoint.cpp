@@ -293,7 +293,7 @@ CheckpointHandle ProgramImpl::install_external_checkpoint(const PromptGraft& gra
                 state_store->physical_slot(*state), compute_streams);
             device.synchronize(); // the host image is released at scope exit
         }
-        state_store->freeze(*state);
+        state_store->freeze(*state, slots);
         state_store->retain_checkpoint_reference(*state);
         state_frozen = true;
 

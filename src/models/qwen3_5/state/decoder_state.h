@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "models/qwen3_5/state/sliding_kv_ring.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,9 @@ struct DecoderStateSpec {
     // The rank holding each full-attention layer's KV planes; empty puts every layer on rank 0. The
     // MTP cache always lives on rank 0.
     std::vector<std::size_t> text_layer_rank;
+    // Per full-attention layer, whether its text KV lives in the StateImage's sliding KV ring, so the text
+    // cache keeps no planes for it. Empty: every layer is paged. One rank only.
+    std::vector<bool> text_ring_layers;
 };
 
 struct PagedKVCacheLayout {
@@ -42,6 +46,8 @@ struct PagedKVCacheLayout {
     KvCacheStorage storage    = KvCacheStorage::BFloat16;
     // Per-layer storages of a mixed cache (DecoderStateSpec::text_layer_storage); empty: `storage`.
     std::vector<KvCacheStorage> layer_storage;
+    // DecoderStateSpec::text_ring_layers; `layers` counts these too.
+    std::vector<bool> ring_layers;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
 };
@@ -97,6 +103,17 @@ public:
     [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
     // The rank holding this layer's KV planes, which is also the rank whose block table it reads.
     [[nodiscard]] std::size_t layer_rank(std::uint32_t layer) const;
+    // Layers held in a sliding KV ring instead of this cache's pages. batch_layer_view answers for them from
+    // the attached ring, whose block-table rows are StateImage slots, not this cache's table rows.
+    void attach_ring(const SlidingKVRing& ring);
+    [[nodiscard]] bool ring_layer(std::uint32_t layer) const;
+    [[nodiscard]] const SlidingKVRing& ring() const;
+    // The planes of one layer in the page pool; empty for a ring layer.
+    struct PlaneRange {
+        std::size_t begin = 0;
+        std::size_t end   = 0;
+    };
+    [[nodiscard]] PlaneRange layer_planes(std::uint32_t layer) const;
     // The storage one layer's planes hold.
     [[nodiscard]] KvCacheStorage layer_storage(std::uint32_t layer) const;
 
@@ -113,6 +130,10 @@ private:
     std::int32_t head_dim_     = 0;
     KvCacheStorage storage_    = KvCacheStorage::BFloat16;
     std::vector<KvCacheStorage> layer_storage_;
+    std::vector<bool> ring_layers_;
+    // Each layer's index among the paged layers, or among the ring's.
+    std::vector<std::uint32_t> layer_index_;
+    const SlidingKVRing* ring_ = nullptr;
 };
 
 

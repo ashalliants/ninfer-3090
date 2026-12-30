@@ -17,12 +17,12 @@ void target_verify_forward(ExecutionCore& execution, TextContext& card, TargetVe
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
-                                 envelope, frame.target_hidden, frame.target_logits,
+                                 frame.state_destination_slots, envelope, frame.target_hidden, frame.target_logits,
                                  frame.target_tokens, *frame.feature_sink);
     } else {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
                                  frame.valid_columns, frame.kv_table_rows, frame.state_source_slots,
-                                 envelope, frame.target_hidden, frame.target_logits,
+                                 frame.state_destination_slots, envelope, frame.target_hidden, frame.target_logits,
                                  frame.target_tokens);
     }
 }

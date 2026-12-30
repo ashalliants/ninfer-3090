@@ -969,7 +969,8 @@ public:
     void synchronize_transfer_streams() const noexcept;
     void enqueue_context_transfers(ContextTransaction&);
     void enqueue_state_backup(ContextTransaction&);
-    void copy_local_for_context(ContextTransaction&, std::int32_t source, std::int32_t destination);
+    void copy_in_place_for_context(ContextTransaction&, std::int32_t source,
+                                   std::int32_t destination);
     void copy_context_tail(ContextTransaction&, LogicalKVPageStore&, DeviceKVPageHandle source,
                            DeviceKVPageHandle destination, runtime::ContextResourceClass);
     void publish_context_transfers(ContextTransaction&);

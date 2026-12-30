@@ -72,7 +72,8 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                 ordinary.tokens.view({width, 1}), ordinary.cache_positions.view({width, 1}),
                 ordinary.rope_positions.view({width, 1}), ordinary.lookup_width,
                 ordinary.text_kv_table_rows.slice(0, 0, 1),
-                ordinary.state_source_slots.slice(0, 0, 1), envelope, hidden, logits, target);
+                ordinary.state_source_slots.slice(0, 0, 1),
+                ordinary.state_destination_slots.slice(0, 0, 1), envelope, hidden, logits, target);
             CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, ordinary.egress.data,
                                        sizeof(qwen3_5::OrdinaryDecodeEgress),
                                        cudaMemcpyDeviceToHost, state.execution.device.stream));

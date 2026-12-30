@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <string_view>
@@ -135,7 +136,7 @@ void expect_zero_slot(q36::StateImageDevicePool& pool, std::int32_t slot, std::s
 void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false) {
     PlannedPool planned = plan_pool(dflash, 2, dflash2);
     if (dflash2) {
-        expect(q36::dflash_local_transfer_work(planned.layout.host).payload_bytes ==
+        expect(q36::in_place_transfer_work(planned.layout.host).payload_bytes ==
                    40ULL * 1024 * 1024,
                "DFlash2 local snapshot must transfer exactly 40 MiB");
     }
@@ -176,6 +177,115 @@ void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash
            "HostStatePool reuse advances generation");
     expect(!host.release(stale), "HostStatePool rejects stale release");
     expect(host.release(*reused), "HostStatePool releases the reused slot");
+}
+
+// A model with no Linear Attention layer whose sliding-window layers live in the StateImage's KV ring. Every
+// ring page is stamped with the logical page it holds, so a wrong slot, layer, plane or wrap shows.
+void test_sliding_ring(ninfer::DeviceContext& device) {
+    constexpr std::uint32_t kPage = ninfer::kPagedKVPageSize;
+    const q36::SlidingKVRingSpec ring{.layers   = 3,
+                                      .window   = 2 * kPage,
+                                      .pass     = 3 * kPage,
+                                      .capacity = 40 * kPage,
+                                      .slots    = 3,
+                                      .kv_heads = 2,
+                                      .head_dim = 128,
+                                      .storage  = ninfer::KvCacheStorage::Int8KeyInt4Value};
+    expect(q36::SlidingKVRingSpec::pages_spanned(1) == 1 &&
+               q36::SlidingKVRingSpec::pages_spanned(2) == 2 &&
+               q36::SlidingKVRingSpec::pages_spanned(kPage + 1) == 2 &&
+               q36::SlidingKVRingSpec::pages_spanned(kPage + 2) == 3,
+           "pages a run of tokens can touch");
+    // window - 1 + pass = 5 pages less a token, which can touch 6 pages.
+    expect(ring.pages_per_slot() == 6 && ring.live_pages() == 3, "sliding ring page counts");
+
+    q36::StateImageSpec spec{.linear = {.layers = 0, .slot_count = 3}, .hidden = 7, .sliding_ring = ring};
+    ninfer::LayoutBuilder builder;
+    const q36::StateImageDeviceLayout layout = q36::plan_state_image_device_pool(builder, spec);
+    ninfer::DeviceArena arena(builder.finish(256));
+    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, layout);
+    expect(pool.has_in_place_state() && pool.dflash_local() == nullptr && pool.sliding_ring() != nullptr,
+           "a sliding ring is state written in place");
+    q36::SlidingKVRing& kv = *pool.sliding_ring();
+
+    const std::int32_t pages = static_cast<std::int32_t>(ring.pages_per_slot());
+    const auto planes_of     = [&](std::uint32_t layer) {
+        const auto view = kv.batch_layer_view(layer);
+        return std::array{view.k_pages, view.v_pages, view.k_scale_pages, view.v_scale_pages};
+    };
+    std::vector<std::int32_t> table(40);
+    CUDA_CHECK(cudaMemcpy(table.data(), kv.batch_layer_view(0).block_tables.slice(1, 2, 1).data,
+                          table.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    expect(table[0] == 2 * pages && table[7] == 2 * pages + 1 && table[39] == 2 * pages + 3,
+           "a slot's block table repeats its own pages");
+    std::int32_t index = -1;
+    CUDA_CHECK(cudaMemcpy(&index, kv.slot_index(2).data, sizeof(index), cudaMemcpyDeviceToHost));
+    expect(index == 2, "a slot's table-row selector");
+
+    const auto stamp = [](std::uint32_t layer, std::size_t plane, std::uint32_t page) {
+        return static_cast<unsigned char>(1U + page + 40U * layer + 10U * plane);
+    };
+    // Slot 0 has run to the end of page 13: its ring holds logical pages 8..13, wrapped.
+    for (std::uint32_t layer = 0; layer < ring.layers; ++layer) {
+        const auto planes = planes_of(layer);
+        for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+            for (std::uint32_t page = 8; page < 14; ++page) {
+                set_bytes(planes[plane].slice(3, static_cast<std::int32_t>(page) % pages, 1),
+                          stamp(layer, plane, page));
+            }
+        }
+    }
+    const auto expect_pages = [&](std::int32_t slot, std::uint32_t first, std::uint32_t end,
+                                  std::string_view label) {
+        for (std::uint32_t layer = 0; layer < ring.layers; ++layer) {
+            const auto planes = planes_of(layer);
+            for (std::size_t plane = 0; plane < planes.size(); ++plane) {
+                for (std::uint32_t page = first; page < end; ++page) {
+                    expect_bytes(planes[plane].slice(
+                                     3, slot * pages + static_cast<std::int32_t>(page) % pages, 1),
+                                 stamp(layer, plane, page), label);
+                }
+            }
+        }
+    };
+    pool.copy_in_place(0, 1, device.stream);
+    device.synchronize();
+    expect_pages(1, 8, 14, "a slot copy carries the whole ring");
+    pool.zero_slot(1, device.stream);
+    device.synchronize();
+    expect_bytes(planes_of(1)[0].slice(3, pages, pages), 0, "zeroed ring slot");
+    expect_pages(0, 8, 14, "zeroing a slot leaves its neighbour");
+
+    ninfer::HostContextArena backing(layout.host.image_bytes, layout.host.image_bytes);
+    q36::HostStatePool host(backing, layout.host);
+    const auto handle = host.allocate();
+    bool refused      = false;
+    try {
+        pool.copy_to_host(0, host.writable_view(*handle), device.stream);
+    } catch (const std::logic_error&) { refused = true; }
+    expect(refused, "a slot without a frontier has no Host copy");
+    // Ten tokens into page 12: the window before it starts in page 10 and wraps the ring at page 12.
+    pool.set_frontier(0, 12 * kPage + 10);
+    pool.copy_to_host(0, host.writable_view(*handle), device.stream);
+    device.synchronize();
+    expect(host.publish(*handle), "sliding ring Host publication");
+    pool.copy_from_host(host.view(*handle), 2, device.stream);
+    device.synchronize();
+    expect_pages(2, 10, 13, "the live window survives a Host round trip");
+    expect_pages(0, 8, 14, "a Host restore leaves other slots alone");
+    expect(host.release(*handle), "sliding ring Host release");
+
+    // A short context over used Host memory: the pages it does not fill keep nothing of the last one.
+    const auto reused = host.allocate();
+    const auto view   = host.writable_view(*reused);
+    auto* const ring_bytes = reinterpret_cast<unsigned char*>(view.data) + layout.host.sliding_ring->offset;
+    std::memset(ring_bytes, 0x5a, layout.host.sliding_ring->bytes);
+    pool.set_frontier(0, 10);
+    pool.copy_to_host(0, view, device.stream);
+    device.synchronize();
+    expect(std::count(ring_bytes, ring_bytes + layout.host.sliding_ring->bytes, 0x5a) == 0,
+           "a short context's Host copy keeps nothing of the memory's last use");
+    expect(host.release(*reused), "sliding ring Host release");
 }
 
 void test_shared_host_capacity() {
@@ -272,6 +382,7 @@ int main() {
     test_host_roundtrip(false, device);
     test_host_roundtrip(true, device);
     test_host_roundtrip(true, device, true);
+    test_sliding_ring(device);
     test_shared_host_capacity();
 
     return failures == 0 ? 0 : 1;

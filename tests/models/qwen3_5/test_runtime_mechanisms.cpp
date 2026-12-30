@@ -213,6 +213,25 @@ void test_decoder_layout() {
     bf16_base.kv_storage = ninfer::KvCacheStorage::BFloat16;
     expect(refuses(short_spec) && refuses(fp8_mix) && refuses(bf16_base),
            "a per-layer cache refuses a short list or a format outside the INT8 family");
+
+    // Layer 0 lives in the StateImage's sliding KV ring, so the text pages hold layer 1 alone.
+    q36::DecoderStateSpec ring_spec = decoder_spec(ninfer::KvCacheStorage::Int8Group64, true);
+    ring_spec.text_ring_layers      = {true, false};
+    ninfer::LayoutBuilder ring_builder;
+    const q36::DecoderStateLayout ring = q36::plan_decoder_state(ring_builder, ring_spec);
+    (void)ring_builder.finish(256);
+    expect(ring.text_kv.pages.planes.size() == 4 && ring.text_kv.layers == 2 &&
+               2 * ring.text_kv.payload_bytes() == int8.text_kv.payload_bytes() &&
+               ring.mtp_kv && ring.mtp_kv->payload_bytes() == int8.mtp_kv->payload_bytes(),
+           "a ringed layer takes no page of the text cache");
+    q36::DecoderStateSpec short_ring = ring_spec;
+    short_ring.text_ring_layers.pop_back();
+    q36::DecoderStateSpec all_ring = ring_spec;
+    all_ring.text_ring_layers      = {true, true};
+    q36::DecoderStateSpec mixed_ring = ring_spec;
+    mixed_ring.text_layer_storage    = mixed_spec.text_layer_storage;
+    expect(refuses(short_ring) && refuses(all_ring) && refuses(mixed_ring),
+           "a ring refuses a short list, a cache with no paged layer, or a per-layer format");
 }
 
 void test_round_layout() {
