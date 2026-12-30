@@ -132,8 +132,10 @@ struct EmptySelector : std::invalid_argument {
 std::string requested_model(const httplib::Request& req, std::optional<Json>& body) {
     // Whatever Content-Type the client sent: the model parses its JSON body without looking at the
     // header (parse_json_body), so a body it would accept is also read here, for the selector, the
-    // rewrite and the Responses routing alike. One nested too deeply to rewrite is left to the model, which refuses it.
-    if (!req.body.empty() && !text::json_too_deep(req.body)) {
+    // rewrite and the Responses routing alike.
+    // One nested too deeply is refused here: no model accepts it, and it cannot be read for the selector.
+    if (text::json_too_deep(req.body)) { throw EmptySelector("request body is nested too deeply"); }
+    if (!req.body.empty()) {
         try {
             Json parsed = Json::parse(req.body);
             if (parsed.is_object()) {

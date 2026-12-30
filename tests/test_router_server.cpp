@@ -450,13 +450,13 @@ void selector_precedence() {
     reply = post(rig, path + "?model=", R"({"messages":[]})");
     expect(reply.status == 400 && reply.error_code() == "invalid_request",
            "an empty query selector is refused");
+    reply = post(rig, path, R"({"model":"a","x":)" + std::string(100'000, '[') + std::string(100'000, ']') + "}");
+    expect(reply.status == 400 && reply.error_code() == "invalid_request",
+           "a body nested too deeply to read is refused");
     expect(rig.up("a").count() + rig.up("b").count() == before,
            "a refused selector reaches no model");
 
     // A malformed body is the model's to answer; the router relays it as is.
-    const std::string deep = R"({"model":"a","x":)" + std::string(100'000, '[') + std::string(100'000, ']') + "}";
-    reply                  = post(rig, path + "?model=a", deep);
-    expect(reply.status == 200 && rig.up("a").last().body == deep, "a body nested too deeply to rewrite is relayed as is");
     reply = post(rig, path + "?model=a", "not json");
     expect(reply.status == 200 && rig.up("a").last().body == "not json",
            "a body that is not JSON is relayed untouched");
