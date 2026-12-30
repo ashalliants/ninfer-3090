@@ -43,10 +43,10 @@ Vision, no Host tier:
 
 | Setup | Before | Now |
 |---|---:|---:|
-| Qwen3.8-27B, `rk4v4`, one lane | 209,920 | **222,208** |
-| two lanes, shared | 140,288 | **194,560** |
-| three lanes, shared | 78,848 | **173,056** |
-| four lanes, shared | 32,768 | **150,528** |
+| Qwen3.8-27B, `rk4v4`, one lane | 209,920 | **223,232** |
+| two lanes, shared | 140,288 | **196,608** |
+| three lanes, shared | 78,848 | **175,104** |
+| four lanes, shared | 32,768 | **153,600** |
 
 With the launcher's own settings (`--profile tuned`, Vision and Host tier on):
 
