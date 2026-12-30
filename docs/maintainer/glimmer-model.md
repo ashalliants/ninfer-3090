@@ -242,7 +242,7 @@ verification (`--draft-tree auto`, the default; [DFlash notes](dflash.md#tree-ve
 | Chat: syv-ai's eight thinking-off prompts, 1,024 tokens (`tools/bench/run_chat_decode.py`) | 49.2 tok/s (49.0 in a second pass) | **162.5 tok/s** (162.3), 32% of drafts accepted, 4.16 tokens a round |
 | Code: an ISO 8601 parser with tests, 1,536 tokens, effort `low` | | **253.1 tok/s** (252.5): see below |
 | Prose: a 300-word explanation, effort `low` | | 197.9 tok/s (197.8), 817 tokens |
-| Prefill, served (`--prefill-chunk 4096`) | 2.61k tok/s at 4.5K, 2.61k at 17K | 2.52k tok/s at 4.5K, 2.55k at 17K |
+| Prefill, served (`--prefill-chunk 4096`, `k8i4` KV, Windows, 2026-12-30) | 2.81k tok/s at 4.5K, 2.87k at 16K | 3.02k tok/s at 4.1K, 2.83k at 15K |
 | Context (`--fit-context 32768`) | 134,144 tokens (`--vram-headroom-mib 1024`) | 65,536 tokens |
 
 Tree verification, against `--draft-tree off` in the same A B B A session (the chain's figures first):
@@ -332,6 +332,12 @@ coefficient (6.5% relative L2 on random blocks, against 2.0%). The materialise p
 so below 768 columns the GEMM is faster (gate/up 2,428 against 2,832 us at 512 columns; 20,484
 against 11,009 at 4,096), and the per-call int8 weight (up to 266 MB, gate/up) costs context: 154,624
 tokens on the GEMM, 134,144 at chunk 4,096 without DFlash2.
+
+Since 2026-12-30 that route is about 8% faster with the same bits ([measurements](../performance/measurement-log.md#muse-glimmer-15-faster-prompts-and-more-context-from-the-q4_k-prefill-route-rtx-3090-2026-12-30)).
+The unpack and activation passes pick their block size by K, and the epilogues store four rows a thread. Gate/up runs
+`w4_cublas_swiglu_launch` with `round_halves`: SwiGLU in the epilogue over both halves rounded to BF16, exactly what `silu_mul`
+over the stored plane gives. `linear_swiglu`'s workspace holds the gate/up plane only for widths below 768, where it was
+the largest prefill buffer; that freed 15K tokens of `k8i4` context under DFlash2.
 
 Use the 1 GiB headroom without DFlash2. With the default 256 MiB, `--fit-context` sizes the KV pool to
 168,960 tokens and fills the card. Under WSL (and on Windows) the driver's per-process budget sits about

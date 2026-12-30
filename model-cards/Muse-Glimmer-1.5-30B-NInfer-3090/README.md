@@ -98,16 +98,16 @@ BF16 cache's 97.4% of the time. `NINFER_KV_DTYPE=bf16` goes back to the exact ca
 |---|---:|---:|
 | Chat: eight thinking-off prompts, 1,024 tokens each | 49.2 tok/s | **162.5 tok/s** (32% of drafts accepted, 4.16 tokens a round) |
 | Code: an ISO 8601 parser with tests, 1,536 tokens | | **253.1 tok/s** (252.5 in a second pass) |
-| Prefill, served | **2.61k tok/s** at 4.5K tokens, 2.61k at 17K | 2.52k at 4.5K, 2.55k at 17K |
-| Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | 262,144 tokens | 142,336 tokens |
+| Prefill, served (`k8i4` KV, native Windows, 2026-12-30) | 2.81k tok/s at 4.5K tokens, **2.87k** at 16K | **3.02k** at 4.1K, 2.83k at 15K |
+| Context, launcher defaults (`k8i4` KV, native Windows, 2026-12-30) | 262,144 tokens | 157,696 tokens |
 
 How fast DFlash2 runs depends on how predictable the text is: code and structured answers gain the
 most, open-ended prose the least. Prefill runs in 4,096-token chunks through cuBLAS int8 with both sides
 rotated block by block (a Hadamard transform), which measured the same KL divergence from the BF16 model
 as the slower route before it (0.000757). DFlash2 verifies a tree of the drafter's
 best candidates rather than a single chain, at the same cost a round, so more drafts survive (12-16%
-faster than the chain on these prompts). These figures need an engine build from 2026-12-21 or later;
-the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill (1.97k tok/s) for context.
+faster than the chain on these prompts). The decode figures need an engine build from 2026-12-21 or later, the prefill and context ones
+one from 2026-12-30 or later; the artifact is unchanged. `NINFER_PREFILL_CHUNK=1024` trades prefill speed for context.
 
 Several requests at once share one KV pool, with their prefill and decode batched. These figures are
 from the launcher's defaults of 2026-12-20, with BF16 KV, sampled at temperature 1.0 on a coding prompt:

@@ -39,6 +39,15 @@ std::size_t ggml_linear_workspace_capacity_bytes(QType format, std::int32_t n, s
 void ggml_linear_dispatch(const Tensor& x, const Weight& w, Tensor& out, bool residual, bool decode_mma,
                           WorkspaceArena* workspace, cudaStream_t stream);
 
+// The cuBLAS prefill route of the Q4_K linears: the widths of a shape that take it when the workspace
+// holds its scratch, and whether one call does.
+[[nodiscard]] bool ggml_q4k_cublas_width(QType format, std::int32_t n, std::int32_t k, std::int32_t t);
+[[nodiscard]] bool ggml_q4k_cublas_route(const Weight& w, std::int32_t t, const WorkspaceArena& workspace);
+// SwiGLU of a gate/up parent on that route (ggml_q4k_cublas_route must hold): the bits of
+// ggml_linear_dispatch into a BF16 plane followed by silu_mul, without the plane.
+void ggml_q4k_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
+                                   WorkspaceArena& workspace, cudaStream_t stream);
+
 // linear_pair over GGML weights: validates both weights, the registered pair problem and
 // 1 <= T <= ggml_pair_max_tokens, then runs first_out = W1 x and second_out = W2 x in one launch.
 [[nodiscard]] std::int32_t ggml_pair_max_tokens(const Weight& first, const Weight& second) noexcept;

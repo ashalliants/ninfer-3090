@@ -7,6 +7,8 @@
 #include "ninfer/ops/silu_mul.h"
 
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/ggml/ggml_dispatch.h"
+#include "ops/linear/ggml/ggml_launch.h"
 #include "ops/linear/ggml/ggml_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/q4/q4_scout_a4.h"
@@ -78,12 +80,22 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         if (!detail::ggml_swiglu_registered(qtype, gate_up_rows, input_rows)) {
             throw std::invalid_argument("linear_swiglu workspace: unregistered GGML gate/up parent");
         }
-        // The gate/up plane, then the Linear's own scratch above it (see ggml_swiglu).
+        // Widths on the cuBLAS prefill route take only its scratch, the Linear's own. The rest hold
+        // the gate/up plane and the Linear's scratch above it (see ggml_swiglu).
+        std::size_t fused          = 0;
+        std::int32_t widest_plane  = max_tokens;
+        if (detail::ggml_q4k_cublas_width(qtype, gate_up_rows, input_rows, max_tokens)) {
+            fused = linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows, policy,
+                                                    std::max(min_tokens, detail::kGgmlQ4kCublasMinTokens),
+                                                    max_tokens);
+            if (min_tokens >= detail::kGgmlQ4kCublasMinTokens) { return fused; }
+            widest_plane = detail::kGgmlQ4kCublasMinTokens - 1;
+        }
         WorkspaceLayoutBuilder layout;
-        (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+        (void)layout.alloc(DType::BF16, {gate_up_rows, widest_plane});
         (void)layout.alloc_bytes(linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows, policy,
-                                                                 min_tokens, max_tokens));
-        return layout.peak_bytes(1);
+                                                                 min_tokens, widest_plane));
+        return std::max(fused, layout.peak_bytes(1));
     }
     if (qtype == QType::T2_G128_FP16) {
         (void)linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows,
@@ -196,9 +208,10 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 
 namespace {
 
-// A GGML block gate/up parent (detail::kGgmlSwigluShapes): no fused GGML SwiGLU kernel exists, so
-// the parent runs as one Linear (Q8_1 activations; the Linear validates the weight and admits the
-// policy) into a workspace plane, and SwiGLU is a separate elementwise pass over its two halves.
+// A GGML block gate/up parent (detail::kGgmlSwigluShapes). Prefill widths on the cuBLAS route apply
+// SwiGLU in its epilogue. Everywhere else the parent runs as one Linear (Q8_1 activations; the Linear
+// validates the weight and admits the policy) into a workspace plane, and SwiGLU is a separate
+// elementwise pass over its two halves. Both give the same bits.
 void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                  WorkspaceArena& ws, cudaStream_t stream) {
     const std::int32_t t = x.ne[1];
@@ -209,6 +222,10 @@ void ggml_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, Lin
     }
     if (!x.is_contiguous() || !out.is_contiguous()) {
         throw std::invalid_argument("linear_swiglu: x/out must be contiguous");
+    }
+    if (allows_a8(policy) && detail::ggml_q4k_cublas_route(gate_up_weight, t, ws)) {
+        detail::ggml_q4k_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
+        return;
     }
     auto scope     = ws.scope();
     Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});

@@ -650,70 +650,57 @@ void dispatch_quantise_tokens_rotated(const __nv_bfloat16* x, int k, std::int8_t
 
 __device__ __forceinline__ float silu(float v) { return v / (1.0F + __expf(-v)); }
 
+// SwiGLU of one row's two GEMM values. RoundHalves rounds each to BF16 first, as writing the gate/up
+// plane and running silu_mul over it does, so the result is that pair's bit for bit.
+template <bool RoundHalves>
+__device__ __forceinline__ float swiglu_value(float gate, float up) {
+    if constexpr (RoundHalves) {
+        return ninfer::ops::silu(__bfloat162float(__float2bfloat16(gate))) *
+               __bfloat162float(__float2bfloat16(up));
+    } else {
+        return silu(gate) * up;
+    }
+}
+
 // C is [n, t] column-major with ld = n (int32 from the int8 route, FP32 from the FP16 one); gate row
 // i pairs with up row i + out_rows. Grid is (row groups, tokens): each thread handles four
 // consecutive gate rows, loading accumulators and scales as vectors when aligned.
-template <class Accumulator>
+template <bool RoundHalves, class Accumulator>
 __global__ void swiglu_epilogue(const Accumulator* __restrict__ c, const float* __restrict__ row_scale,
                                 const float* __restrict__ token_scale, int n, int out_rows,
                                 int tokens, int token_base, __nv_bfloat16* __restrict__ out,
                                 int out_ld) {
+    using Vector   = std::conditional_t<std::is_same_v<Accumulator, int>, int4, float4>;
     const int row0 = (static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
                       static_cast<int>(threadIdx.x)) *
                      4;
     if (row0 >= out_rows) { return; }
-    for (int token = static_cast<int>(blockIdx.y); token < tokens;
-         token += static_cast<int>(gridDim.y)) {
-        const int count    = min(4, out_rows - row0);
-        const float ts     = token_scale[token_base + token];
-        const Accumulator* gate_row = c + static_cast<std::size_t>(token) * n + row0;
-        const Accumulator* up_row   = gate_row + out_rows;
-        const float* gate_rs        = row_scale + row0;
-        const float* up_rs          = gate_rs + out_rows;
-        __nv_bfloat16* out_row =
-            out + static_cast<std::size_t>(token_base + token) * out_ld + row0;
-        const bool aligned = count == 4 && (out_rows & 3) == 0 && (n & 3) == 0 &&
-                             (out_ld & 3) == 0 && (row0 & 3) == 0;
-        if (aligned) {
-            const float4 gr = *reinterpret_cast<const float4*>(gate_rs);
-            const float4 ur = *reinterpret_cast<const float4*>(up_rs);
-            const uint2 packed = [&] {
-                if constexpr (std::is_same_v<Accumulator, int>) {
-                    const int4 gv = *reinterpret_cast<const int4*>(gate_row);
-                    const int4 uv = *reinterpret_cast<const int4*>(up_row);
-                    const float g0 = static_cast<float>(gv.x) * gr.x * ts;
-                    const float g1 = static_cast<float>(gv.y) * gr.y * ts;
-                    const float g2 = static_cast<float>(gv.z) * gr.z * ts;
-                    const float g3 = static_cast<float>(gv.w) * gr.w * ts;
-                    const float u0 = static_cast<float>(uv.x) * ur.x * ts;
-                    const float u1 = static_cast<float>(uv.y) * ur.y * ts;
-                    const float u2 = static_cast<float>(uv.z) * ur.z * ts;
-                    const float u3 = static_cast<float>(uv.w) * ur.w * ts;
-                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
-                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
-                } else {
-                    const float4 gv = *reinterpret_cast<const float4*>(gate_row);
-                    const float4 uv = *reinterpret_cast<const float4*>(up_row);
-                    const float g0 = gv.x * gr.x * ts;
-                    const float g1 = gv.y * gr.y * ts;
-                    const float g2 = gv.z * gr.z * ts;
-                    const float g3 = gv.w * gr.w * ts;
-                    const float u0 = uv.x * ur.x * ts;
-                    const float u1 = uv.y * ur.y * ts;
-                    const float u2 = uv.z * ur.z * ts;
-                    const float u3 = uv.w * ur.w * ts;
-                    return make_uint2(pack_bf16x2(silu(g0) * u0, silu(g1) * u1),
-                                      pack_bf16x2(silu(g2) * u2, silu(g3) * u3));
-                }
-            }();
-            *reinterpret_cast<uint2*>(out_row) = packed;
-            continue;
-        }
-        for (int i = 0; i < count; ++i) {
-            const float gate = static_cast<float>(gate_row[i]) * gate_rs[i] * ts;
-            const float up   = static_cast<float>(up_row[i]) * up_rs[i] * ts;
-            out_row[i]       = __float2bfloat16(silu(gate) * up);
-        }
+    const int token             = static_cast<int>(blockIdx.y);
+    const int count             = min(4, out_rows - row0);
+    const float ts              = token_scale[token_base + token];
+    const Accumulator* gate_row = c + static_cast<std::size_t>(token) * n + row0;
+    const Accumulator* up_row   = gate_row + out_rows;
+    const float* gate_rs        = row_scale + row0;
+    const float* up_rs          = gate_rs + out_rows;
+    __nv_bfloat16* out_row = out + static_cast<std::size_t>(token_base + token) * out_ld + row0;
+    if (count == 4 && (out_rows & 3) == 0 && (n & 3) == 0 && (out_ld & 3) == 0) {
+        const float4 gr = *reinterpret_cast<const float4*>(gate_rs);
+        const float4 ur = *reinterpret_cast<const float4*>(up_rs);
+        const Vector gv = *reinterpret_cast<const Vector*>(gate_row);
+        const Vector uv = *reinterpret_cast<const Vector*>(up_row);
+        const auto row  = [&](auto g, float g_scale, auto u, float u_scale) {
+            return swiglu_value<RoundHalves>(static_cast<float>(g) * g_scale * ts,
+                                             static_cast<float>(u) * u_scale * ts);
+        };
+        *reinterpret_cast<uint2*>(out_row) =
+            make_uint2(pack_bf16x2(row(gv.x, gr.x, uv.x, ur.x), row(gv.y, gr.y, uv.y, ur.y)),
+                       pack_bf16x2(row(gv.z, gr.z, uv.z, ur.z), row(gv.w, gr.w, uv.w, ur.w)));
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        out_row[i] = __float2bfloat16(
+            swiglu_value<RoundHalves>(static_cast<float>(gate_row[i]) * gate_rs[i] * ts,
+                                      static_cast<float>(up_row[i]) * up_rs[i] * ts));
     }
 }
 
@@ -1088,7 +1075,7 @@ bool w4_cublas_prefill_fits(const WorkspaceArena& workspace, std::int32_t rows, 
 }
 
 void w4_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
-                             WorkspaceArena& workspace, cudaStream_t stream) {
+                             WorkspaceArena& workspace, cudaStream_t stream, bool round_halves) {
     const std::int32_t tokens = x.ne[1];
     const std::int32_t n      = gate_up.n;
     const std::int32_t k      = gate_up.k;
@@ -1106,10 +1093,17 @@ void w4_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out
     for (std::int32_t base = 0; base < tokens; base += step) {
         const std::int32_t tile = std::min(step, tokens - base);
         gemm_tile(blas, s, n, k, base, tile);
-        const dim3 grid((out_rows + 1023) / 1024, std::min(tile, 65535));
-        swiglu_epilogue<<<grid, 256, 0, stream>>>(
-            s.c32, s.row_scale, s.token_scale, n, out_rows, tile, base,
-            static_cast<__nv_bfloat16*>(out.data), out_rows);
+        const dim3 grid((out_rows + 1023) / 1024, tile);
+        const auto epilogue = [&]<bool RoundHalves>() {
+            swiglu_epilogue<RoundHalves><<<grid, 256, 0, stream>>>(
+                s.c32, s.row_scale, s.token_scale, n, out_rows, tile, base,
+                static_cast<__nv_bfloat16*>(out.data), out_rows);
+        };
+        if (round_halves) {
+            epilogue.template operator()<true>();
+        } else {
+            epilogue.template operator()<false>();
+        }
         CUDA_CHECK(cudaGetLastError());
     }
 }

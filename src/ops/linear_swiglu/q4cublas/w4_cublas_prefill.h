@@ -165,9 +165,10 @@ inline constexpr std::size_t kCublasTileBudgetBytes = 256u << 20;
                                           std::int32_t cols, std::int32_t tokens);
 
 // out[i, t] = silu(C[i, t]) * C[i + out_rows, t], with C the int32 GEMM rescaled by
-// row_scale[row] * token_scale[t].
+// row_scale[row] * token_scale[t]. `round_halves` rounds both halves to BF16 before the SwiGLU: the
+// bits of w4_cublas_projection_launch into a BF16 plane followed by silu_mul.
 void w4_cublas_swiglu_launch(const Tensor& x, const Weight& gate_up, Tensor& out,
-                             WorkspaceArena& workspace, cudaStream_t stream);
+                             WorkspaceArena& workspace, cudaStream_t stream, bool round_halves = false);
 
 // out[i, t] += C[i, t] rescaled. `residual` is read and written in place.
 void w4_cublas_add_launch(const Tensor& x, const Weight& weight, Tensor& residual,
