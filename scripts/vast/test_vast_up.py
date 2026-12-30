@@ -75,7 +75,7 @@ def check(condition, message):
         print("FAIL:", message)
 
 
-def run(name, env=None, extra=None):
+def run(name, env=None, extra=None, locked=False):
     """Run vast-up.sh in a fresh sandbox; returns (exit code, output, calls, state file contents or None, leftovers)."""
     sandbox = tempfile.mkdtemp(prefix="vast-up-test-")
     try:
@@ -90,6 +90,9 @@ def run(name, env=None, extra=None):
             with open(path, "w") as f:
                 f.write(text)
             os.chmod(path, 0o755)
+        lock = os.path.join(state, "renting")
+        if locked:
+            os.mkdir(lock)
         key = os.path.join(sandbox, "key")
         open(key, "w").close()
         full = dict(os.environ, FAKE_ROOT=sandbox, NINFER_VAST_STATE=state, NINFER_VAST_KEY=key, TMPDIR=tmp,
@@ -101,6 +104,7 @@ def run(name, env=None, extra=None):
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         calls_path = os.path.join(sandbox, "calls.log")
         calls = open(calls_path).read().splitlines() if os.path.exists(calls_path) else []
+        check(os.path.exists(lock) == locked, "%s: the renting lock %s" % (name, "was taken from its owner" if locked else "was left behind"))
         state_path = os.path.join(state, "instance_id")
         state_text = open(state_path).read().strip() if os.path.exists(state_path) else None
         if ids(calls, "create"):
@@ -206,7 +210,11 @@ rc, out, calls, state, tmpfiles = run("create-fails", {"FAKE_CREATE_FAIL": "1"})
 check(rc != 0 and state is None, "a failed create: rc %d, state %r" % (rc, state))
 check(tmpfiles == [], "a failed create left the on-start script behind: %r" % tmpfiles)
 
-# 12. The ssh options refuse a host that does not hold the pinned key.
+# 12. A second run while one is renting rents nothing and leaves the first one's lock alone.
+rc, out, calls, state, _ = run("second-run", locked=True)
+check(rc != 0 and calls == [] and state is None and "Another vast-up.sh" in out, "second-run: rc %d, calls %r: %s" % (rc, calls, out[-300:]))
+
+# 13. The ssh options refuse a host that does not hold the pinned key.
 common = open(os.path.join(HERE, "vast-common.sh")).read()
 check("StrictHostKeyChecking=yes" in common and "UserKnownHostsFile=/dev/null" not in common,
       "vast-common.sh does not check the box's host key")

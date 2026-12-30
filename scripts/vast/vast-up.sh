@@ -31,6 +31,11 @@ source "$root/vast-common.sh"
 repo="$(cd -- "${1:-$root/../..}" && pwd)"
 hours="${2:-3}"
 
+# One run at a time: a second one would overwrite the first's instance id and host key, and lose track of a box that bills.
+lock="$state_dir/renting"
+mkdir "$lock" 2>/dev/null || {
+  echo "Another vast-up.sh is renting a box. If none is running, one was killed: remove $lock and try again." >&2; exit 1; }
+trap 'rmdir "$lock"' EXIT
 if [[ -s "$state_file" ]]; then
   echo "Instance $(cat "$state_file") is already tracked; destroy it first (vast-destroy.sh)." >&2; exit 1
 fi
@@ -82,7 +87,7 @@ fi
 
 onstart="$(mktemp "${TMPDIR:-/tmp}/ninfer-vast-onstart.XXXXXX")"   # a template: BSD mktemp ignores TMPDIR without one
 hostkey_dir="$(mktemp -d "${TMPDIR:-/tmp}/ninfer-vast-hostkey.XXXXXX")"
-trap 'rm -rf "$onstart" "$hostkey_dir"' EXIT   # replaced below by one that also destroys a rented instance
+trap 'rm -rf "$onstart" "$hostkey_dir"; rmdir "$lock"' EXIT   # replaced below by one that also destroys a rented instance
 # The box's ssh host key is made here and reaches the box inside the on-start script, over Vast's authenticated
 # HTTPS API. Its public half is pinned, so ssh refuses anything else that answers at the box's address, the
 # first connection included. Called before each rental: a host that was tried and rejected has seen its own key.
@@ -131,7 +136,7 @@ destroy_instance() {
   echo "Destroy FAILED: instance $1 is still billing. Run vast-destroy.sh until it succeeds." >&2
   return 1
 }
-trap 'rc=$?; rm -rf "$onstart" "$hostkey_dir"; if (( rc != 0 )) && [[ -n "$new" ]]; then echo "vast-up failed: destroying instance $new" >&2; destroy_instance "$new" || true; fi' EXIT
+trap 'rc=$?; rm -rf "$onstart" "$hostkey_dir"; if (( rc != 0 )) && [[ -n "$new" ]]; then echo "vast-up failed: destroying instance $new" >&2; destroy_instance "$new" || true; fi; rmdir "$lock"' EXIT
 
 # Try the candidates cheapest first. A host is kept only if it boots within 8 minutes and its card may draw
 # enough power; otherwise it is destroyed and the next one tried.
@@ -185,3 +190,4 @@ git -C "$repo" show HEAD:scripts/download-model.sh | "$root/vast-dev-ssh.sh" 'rm
 "$root/vast-dev-ssh.sh" 'test -f /root/.model-ready' || { echo "Model download failed (tail /root/model-dl.log on the instance, now destroyed)." >&2; exit 1; }
 echo "Ready. Next: ./vast-release-linux.sh <repo-dir>"
 trap - EXIT
+rmdir "$lock"
