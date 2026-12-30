@@ -244,7 +244,8 @@ class SuiteConfig:
             JobConfig.from_dict(item, f"{where}.jobs[{i}]")
             for i, item in enumerate(jobs_raw)
         )
-        ids = [job.id for job in jobs]
+        # Each names a result directory, and Windows and macOS do not tell cases apart.
+        ids = [job.id.casefold() for job in jobs]
         if len(ids) != len(set(ids)):
             raise ConfigError(f"{where}.jobs contains duplicate job ids")
         return cls(name=name, jobs=jobs)

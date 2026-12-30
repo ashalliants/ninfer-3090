@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from tools.artifact.formats import get_format  # noqa: E402
 from tools.convert.imatrix import v_head_order as imatrix_order  # noqa: E402
+from tools.convert.sources.safetensors import shard_path  # noqa: E402
 from tools.convert.quantization.groupwise import (  # noqa: E402
     quantize_matrix,
     search_quantize_matrix,
@@ -136,7 +137,7 @@ class Source:
         self.config = json.loads((root / "config.json").read_text())
 
     def tensor(self, name: str) -> torch.Tensor:
-        with safe_open(str(self.root / self.index[name]), framework="pt") as handle:
+        with safe_open(str(shard_path(self.root, self.index[name])), framework="pt") as handle:
             return handle.get_tensor(name)
 
     def layer_types(self) -> list[str]:
@@ -164,7 +165,7 @@ class GptqSource:
         self.zero_offset = 1 if config.get("checkpoint_format", "gptq") == "gptq" else 0
 
     def _tensor(self, name: str) -> torch.Tensor:
-        with safe_open(str(self.root / self.index[name]), framework="pt") as handle:
+        with safe_open(str(shard_path(self.root, self.index[name])), framework="pt") as handle:
             return handle.get_tensor(name)
 
     def decode(self, module: str) -> tuple[torch.Tensor, torch.Tensor, int] | None:

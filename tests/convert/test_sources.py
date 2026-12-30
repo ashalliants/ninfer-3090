@@ -15,7 +15,7 @@ from tools.convert.sources.compressed_tensors import (
 from tools.convert.sources.logical import select_rows
 
 
-@pytest.mark.parametrize("name", ["../x.safetensors", "a/../../x.safetensors", "/x.safetensors", "C:x", "..\\x", "C:\\x"])
+@pytest.mark.parametrize("name", ["../x.safetensors", "a/../../x.safetensors", "/x.safetensors", "C:x", "..\\x", "C:\\x", ".. /x", ".../x"])
 def test_index_cannot_name_a_file_outside_the_model(tmp_path, name):
     model = tmp_path / "model"
     model.mkdir()

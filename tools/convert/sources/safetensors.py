@@ -32,9 +32,10 @@ def shard_path(directory: Path, name: str) -> Path:
     """The file an index names, which must stay under the model's own directory: the index is part of
     the download. The path is not resolved, since a Hugging Face cache links each shard elsewhere."""
 
-    # PureWindowsPath splits on both separators and sees a drive, whichever system this runs on.
+    # PureWindowsPath splits on both separators and sees a drive, whichever system this runs on. Windows drops
+    # trailing dots and spaces from a name, so one made only of those may stand for "..".
     parts = PureWindowsPath(name)
-    if parts.anchor or ".." in parts.parts:
+    if parts.anchor or any(not part.strip(". ") for part in parts.parts):
         raise ValueError(f"{directory}: refusing shard {name!r}, which is outside the model directory")
     return directory / name
 

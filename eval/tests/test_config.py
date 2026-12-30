@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ninfer_eval.config import ConfigError, load_config
+from ninfer_eval.config import ConfigError, SuiteConfig, load_config
 from ninfer_eval.secrets import resolve_target
 
 BASE = """
@@ -64,6 +64,11 @@ class ConfigTest(unittest.TestCase):
                     load_config(self.write(text.format(runs_dir=root / "runs"), root))
             text = BASE.replace("id: one", "id: qwen3.8-27b_x")
             load_config(self.write(text.format(runs_dir=root / "runs"), root))
+
+    def test_job_ids_differ_by_more_than_case(self):
+        job = {"backend": "evalscope", "dataset": "gsm8k"}
+        with self.assertRaisesRegex(ConfigError, "duplicate job ids"):
+            SuiteConfig.from_dict("test", {"jobs": [{"id": "One", **job}, {"id": "one", **job}]})
 
     def test_optional_key_is_resolved_only_from_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
