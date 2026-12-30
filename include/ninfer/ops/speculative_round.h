@@ -195,6 +195,10 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   all_rows_greedy_without_penalties=true promises the matching device configs and enables the
  *   raw target_tokens route. A false flag selects the general route and supports mixed rows.
  *
+ *   tree_rows, when given, is I32 [B] and flags rows whose target_tokens already hold each column's
+ *   final token (draft_tree_resolve and draft_tree_linearize): whatever their sampling, they accept
+ *   the longest matching prefix and commit target_tokens at its end.
+ *
  * Workspace:
  *   Caller-owned transient storage reported by
  *   speculative_accept_sparse_drafts_workspace_capacity_bytes().
@@ -205,7 +209,7 @@ void speculative_accept_sparse_drafts(
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
     SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
-    Tensor* relaxed_kept = nullptr);
+    Tensor* relaxed_kept = nullptr, const Tensor* tree_rows = nullptr);
 
 /**
  * Op: speculative_select_accepted_hidden

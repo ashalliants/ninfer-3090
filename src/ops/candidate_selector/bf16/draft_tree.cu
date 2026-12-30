@@ -91,24 +91,50 @@ __global__ __launch_bounds__(256) void draft_tree_compact_kernel(DraftTreeCompac
     }
 }
 
-// One CTA per (layer, row); thread t copies 16 bytes of K and of V for KV head t / 16.
+// Moves one Unit-sized piece of a plane whose rows are RowUnits units per KV head, column by column in
+// ascending order. A path never points backwards (path[i] >= i), so each column is read before it is
+// overwritten; pieces are independent, so threads need no barrier.
+template <class Unit, int RowUnits, int Heads>
+__device__ __forceinline__ void compact_plane_piece(void* plane, const std::int32_t* table,
+                                                    const std::int32_t* path, int width, int base,
+                                                    int piece) {
+    auto* units    = static_cast<Unit*>(plane);
+    const int head = piece / RowUnits, unit = piece % RowUnits;
+    for (int i = 1; i < width; ++i) {
+        const int from = path[i];
+        if (from == i) continue;
+        units[paged_kv_element_offset<RowUnits, Heads>(table, head, base + i, unit)] =
+            units[paged_kv_element_offset<RowUnits, Heads>(table, head, base + from, unit)];
+    }
+}
+
+// One CTA per (layer, row); 32 threads, each moving one or two pieces.
+//   BF16: a head's K and V rows are 256 bytes each, 16 pieces of 16 bytes.
+//   k8i4: K codes 128 bytes a head, V codes 64, and FP16 scales, 2 for K and 4 for V.
+template <bool K8I4>
 __global__ __launch_bounds__(32) void kv_cache_compact_tree_kernel(KvCompactTreeArgs a) {
-    constexpr int D = 128, Heads = 2;
+    constexpr int Heads = 2;
     const int layer = blockIdx.x, batch = blockIdx.y, t = threadIdx.x;
-    const int head = t / (D / 8), d = t % (D / 8) * 8;
     const std::int32_t* path = a.path + batch * a.width;
     const int base           = a.base_positions[batch];
     const std::int32_t* table =
         a.tables + static_cast<std::int64_t>(a.table_rows[batch]) * a.table_stride;
-    auto* keys   = a.keys[layer];
-    auto* values = a.values[layer];
-    for (int i = 1; i < a.width; ++i) {
-        const int from = path[i];
-        if (from == i) continue;
-        const auto source = paged_kv_element_offset<D, Heads>(table, head, base + from, d);
-        const auto target = paged_kv_element_offset<D, Heads>(table, head, base + i, d);
-        *reinterpret_cast<int4*>(keys + target)   = *reinterpret_cast<const int4*>(keys + source);
-        *reinterpret_cast<int4*>(values + target) = *reinterpret_cast<const int4*>(values + source);
+    const auto move = [&]<class Unit, int RowUnits>(void* plane, int piece) {
+        compact_plane_piece<Unit, RowUnits, Heads>(plane, table, path, a.width, base, piece);
+    };
+    if constexpr (K8I4) {
+        if (t < 16) {
+            move.template operator()<int4, 8>(a.keys[layer], t);
+        } else if (t < 24) {
+            move.template operator()<int4, 4>(a.values[layer], t - 16);
+        } else if (t < 26) {
+            move.template operator()<std::uint32_t, 1>(a.key_scales[layer], t - 24);
+        } else if (t < 28) {
+            move.template operator()<int2, 1>(a.value_scales[layer], t - 26);
+        }
+    } else {
+        move.template operator()<int4, 16>(a.keys[layer], t);
+        move.template operator()<int4, 16>(a.values[layer], t);
     }
 }
 
@@ -131,9 +157,14 @@ void draft_tree_compact_launch(const DraftTreeCompactArgs& args, int batch, bool
     CUDA_CHECK(cudaGetLastError());
 }
 
-void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, int layers, int batch,
+void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, bool k8i4, int layers, int batch,
                                   cudaStream_t stream) {
-    kv_cache_compact_tree_kernel<<<dim3(layers, batch), 32, 0, stream>>>(args);
+    const dim3 grid(layers, batch);
+    if (k8i4) {
+        kv_cache_compact_tree_kernel<true><<<grid, 32, 0, stream>>>(args);
+    } else {
+        kv_cache_compact_tree_kernel<false><<<grid, 32, 0, stream>>>(args);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -1461,5 +1461,5 @@ the 34 heads across thread blocks for short full-dimension rotations.
 Set `NINFER_SM70_FLASH_D128=1` before startup to opt in to the FP16 tensor-core
 prompt path. This changes intermediate rounding. It requires batch one and global
 attention with at least 17 columns for k8i4 or 65 columns for BF16. The BF16 route
-through 64 columns retains tree verification masks. Sliding windows retain the
+through 64 columns, and k8i4 through 16, retains tree verification masks. Sliding windows retain the
 standard attention path.

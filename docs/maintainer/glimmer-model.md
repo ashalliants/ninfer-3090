@@ -76,8 +76,8 @@ work as they do for Qwen.
 - The tower does not fit beside DFlash2 at a useful context when resident (32,768 tokens miss by 1.7 GiB), so the
   launcher profile uses overlay. Overlay and resident gave the same answers to six greedy requests at a
   6,144-token context, where both fit.
-- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With one lane the
-  context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
+- Cost: [encode times](../performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24). With BF16 KV and one lane
+  the context stays 65,536 tokens; with two and four, vision takes 1,024 tokens of the shared context.
 
 To add the tower to an artifact, see [weight conversion](../weight-conversion.md#muse-glimmer-15-images).
 
@@ -105,8 +105,9 @@ To add the tower to an artifact, see [weight conversion](../weight-conversion.md
 - `ops::rmsnorm` has a 256-thread CTA route for widths in (3072, 8192] that are multiples of 512, which
   takes 6656.
 
-The D128 attention and KV append kernels support `--kv-dtype bf16` and opt-in `--kv-dtype k8i4`.
-Tree verification requires BF16. The published Glimmer figures below use BF16.
+The D128 attention and KV append kernels support `--kv-dtype bf16` and `--kv-dtype k8i4`.
+The launcher profile uses `k8i4`, for 2.5 times the context; the engine's own default is unchanged.
+Tree verification works with both. The published Glimmer figures below use BF16 unless they say otherwise.
 
 `k8i4` stores plain INT8 keys and int4 values rotated by the normalised order-128 Hadamard transform,
 which spreads a row's outliers over its groups of 32. The attention output is rotated back once: in
@@ -249,8 +250,15 @@ chat 146.0 / 145.2 -> 162.5 / 162.3 tok/s (3.66 -> 4.16 tokens a round), code 22
 252.5, prose 171.4 / 170.2 -> 197.9 / 197.8. Over 60 greedy prompts (20 each of HumanEval, GSM8K and
 MT-Bench, effort `high`, 1,024 tokens) the tree accepted 5.58 / 5.93 / 3.41 tokens a round against the
 chain's 4.97 / 5.20 / 3.03, and decoded 202.4 / 208.5 / 131.3 tok/s against 187.2 / 189.2 / 118.5.
-Sampled requests keep the chain, so the temperature-1 figures below are unchanged; four greedy lanes
-gained about 5%.
+Four greedy lanes gained about 5%. The temperature-1 figures below are from before sampled requests used
+the tree.
+
+With the `k8i4` cache on native Windows (15/7 with n-gram copies, one request), the tree against the chain: greedy chat 111.5 / 109.7
+against 100.4 / 102.4 tok/s, greedy answers to 28K-token prompts 128.4 / 133.5 against 113.5 / 114.9, chat at temperature 1
+119.9 / 121.2 against 117.6 / 111.1. The BF16 cache's tree ran at 106.7 / 113.0 and 130.2 / 130.2 on the two greedy sets, so
+`k8i4` costs no decode speed. The gain is smaller when sampling: a rejected draw is replaced from where the target likes a token
+more than the drafter does, and the tree holds the drafter's favourites
+([measurements](../performance/measurement-log.md#muse-glimmer-15-the-k8i4-cache-by-default-and-draft-trees-for-it-and-for-sampled-requests-rtx-3090-2026-12-30)).
 
 The fused residual norms (below) took chat from 48.3 to 49.1 tok/s plain and 141.1 to 142.3 with DFlash2,
 code from 215.6 to 218.0, all with the same tokens. The code prompt runs greedy, so its answer, and with it how many drafts DFlash2 gets accepted, changes whenever a route sums in another order: on this prompt 41.8% of drafts were accepted since the prefill GEMM, against 50.4% for the 235.9 tok/s measured just before it (and 47.3% one build earlier). A round costs the same; the figure moves with the answer.

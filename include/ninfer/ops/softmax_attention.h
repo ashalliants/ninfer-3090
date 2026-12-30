@@ -38,8 +38,9 @@ struct CausalAttentionWindow {
  * ancestors and itself, so bit j is set and every set bit is at most j. Column j's cache slot stays
  * positions[j,b] (the K/V append is unchanged), but it attends only the history before
  * positions[0,b] plus its marked block columns, and a sliding window is measured from its tree
- * position positions[0,b] + popcount(mask) - 1. Registered for the BF16 cache of the [128,32,2]
- * profile at grouped widths (W <= 64); every other pairing throws.
+ * position positions[0,b] + popcount(mask) - 1. Registered for the BF16 and k8i4 caches of
+ * the [128,32,2] profile at grouped widths (W <= 64, and W <= 16 for k8i4 where the V100's flash
+ * kernel is on); every other pairing throws.
  */
 struct CausalAttentionTree {
     Tensor ancestor_masks;

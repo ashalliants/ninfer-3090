@@ -1053,11 +1053,18 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 
     const Tensor& masks = tree.ancestor_masks;
     if (masks.data != nullptr) {
-        if (cache.storage != KvCacheStorage::BFloat16 || geometry.head_dim != 128 || width > 64 ||
+        const bool tree_storage = cache.storage == KvCacheStorage::BFloat16 ||
+                                  cache.storage == KvCacheStorage::Int8KeyInt4Value;
+        if (!tree_storage || geometry.head_dim != 128 || width > 64 ||
             masks.dtype != DType::I64 || !masks.is_contiguous() || masks.ne[0] != width ||
             masks.ne[1] != batch || masks.ne[2] != 1 || masks.ne[3] != 1) {
             throw std::invalid_argument(
-                "causal_softmax_attention: tree masks need the BF16 [128,32,2] route, I64 [W,B], W <= 64");
+                "causal_softmax_attention: tree masks need a BF16 or k8i4 [128,32,2] cache, I64 [W,B], W <= 64");
+        }
+        // The flash kernel has no tree masks. BF16 keeps clear of it up to 64 columns, k8i4 only up to 16.
+        if (takes_volta_flash(q.ne[1], window, width, batch, cache.storage)) {
+            throw std::invalid_argument(
+                "causal_softmax_attention: k8i4 tree masks need W <= 16 on the flash route");
         }
     }
 #if defined(NINFER_SM8X_COMPAT)

@@ -27,9 +27,12 @@ struct DraftTreeCompactArgs {
 
 inline constexpr int kKvCompactMaximumLayers = 64;
 
+// Every layer shares one storage: BF16 K/V planes, or k8i4's code planes with their scale planes.
 struct KvCompactTreeArgs {
-    __nv_bfloat16* keys[kKvCompactMaximumLayers];
-    __nv_bfloat16* values[kKvCompactMaximumLayers];
+    void* keys[kKvCompactMaximumLayers];
+    void* values[kKvCompactMaximumLayers];
+    void* key_scales[kKvCompactMaximumLayers];   // k8i4 only
+    void* value_scales[kKvCompactMaximumLayers]; // k8i4 only
     const std::int32_t* tables;
     const std::int32_t* table_rows;
     const std::int32_t* base_positions;
@@ -41,7 +44,7 @@ struct KvCompactTreeArgs {
 void draft_tree_linearize_launch(const DraftTreeLinearizeArgs& args, int batch, cudaStream_t stream);
 void draft_tree_compact_launch(const DraftTreeCompactArgs& args, int batch, bool vector,
                                cudaStream_t stream);
-void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, int layers, int batch,
+void kv_cache_compact_tree_launch(const KvCompactTreeArgs& args, bool k8i4, int layers, int batch,
                                   cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

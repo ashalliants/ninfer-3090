@@ -18,14 +18,21 @@
 // than n. ancestor_masks[n] marks n's ancestors and n itself (bit i for column i); a node at
 // lattice position i has depth i + 1, its tree position base + depth. Verification runs the K + 1
 // columns at their cache slots base + n with those masks (CausalAttentionTree) and RoPE positions,
-// then draft_tree_linearize walks the target's argmax down the tree and rewrites the round as the
+// then draft_tree_resolve settles the token each column would emit, and draft_tree_linearize walks
+// those tokens down the tree and rewrites the round as the
 // chain of the path it accepted, so speculative acceptance, publication and the host see a chain.
 // draft_tree_compact_columns and kv_cache_compact_tree move the path's verify columns and cache
 // rows to the chain's places.
 //
-// A row takes a tree when its sampling is greedy (temperature <= 0), with no penalties and no token
-// mask: verification then compares drafts with the raw argmax, which a tree walk can do node by node.
-// Sampled rows keep the chain (their rejection rule is defined for one proposal per position).
+// Every row takes a tree but a relaxed one (relaxed drafting is defined on the walked window).
+//
+// Sampled rows stay exact. A column is given its law q (the drafter's, for its children's position)
+// before anything is drawn for it, then a token drawn from q, and the target keeps that token with
+// probability min(1, p/q) or replaces it by one from normalized max(p-q, 0): the emitted token follows p
+// whatever the tree holds. Each column has its own random numbers, keyed by the round's frontier and the
+// column. The tree only decides whether a column for the emitted token exists, so the walk can go
+// on: the drawn token, or a sibling a correction lands on. A column that cannot have children (the
+// last one, or one at the last position) has no q and draws from p.
 
 namespace ninfer::ops {
 
@@ -45,14 +52,19 @@ inline constexpr std::int32_t kDraftTreeMaximumColumns = 64;
  * that Op's walked drafts and proposal_q, as its lattice route writes them (any K); then each tree
  * row's drafts are replaced as below.
  *
- * A tree row (configs[b]: temperature <= 0, both penalties 0, no mask) takes N = P nodes best
- * first: starting from the anchor's 16 children, repeatedly the open node of largest summed log q
- * along its path (ties to the earlier opened, then the lower rank), opening its 16 children at the
+ * A tree row (every row but one with a token mask, or with a positive temperature and relaxed_threshold) takes N = P nodes
+ * best first: starting from the anchor's 16 children, repeatedly the open node of largest summed log
+ * weight along its path (ties to the earlier opened, then the lower rank), opening its 16 children at the
  * next position while that position is below P. Node n is column n. The Op writes, for that row:
  * drafts[n-1] = the node's token, parents[n-1] = its parent column, ancestor_masks[n] its mask
  * (ancestor_masks[0] = 1), rope_positions[n] = R + depth, tree_rows[b] = 1, where R is
  * rope_positions[0] as given: the anchor's RoPE position (F plus the sequence's position offset),
  * left as it is. Columns above N keep the sequential mask (bits 0..n) and RoPE position R + P.
+ * A greedy row's weight is q. A sampled row's q is the softmax of edge / temperature; opening column
+ * n's children draws one of them, d_n, from q with the uniform (seed, F, kSamplePurposeDFlash2Proposal,
+ * counter n + 1), and a child weighs q/2, plus 1/2 when it is d_n. For that row slot n of
+ * candidate_ids and proposal_q (n in [0,K)) becomes column n's law over its children's position, and
+ * proposal_q is zero for a column without one (n >= P, or a column at position P).
  * Any other row gets tree_rows[b] = 0, parents[n-1] = n-1 and the sequential masks, and keeps the
  * walked drafts; its rope_positions are left as they are.
  *
@@ -63,13 +75,36 @@ inline constexpr std::int32_t kDraftTreeMaximumColumns = 64;
  */
 [[nodiscard]] std::size_t candidate_selector_tree_workspace_bytes(std::int32_t k,
                                                                   std::int32_t batch);
-void candidate_selector_tree(const Tensor& candidate_ids, const Tensor& unary_scores,
+void candidate_selector_tree(Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const Tensor& current_extents,
                              const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                              Tensor& parents, Tensor& ancestor_masks, Tensor& rope_positions,
                              Tensor& tree_rows, WorkspaceArena& workspace, cudaStream_t stream);
+
+/**
+ * Op: draft_tree_resolve
+ *
+ * target_tokens[n,b] = the token column n <= P emits, for every tree row that is sampled or
+ * penalised; other rows are unchanged (a plain greedy tree row's token is the raw argmax already there).
+ * p_n is sampling.h's filtered law of logits[:,n,b], with penalties that
+ * count the committed tokens and column n's own branch (its ancestors' drafts and its own). A greedy
+ * row takes its argmax. A sampled row with a law in slot n repeats the draw d_n of
+ * candidate_selector_tree, keeps it with probability min(1, p_n(d_n) / q_n(d_n)), and otherwise draws
+ * from normalized max(p_n - q_n, 0); without a law it draws from p_n. The uniforms are keyed (seed,
+ * frontiers[b], the speculative accept/correction/bonus purpose, counter n + 1). A non-finite column
+ * gives kSamplerNonFiniteToken.
+ *
+ * Shapes are candidate_selector_tree's and speculative_accept_sparse_drafts' (frontiers I32 [B]), with
+ * that Op's registered vocabularies and its general-route workspace. configs and token counts are read
+ * only.
+ */
+void draft_tree_resolve(const Tensor& logits, const Tensor& drafts, const Tensor& tree_rows,
+                        const Tensor& parents, const Tensor& candidate_ids, const Tensor& proposal_q,
+                        const Tensor& current_extents, const Tensor& frontiers, Tensor& target_tokens,
+                        std::int32_t token_domain, const SamplingConfig* configs,
+                        WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Op: draft_tree_linearize
@@ -109,9 +144,9 @@ void draft_tree_compact_columns(const Tensor& path, const Tensor& rows, Tensor& 
  *
  * The same move for the cache rows the round appended: for every layer, row b and i = 1..W-1 in
  * order with path[i,b] != i, the K and V rows at position base_positions[b] + path[i,b] move to
- * base_positions[b] + i, through block-table row kv_table_rows[b]. Every layer is a BF16 cache of
- * the same head geometry (D = 128, 2 KV heads) and table matrix, all on one device; at most 64
- * layers. path I32 [W,B], base_positions/kv_table_rows I32 [B]. No workspace.
+ * base_positions[b] + i, through block-table row kv_table_rows[b]. Every layer is a BF16 or every
+ * layer a k8i4 cache (whose scales move with their codes) of the same head geometry (D = 128, 2 KV
+ * heads) and table matrix, all on one device; at most 64 layers. path I32 [W,B], base_positions/kv_table_rows I32 [B]. No workspace.
  */
 void kv_cache_compact_tree(std::span<const PagedKVBatchLayerView> layers, const Tensor& path,
                            const Tensor& base_positions, const Tensor& kv_table_rows,

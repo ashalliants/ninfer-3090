@@ -305,23 +305,23 @@ void qwen4_35b() {
 
 void glimmer() {
     const ArtifactFacts model = facts(ServedModel::Glimmer);
-    const std::string shape   = kQueue + "--kv-dtype bf16 ";
+    const std::string shape   = kQueue + "--kv-dtype k8i4 --max-context 262144 ";
     expect("Glimmer", model, kLinux, "",
-           shape + "--max-concurrency 1 --max-context 65536 --prefill-chunk 4096 --spec dflash2 "
+           shape + "--max-concurrency 1 --prefill-chunk 4096 --spec dflash2 "
                    "--draft-tokens 15 "
-                   "--adaptive-draft-tokens 7 --ngram-draft-tokens 15 --fit-context 32768");
+                   "--adaptive-draft-tokens 7 --ngram-draft-tokens 15 --vram-headroom-mib 1024 --fit-context 32768");
     expect("Glimmer, no speculation", model, kLinux, "--spec none",
-           shape + "--max-concurrency 1 --max-context 262144 --prefill-chunk 4096 "
+           shape + "--max-concurrency 1 --prefill-chunk 4096 "
                    "--vram-headroom-mib 1024 "
                    "--fit-context 32768");
     expect("Glimmer, two lanes", model, kLinux, "--max-concurrency 2",
-           shape + "--max-context 65536 --prefill-chunk 4096 --spec dflash2 --draft-tokens 15 "
-                   "--adaptive-draft-tokens 7 --fit-context 32768");
+           shape + "--prefill-chunk 4096 --spec dflash2 --draft-tokens 15 "
+                   "--adaptive-draft-tokens 7 --vram-headroom-mib 1024 --fit-context 32768");
     expect("Glimmer, four lanes", model, kLinux, "--max-concurrency 4",
-           shape + "--max-context 65536 --prefill-chunk 4096 --spec dflash2 --draft-tokens 7 "
-                   "--adaptive-draft-tokens 0 --fit-context 32768");
+           shape + "--prefill-chunk 4096 --spec dflash2 --draft-tokens 7 "
+                   "--adaptive-draft-tokens 0 --vram-headroom-mib 1024 --fit-context 32768");
     expect("Glimmer, eight lanes", model, kLinux, "--max-concurrency 8",
-           shape + "--max-context 65536 --prefill-chunk 1024 --spec dflash2 --draft-tokens 7 "
+           shape + "--prefill-chunk 1024 --spec dflash2 --draft-tokens 7 "
                    "--adaptive-draft-tokens 0 --fit-context 16384");
     ArtifactFacts images = model;
     images.vision        = true;
