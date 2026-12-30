@@ -34,6 +34,8 @@ int run_guarded(const char* what, int (*suite)()) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // A long run shows its progress line by line, also through a pipe.
+    std::cout << std::unitbuf;
     if (argc == 2 && std::string_view(argv[1]) == "--dflash2-only")
         return run_guarded("dflash2", run_softmax_attention_dflash2_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--sm70-wave-cap-only")
