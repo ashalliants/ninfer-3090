@@ -11,7 +11,8 @@ Windows closes it when the process exits, so a crashed holder can't leave the lo
 stays on disk: a session that created or deleted it as the lock once stalled another for about five hours.
 
 Dot-source `tools/gpu-lock.ps1` and use `Invoke-WithGpuLock`. A script that can't do that can take the lock by
-hand, without the VRAM spill watch:
+hand, without the VRAM spill watch. The Claude Code guard below only accepts the helper, so this form is for
+scripts run outside Claude Code:
 
 ```powershell
 $lockPath = Join-Path $env:TEMP 'ninfer-gpu.lock'
