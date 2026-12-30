@@ -124,9 +124,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
     if ($Test) {
-        # One GPU, so keep the parallelism low: unrelated CUDA tests contend for memory and
-        # produce failures that do not reproduce when the test is run on its own.
-        ctest --test-dir $BuildDir -j2 --output-on-failure
+        # The runner hides the GPU from cpu tests and takes the shared GPU lock for each gpu test, one at a
+        # time: tests that share the card fail in ways that do not reproduce on their own.
+        & (Join-Path $RepoRoot 'tools\run-tests.ps1') -BuildDir $BuildDir
         if ($LASTEXITCODE -ne 0) { throw "tests failed ($LASTEXITCODE)" }
     }
 

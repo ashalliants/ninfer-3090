@@ -85,12 +85,17 @@ class GuardTest(unittest.TestCase):
 
     def test_scripts(self):
         start = "import subprocess\nsubprocess.Popen(['build/ninfer-serve.exe', 'm'])\n"
+        serve = "function Start-It($m) {\n  Start-Process -FilePath 'b\\ninfer-serve.exe' -ArgumentList $m\n}\n"
         with tempfile.TemporaryDirectory() as d:
             for name, text, blocked in (
                 ("ab.py", start, True),
                 ("comment.py", start + "# caller holds ninfer-gpu.lock\n", True),
                 ("locked.py", start.replace("Popen(", "Popen(['pwsh', '-c', 'Invoke-WithGpuLock {}'] + "), False),
-                ("byhand.ps1", "$p = 'ninfer-gpu.lock'\n$l = [IO.File]::Open($p)\n& build\\ninfer_bench.exe m\n", False),
+                ("after.ps1", "Invoke-WithGpuLock { ninfer_bench a }\nninfer_bench b\n", True),
+                ("tests.ps1", "if ($Test) { ctest --test-dir b -j2 }\n", True),
+                ("held.ps1", serve + "$l = Enter-GpuLock\n$p = Start-It m\nExit-GpuLock $l\n", False),
+                ("loose.ps1", serve + "$l = Enter-GpuLock\nExit-GpuLock $l\n$p = Start-It m\n", True),
+                ("fn.sh", "serve() {\n  ./ninfer-serve.exe m\n}\nserve\n", True),
                 ("run.ps1", "$x = 1\n& build\\ninfer_bench.exe m\n", True),
                 ("build.ps1", "cmake --build b --target ninfer-serve\n", False),
             ):

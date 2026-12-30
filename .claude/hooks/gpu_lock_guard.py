@@ -32,9 +32,9 @@ SCRIPT = re.compile(r"\.(ps1|py|sh|bat|cmd)$", re.I)
 LAUNCHER = re.compile(r"(^|[\\/])run\.(bat|sh)$", re.I)   # starts the server through a variable
 # A Python script that starts one: it names the program file and starts processes.
 PYTHON_STARTS = re.compile(r"(ninfer-serve|ninfer-perplexity|ninfer_bench(es)?|ninfer_tests)[\w-]*\.exe", re.I)
-# What takes the lock in a script, comments aside: the helper's functions, or the lock file opened by hand.
-# Where in the script it is held is not worked out.
-SCRIPT_LOCKS = re.compile(r"Invoke-WithGpuLock\b|Enter-GpuLock\b|\bopen\b.*ninfer-gpu\.lock|ninfer-gpu\.lock.*\bopen\b", re.I | re.S)
+# What takes the lock in a Python script, comments aside. Where in it the lock is held is not worked out.
+PYTHON_LOCKS = re.compile(r"Invoke-WithGpuLock\b|Enter-GpuLock\b|\bopen\b.*ninfer-gpu\.lock|ninfer-gpu\.lock.*\bopen\b", re.I | re.S)
+FUNCTION = re.compile(r"(?:^|(?<=[\n;]))\s*(?:function\s+([\w:-]+)\s*(?:\([^)]*\))?|(\w+)\s*\(\))\s*\{", re.I)
 SCRIPT_COMMENT = re.compile(r"<#.*?#>|\"\"\".*?\"\"\"|\'\'\'.*?\'\'\'|(?:^|(?<=\s))#[^\n]*|^\s*(?:rem\b|::)[^\n]*", re.I | re.S | re.M)
 # In a command, only the helper counts, and only for what it covers.
 LOCK_BLOCK = re.compile(r"(?:^|[;&|\n{(])\s*Invoke-WithGpuLock\b[^{;\n]*\{", re.I)
@@ -131,26 +131,38 @@ def runs_gpu_tests(tokens):
     return not re.search(r"(^|\s)(-N|--show-only\S*)(\s|$)|-L\s*\^?cpu|build-host", text)
 
 
-# A script's own ctest is left alone: scripts/build.ps1 runs it only when asked to.
 def script_uses_gpu(path, cwd):
     if re.match(r"test[-_]", re.split(r"[\\/]", path)[-1]):
         return False   # the tools' own unit tests, which run without a card
     if LAUNCHER.search(path):
         return True
+    if re.search(r"(^|[\\/])run-tests\.ps1$", path, re.I):
+        return False   # takes the lock for each GPU test
     path = re.sub(r"^/([a-zA-Z])/", r"\1:/", path)
     try:
         with open(os.path.join(cwd, path), encoding="utf-8", errors="replace") as f:
             text = f.read(1 << 20)
     except OSError:
         return False
-    if SCRIPT_LOCKS.search(SCRIPT_COMMENT.sub("", text)):
-        return False
+    code = SCRIPT_COMMENT.sub("", text)
     if path.lower().endswith(".py"):
-        return bool(PYTHON_STARTS.search(text)) and "subprocess" in text
-    return needs_lock(text, cwd, scripts=False) is not None
+        # The usage text counts for what it starts (the program may be an argument), but not for the lock.
+        return bool(PYTHON_STARTS.search(text)) and "subprocess" in code and not PYTHON_LOCKS.search(code)
+    text = code
+    # A function that starts a GPU program is one itself: what matters is where it is called.
+    starters, at = set(), 0
+    while match := FUNCTION.search(text, at):
+        end = block_end(text, match.end())
+        if end is None:
+            break
+        if needs_lock(text[match.end():end - 1], cwd, scripts=False, starters=starters):
+            starters.add((match.group(1) or match.group(2)).lower())
+        text = text[:match.start()] + "\n" + text[end:]
+        at = match.start()
+    return needs_lock(text, cwd, scripts=False, starters=starters) is not None
 
 
-def needs_lock(command, cwd=".", scripts=True):
+def needs_lock(command, cwd=".", scripts=True, starters=()):
     """What in the command would use the GPU without the lock, or None."""
     locked = hidden = False
     for segment in segments(without_locked_blocks(command)):
@@ -164,15 +176,15 @@ def needs_lock(command, cwd=".", scripts=True):
         if locked or (one.group(1).strip("'\"") == "-1" if one else hidden):
             continue
         if inner := inner_command(segment):
-            if what := needs_lock(inner, cwd, scripts):
+            if what := needs_lock(inner, cwd, scripts, starters):
                 return what
             continue
         name, tokens = program_and_rest(segment)
         if not name or HARMLESS_FLAG.search(segment) or "build-host" in tokens[0]:
             continue
-        if scripts and name == "ctest" and runs_gpu_tests(tokens):
+        if name == "ctest" and runs_gpu_tests(tokens):
             return "ctest"
-        if GPU_PROGRAM.fullmatch(name):
+        if GPU_PROGRAM.fullmatch(name) or name in starters:
             return name
         if scripts and SCRIPT.search(tokens[0]) and script_uses_gpu(tokens[0], cwd):
             return tokens[0]
