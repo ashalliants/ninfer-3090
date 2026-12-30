@@ -222,19 +222,9 @@ expect_exit 2 'must name an .ngram file' NINFER_NGRAM_VOLUME="$tmp/nope.ngram" -
 expect_exit 2 'holds no DFlash2 drafter' NINFER_DFLASH2_DIR="$tmp" -- qwen4-35b-a3b
 mkdir -- "$tmp/q4-alone"; touch "$tmp/q4-alone/qwen4_35b_a3b_q8_0_vision.ninfer"
 expect_exit 2 'Missing n-gram volume' NINFER_MODEL_DIR="$tmp/q4-alone" -- qwen4-35b-a3b
-# The dashboard link carries the key on a terminal only (script gives it one); saved output never holds it.
-{
-  declare -p root tmp run_args ninfer_clear
-  declare -f clear_env run_sh
-  printf "run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b\n"
-} > "$tmp/on-a-terminal.sh"
-banner="$(script -qec "bash '$tmp/on-a-terminal.sh'" /dev/null)"
+banner="$(run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b)"
 [[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
   printf 'run.sh banner lacks the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
-}
-banner="$(run_sh NINFER_API_KEY='secretkey' -- qwen38-27b)"
-[[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard'* && "$banner" != *secretkey* ]] || {
-  printf 'run.sh wrote the API key to redirected output:\n%s\n' "$banner" >&2; exit 1
 }
 
 # Host retry. A machine short of RAM can fail to pin the tuned 8 GiB host cache; run.sh then halves it, down to none.

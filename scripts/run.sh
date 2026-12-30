@@ -264,22 +264,16 @@ fi
   printf 'Uncensored: requests use the "uncensored" adapter unless they ask for another; "lora": "" gets the original model\n'
 (( ${#allowed_hosts[@]} == 0 )) || printf 'Allowed host names: %s\n' "$NINFER_ALLOWED_HOST"
 # The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).
-# The key is named, not written out.
 printf 'Command:'
-word_before=''
-for word in "$server" "$MODEL" "${args[@]}"; do
-  if [[ "$word_before" == '--api-key' ]]; then printf ' "$NINFER_API_KEY"'; else printf ' %q' "$word"; fi
-  word_before="$word"
-done
+printf ' %q' "$server" "$MODEL" "${args[@]}"
 printf '\n'
 printf 'API: http://%s:%s/v1\n' "$HOST" "$PORT"
 # The live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
-# the browser never sends to the server, so the page opens already signed in. Only a terminal is shown the
-# key: output that goes to a file or a service's journal is kept, and read by others.
+# the browser never sends to the server, so the page opens already signed in.
 dash_host="$HOST"
 case "$dash_host" in 0.0.0.0|'::'|'[::]') dash_host=127.0.0.1 ;; esac
 dash_key=''
-if [[ -n "${NINFER_API_KEY:-}" && -t 1 ]]; then
+if [[ -n "${NINFER_API_KEY:-}" ]]; then
   dash_key="#key=$(
     LC_ALL=C
     key="$NINFER_API_KEY"

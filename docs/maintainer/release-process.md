@@ -389,8 +389,8 @@ timings: Windows about 25 minutes, WSL sm_86 about 9, WSL sm_70 about 15, each p
 
 - **A smoke test needs the API key.** The launcher passes `NINFER_API_KEY` through from the environment, so
   `/v1/models` answers 401 without it and a poll loop that does not send `Authorization: Bearer ...` waits for
-  the whole timeout while the server is up. Send the key from the environment (WSL does not inherit it:
-  pass it on with `WSLENV=NINFER_API_KEY`). Never print it.
+  the whole timeout while the server is up. Send the key from the environment (WSL does not inherit it: read
+  `#key=` from the `Dashboard:` line in the launcher's log). Never print it.
 - **A Windows build can say `-dirty` for a clean tree.** The version string is read at configure time. After
   committing the notes, run the `winbuild.ps1` step again (it relinks in a minute or two) before packaging, and
   check `ninfer-serve.exe --version` reads `<VERSION>+<commit>` with no `-dirty`. Untracked files

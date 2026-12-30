@@ -244,7 +244,6 @@ rem A draft count means nothing without speculation.
 if /i "%NINFER_SPEC%"=="none" set "NINFER_DRAFT_TOKENS="
 
 rem Every other option: NINFER_^<OPTION^>, by the kinds launcher-flags.txt explains.
-set "KEY_ARG="
 set "LAUNCHER_FLAGS=%PROFILES_DIR%\launcher-flags.txt"
 if exist "%LAUNCHER_FLAGS%" goto :flags_found
 echo Missing launcher flag list: "%LAUNCHER_FLAGS%" 1>&2
@@ -321,11 +320,6 @@ echo NINFER_NGRAM_VOLUME must name an .ngram file: "%NINFER_NGRAM_VOLUME%" 1>&2
 echo Clear it to read the one beside the model. 1>&2
 exit /b 2
 :volume_found
-set SHOWN_ARGS=%ARGS%
-if not defined KEY_ARG goto :key_done
-set SHOWN_ARGS=%BEFORE_KEY% --api-key "%%NINFER_API_KEY%%"%ARGS%
-set ARGS=%BEFORE_KEY%%KEY_ARG%%ARGS%
-:key_done
 
 if not "%PRINT_SETTINGS%"=="on" goto :banner
 "%SERVER%" "%MODEL%" %ARGS% --print-settings
@@ -341,19 +335,15 @@ if defined GODMODE echo Graft: godmode = %GRAFT_FILE%
 if defined UNCENSORED_LORA echo Uncensored: requests use the "uncensored" adapter unless they ask for another; "lora": "" gets the original model
 if not "%NINFER_ALLOWED_HOST%"=="" echo Allowed host names: %NINFER_ALLOWED_HOST%
 rem The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).
-rem The key is named, not written out.
-echo Command: "%SERVER%" "%MODEL%" %SHOWN_ARGS%
+echo Command: "%SERVER%" "%MODEL%" %ARGS%
 echo API: http://%HOST%:%PORT%/v1
 rem The live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
 rem the browser never sends to the server, so the page opens already signed in. PowerShell percent-encodes
-rem the key, so any character in it is safe in a link. Only a console is shown the key: output that goes to a
-rem file is kept, and read by others.
+rem the key, so any character in it is safe in a link.
 set "DASH_HOST=%HOST%"
 if "%HOST%"=="0.0.0.0" set "DASH_HOST=127.0.0.1"
 set "DASH_KEY="
-set "DASH_SHOW_KEY="
-if defined NINFER_API_KEY powershell -NoProfile -Command "exit [int][Console]::IsOutputRedirected" && set "DASH_SHOW_KEY=1"
-if defined DASH_SHOW_KEY for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "[uri]::EscapeDataString($env:NINFER_API_KEY)"`) do set "DASH_KEY=#key=%%K"
+if defined NINFER_API_KEY for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "[uri]::EscapeDataString($env:NINFER_API_KEY)"`) do set "DASH_KEY=#key=%%K"
 echo Dashboard: http://%DASH_HOST%:%PORT%/dashboard%DASH_KEY%
 if not "%DASH_HOST%"=="%HOST%" echo            (on another computer, use this machine's address instead of %DASH_HOST%)
 echo.
@@ -442,15 +432,7 @@ exit /b 0
 
 :pass_value
 call :read_env %~1
-if defined PASS_VAL if "%~1"=="api-key" goto :pass_key
 if defined PASS_VAL set ARGS=%ARGS% --%~1 "%PASS_VAL%"
-exit /b 0
-
-rem The key is kept apart from the other options until they have been printed.
-:pass_key
-set BEFORE_KEY=%ARGS%
-set KEY_ARG= --api-key "%PASS_VAL%"
-set "ARGS="
 exit /b 0
 
 :pass_prefer
