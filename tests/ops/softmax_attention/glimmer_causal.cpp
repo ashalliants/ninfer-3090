@@ -22,8 +22,9 @@
 //   - the k8i4 cache (INT8 keys G64 / packed INT4 Hadamard-rotated values G32) on the same profile, global and
 //     windowed, grouped and tiled, against an FP64 oracle over the dequantized plane values.
 //
-// Run: ninfer_softmax_attention_glimmer_test (no arguments; --k8i4-flash on sm_70 with
-// NINFER_SM70_FLASH_D128=1 for the tensor-core prompt route). It needs one CUDA device and about
+// Run: ninfer_softmax_attention_glimmer_test (no arguments; --million for global attention at the
+// 1,048,576th position, about five minutes; --k8i4-flash on sm_70 with NINFER_SM70_FLASH_D128=1 for
+// the tensor-core prompt route). It needs one CUDA device and about
 // 1 GB of device memory; with no device it skips (exit 77).
 
 #include "core/arena.h"
@@ -34,6 +35,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ops/op_tester.h"
+#include "ops/softmax_attention/common/causal_key_domain.h"
 #include "ops/softmax_attention/oracle.h"
 
 #include <algorithm>
@@ -747,8 +749,13 @@ int run_contract_checks() {
     failures += expect_refusal("a window beyond the key domain", [&] {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             kGeometry, KvCacheStorage::BFloat16,
-            ops::CausalAttentionWindow{ops::kCausalAttentionMaximumVisibleKeys + 1}, envelope, 1, 1,
+            ops::CausalAttentionWindow{ops::detail::kD128CausalAttentionMaximumVisibleKeys + 1}, envelope, 1, 1,
             16, execution());
+    });
+    failures += expect_refusal("an envelope beyond the key domain", [&] {
+        (void)ops::causal_softmax_attention_workspace_capacity_bytes(
+            kGeometry, KvCacheStorage::Int8KeyInt4Value,
+            {1, ops::detail::kD128CausalAttentionMaximumVisibleKeys + 1}, 1, 1, 16, execution());
     });
     // Scale validation runs before any tensor is examined, so empty views reach it.
     GuardedDeviceBuffer scratch(256);
@@ -1326,6 +1333,7 @@ int run_k8i4_cases() {
         {"verify masked B2 W8 window2048",
          2048, 8, {{2040, 8, 0}, {5000, 5, 1}}, true, Append, 109},
         {"decode global @70000 (split)", 0, 1, {{70000, 1, 0}}, false, Append, 110},
+        {"decode window2048 @1048575", 2048, 1, {{1048575, 1, 0}}, false, Append, 146},
     };
     failures += run_k8i4_list(cases);
     // Workspace/launch-shape contracts: k8i4 shares the BF16 routes' partials; W <= 256 is the
@@ -1361,6 +1369,24 @@ int run_k8i4_cases() {
         (void)ops::causal_softmax_attention_workspace_capacity_bytes(
             {256, 24, 4}, KvCacheStorage::Int8KeyInt4Value, envelope, 1, 1, 16, execution());
     });
+    return failures;
+}
+
+// Global attention at the last of the model's 1,048,576 positions, on every route. The FP64 oracle over a
+// million keys takes about five minutes, so this is a run of its own (--million).
+int run_million_cases() {
+    using enum Entry;
+    int failures = run_k8i4_list({
+        {"decode global @1048575", 0, 1, {{1048575, 1, 0}}, false, Append, 143},
+        {"cached verify global W16 @1048560", 0, 16, {{1048560, 16, 0}}, false, Cached, 144},
+        {"prompt global W300 @1048276 (fa2)", 0, 300, {{1048276, 300, 0}}, false, Append, 145},
+    });
+    for (const Case& c : {prompt("prompt at the last position", 0, 1048566, 10, 90),
+                          prompt("prompt tiled at the last position", 0, 1048276, 300, 91)}) {
+        const int failed = run_case(c);
+        std::cout << (failed ? "FAIL " : "PASS ") << describe(c) << '\n';
+        failures += failed != 0;
+    }
     return failures;
 }
 
@@ -1400,6 +1426,10 @@ int main(int argc, char** argv) {
             return run_k8i4_flash_cases() == 0 ? 0 : 1;
         }
 #endif
+        if (argc == 2 && std::string(argv[1]) == "--million") {
+            if (cuda_unavailable()) { return 77; }
+            return run_million_cases() == 0 ? 0 : 1;
+        }
         if (argc != 1) { throw std::invalid_argument("unknown argument"); }
         return run_all();
     } catch (const std::exception& error) {

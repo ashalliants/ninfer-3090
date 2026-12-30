@@ -118,10 +118,10 @@ scripts/run.sh glimmer15                   # scripts\run.bat glimmer15
 
 That decodes 3.3x faster than without the drafter: 162.5 tok/s over eight chats and 253.1 on code
 (measured with the `bf16` cache). It is this command, which fits the context to the card:
-the full 262,144 tokens on a Windows desktop with 2 GB of the card in use.
+593,920 tokens on a Windows desktop with 2 GB of the card in use.
 
 ```
-ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 262144 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
+ninfer-serve glimmer15-vision.ninfer --kv-dtype k8i4 --max-context 1048576 --fit-context 32768 --vram-headroom-mib 1024 --prefill-chunk 4096 \
     --spec dflash2 --draft-tokens 15 --adaptive-draft-tokens 7 --ngram-draft-tokens 15 \
     --vision --vision-residency overlay
 ```
@@ -135,8 +135,9 @@ only while it encodes. A new 1280x720 image takes 0.85 s to encode, a
 4000x3000 one 3.2 s ([measurements](performance/measurement-log.md#rtx-3090-sm_86-muse-glimmer-15-images-2026-12-24)). It takes no
 video. A `glimmer15.ninfer` downloaded before 2026-12-24 is text only and still runs; download again for images.
 
-`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 262,144 tokens, at 49.2
-tok/s (with `bf16`), reading prompts at 2.9k tok/s. The launcher keeps 1 GiB of the card free, which matters under WSL
+`NINFER_SPEC=none scripts/run.sh glimmer15` serves the longest context instead: the model's full 1,048,576 tokens, at 49.2
+tok/s (with `bf16`), reading prompts at 2.9k tok/s. Very long prompts are slower: a 1,040,319-token one took 27 minutes to read, then decoded at 27 tok/s
+([measurements](performance/measurement-log.md#muse-glimmer-15-up-to-1048576-tokens-rtx-3090-2026-12-30)). The launcher keeps 1 GiB of the card free, which matters under WSL
 and Windows, where the default lets the KV pool spill into system RAM. To build the artifact yourself,
 convert Meta's checkpoint ([steps](maintainer/glimmer-model.md#weights)).
 

@@ -305,7 +305,7 @@ void qwen4_35b() {
 
 void glimmer() {
     const ArtifactFacts model = facts(ServedModel::Glimmer);
-    const std::string shape   = kQueue + "--kv-dtype k8i4 --max-context 262144 ";
+    const std::string shape   = kQueue + "--kv-dtype k8i4 --max-context 1048576 ";
     expect("Glimmer", model, kLinux, "",
            shape + "--max-concurrency 1 --prefill-chunk 4096 --spec dflash2 "
                    "--draft-tokens 15 "

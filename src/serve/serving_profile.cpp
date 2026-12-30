@@ -310,8 +310,8 @@ void glimmer(Settings& s, const ArtifactFacts& a, const GivenOptions& given) {
     const bool many = dflash2 && lanes >= 5;
     s.set("max-concurrency", 1U);
     // k8i4 takes 0.4 of BF16's bytes a token, for a small loss (docs/maintainer/glimmer-model.md).
-    // The context is a ceiling: the fit below starts at what the card holds.
-    s.set("max-context", 262144U);
+    // The context, the model's own limit, is a ceiling: the fit below starts at what the card holds.
+    s.set("max-context", 1048576U);
     s.set("kv-dtype", "k8i4");
     s.set("prefill-chunk", many ? 1024U : 4096U);
     s.queue();
