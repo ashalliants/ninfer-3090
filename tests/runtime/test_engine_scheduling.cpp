@@ -8,6 +8,7 @@
 #include "runtime/fake_engine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -3848,6 +3849,51 @@ void test_prefill_batch_admits_a_burst_into_a_full_state_pool() {
     }
 }
 
+void test_a_pinned_state_slot_delays_admission_by_one_step() {
+    // Three state slots for three lanes. Prompts 1 and 2 each capture their own system prompt, and
+    // each checkpoint keeps a slot pinned until its lane's next step commits. Prompt 3 arrives
+    // during prompt 1's next step, so it is refused while prompt 2's checkpoint is still pinned.
+    // It must be admitted once prompt 2 has taken its step, not after a whole answer.
+    Rig rig({.chunk = 1024, .lanes = 3, .context_cache = true});
+    rig.program().set_state_slots(3);
+    auto second         = system_prompt_request(2);
+    second.shared_group = kSystemGroup + 1;
+    // Holds the worker at both of prompt 1's steps, so that prompts 2 and 3 arrive during them.
+    std::array<std::promise<void>, 2> reached;
+    std::array<std::promise<void>, 2> resume;
+    std::size_t step              = 0;
+    rig.program().before_unit = [&](const Event& e) {
+        if (e.kind != Event::Kind::Prefill || e.request != 1 || step == reached.size()) { return; }
+        reached[step].set_value();
+        (void)resume[step].get_future().wait_for(std::chrono::seconds(20));
+        ++step;
+    };
+    const auto wait_reached = [&](std::size_t index) {
+        require(reached[index].get_future().wait_for(std::chrono::seconds(20)) ==
+                    std::future_status::ready,
+                "prompt 1 never reached its step\n" + rig.dump());
+    };
+    std::vector<Result> results;
+    results.push_back(rig.run_prompt(system_prompt_request(1), 200));
+    wait_reached(0);
+    results.push_back(rig.run_prompt(second, 200));
+    resume[0].set_value();
+    wait_reached(1);
+    const auto captures = rig.count(Event::Kind::Capture);
+    results.push_back(rig.run(3, 200, 4));
+    resume[1].set_value();
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    require(captures == 2, "prompt 3 did not arrive between the two captures and their steps\n" +
+                               rig.dump());
+    for (const Event& event : rig.events()) {
+        if (event.kind == Event::Kind::Bind && event.request == 3) { break; }
+        require(event.kind != Event::Kind::Finish,
+                "prompt 3 waited for an answer to finish beside a free lane\n" + rig.dump());
+    }
+}
+
 void test_prefill_batch_starts_a_members_capture_after_its_begin() {
     // A batch where one member stops at its capture point (merging the split declined) while
     // another finishes its prompt. The capture can start only once the finished member's Begin is
@@ -4203,6 +4249,8 @@ int main(int argc, char** argv) {
         test_prefill_batch_runs_waiting_prompts_together);
     run("prefill batch waits for binds that take several cycles",
         test_prefill_batch_waits_for_binds_that_take_several_cycles);
+    run("a pinned state slot delays admission by one step",
+        test_a_pinned_state_slot_delays_admission_by_one_step);
     run("prefill batch admits a burst into a full state pool",
         test_prefill_batch_admits_a_burst_into_a_full_state_pool);
     run("prefill batch starts a member's capture after its Begin",

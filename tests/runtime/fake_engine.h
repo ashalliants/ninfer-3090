@@ -644,6 +644,9 @@ public:
     // and a prefilling lane reserves one more for its prompt's capture as it binds, and again
     // whenever the Engine prepares its next step and a slot is free (prepare_capture). A Bind finds the pool full as a state-slot
     // shortage, which reclaim_capture_reservation can ease by giving up one such reservation.
+    // A capture's checkpoint holds a slot too, pinned until the lane's next prefill step has run,
+    // because the lane goes on from it. The fake then frees the slot, where the real Program only
+    // lets it be reclaimed.
     void set_state_slots(std::uint32_t slots) noexcept { state_slots_ = slots; }
     [[nodiscard]] std::uint32_t scout_pause_refusals() const noexcept {
         return scout_pause_refusals_.load(std::memory_order_acquire);
@@ -1110,6 +1113,9 @@ public:
             // shortlist key there, so a later request of the same group is served by it.
             Lane& lane           = lanes_[tx.lane];
             lane.capture_pending = false;
+            // The checkpoint takes over the slot reserved for it.
+            lane.capture_reserved = false;
+            lane.capture_pinned   = state_slots_ != 0;
             const CheckpointHandle handle{kSharedBase + static_cast<std::uint32_t>(shared_.size()), 1};
             shared_.push_back({.group      = lane.base_plan.shared_group(),
                                .frontier   = lane.cursor,
@@ -1199,6 +1205,7 @@ public:
         progress.processed_prompt_tokens = step;
         progress.cap_applied             = resuming ? lane.slice_cap_applied : cap_narrowed;
         lane.cursor += step;
+        lane.capture_pinned = false;
         record(event);
         if (step != 0 && lane.cursor == lane.base_plan.capture_frontier() &&
             lane.cursor < lane.prompt) {
@@ -1602,12 +1609,15 @@ private:
         std::uint32_t scouted = 0; // tokens of U the running scout has covered
         bool capture_pending  = false; // advance_prefill offered a capture not yet taken
         bool capture_reserved = false; // holds a state slot for its capture (set_state_slots)
+        bool capture_pinned   = false; // its captured checkpoint's slot is pinned (set_state_slots)
     };
-    // Bound lanes, their capture reservations and a Bind in flight (set_state_slots).
+    // Bound lanes, their capture reservations, pinned captures and a Bind in flight
+    // (set_state_slots).
     [[nodiscard]] std::uint32_t state_slots_used() const noexcept {
         std::uint32_t used = transaction_ && transaction_->kind == ContextOperationKind::Bind ? 1 : 0;
         for (const Lane& lane : lanes_) {
-            used += (lane.bound ? 1U : 0U) + (lane.capture_reserved ? 1U : 0U);
+            used += (lane.bound ? 1U : 0U) + (lane.capture_reserved ? 1U : 0U) +
+                    (lane.capture_pinned ? 1U : 0U);
         }
         return used;
     }
