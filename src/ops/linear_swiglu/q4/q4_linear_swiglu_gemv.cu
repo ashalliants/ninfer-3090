@@ -89,7 +89,7 @@ using SmallTLauncher = void (*)(const Tensor&, const Weight&, Tensor&, cudaStrea
 template <int TileCols>
 struct Q4SwiGluSmallTTile {
     static constexpr int kKWarps       = TileCols <= 8 ? 8 : (TileCols <= 24 ? 4 : 2);
-    static constexpr int kStages       = TileCols <= 16 ? 1 : 2;
+    static constexpr int kStages       = TileCols <= 8 ? 1 : 2;
     static constexpr int kTilesPerWarp = TileCols == 24 ? 2 : 1;
     // Occupancy ceiling, and a measured dead end. ncu puts this kernel at 31% occupancy at T=32,
     // register-limited to two blocks per SM, with tensor, L1 and DRAM all near 38% -- nothing
