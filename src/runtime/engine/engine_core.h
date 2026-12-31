@@ -1077,6 +1077,14 @@ private:
         admission_check_pending_.store(true, std::memory_order_release);
     }
 
+    // The one kind of progress that does re-arm it. A lane that starts from a checkpoint pins that
+    // checkpoint's state slot until its next prefill step commits, and a pinned slot cannot be
+    // reclaimed. A request refused in that window has to be looked at again after the step: nothing
+    // else asks until a resident finishes, so it would wait out a whole answer beside a free lane.
+    void recheck_state_slot_refusal() noexcept {
+        if (std::exchange(state_slot_refused_, false)) { request_admission_check(); }
+    }
+
     [[nodiscard]] bool consume_admission_check() noexcept {
         return admission_check_pending_.exchange(false, std::memory_order_acq_rel);
     }
@@ -2280,6 +2288,7 @@ private:
                                std::span<const std::uint32_t>(finished.data(), finished_count), false,
                                cancelled_at_unit_start);
             }
+            recheck_state_slot_refusal();
             // Members that stopped at a capture point (one merge_capture_split declined) start it
             // now. The first opens the context transaction; the others stay pending and the
             // worker starts them one at a time after it, as it does any deferred capture.
@@ -2412,6 +2421,7 @@ private:
         consume_armed_worker_failure();
         resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start,
                                  step_elapsed_ns);
+        recheck_state_slot_refusal();
         publish_runtime_stats();
     }
 
@@ -3751,6 +3761,7 @@ private:
                         // smaller initial allocation is not a reason to discard this source.
                         if (reservation.capacity_possible &&
                             (!resident_empty() || (!restoring && !paused_.empty()))) {
+                            if (shortage.state_slots) { state_slot_refused_ = true; }
                             deferred = true;
                             break;
                         }
@@ -6485,6 +6496,7 @@ private:
                         }
                         request->replayed_tokens += progress.processed_tokens;
                         cumulative_stats_.replayed_tokens += progress.processed_tokens;
+                        recheck_state_slot_refusal();
                         if (progress.capture_ready) {
                             reserve_active_capture(request, EngineRequestState::Replay);
                         }
@@ -6663,6 +6675,8 @@ private:
     static constexpr std::chrono::seconds kRecoveryHealthyWindow{30};
     RecoveryStreak recovery_streak_{kMaximumConsecutiveRecoveries, kRecoveryHealthyWindow};
     std::atomic<bool> admission_check_pending_{false};
+    // A waiting request was refused for want of a state slot (recheck_state_slot_refusal).
+    bool state_slot_refused_ = false;
     std::uint64_t worker_accounted_elapsed_ns_ = 0;
     HostWorkClass current_host_work_class_     = HostWorkClass::Control;
     std::array<std::uint32_t, kMaximumConcurrency> current_decode_lanes_{};
