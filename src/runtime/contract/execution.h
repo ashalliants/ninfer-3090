@@ -104,4 +104,15 @@ struct RoundBudget {
     std::uint32_t generated_tokens_remaining = 0;
 };
 
+// The layer slices a prefill step of `tokens` runs in when a full `chunk` runs in `slices`
+// (PrefillScheduleOptions::layer_slices): in proportion, so a slice of a short step is about as long
+// as one of a full step. Cutting a 30-token chat prompt into as many slices as a full chunk would put
+// a neighbour's decode round after every few milliseconds of it and shorten no gap worth shortening.
+[[nodiscard]] constexpr std::uint32_t prefill_step_slices(std::uint32_t slices, std::uint32_t tokens,
+                                                          std::uint32_t chunk) noexcept {
+    if (slices <= 1 || chunk == 0 || tokens >= chunk) { return slices; }
+    return static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(slices) * tokens + chunk - 1) / chunk);
+}
+
 } // namespace ninfer::runtime

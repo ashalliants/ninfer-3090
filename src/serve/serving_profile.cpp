@@ -156,6 +156,9 @@ void qwen3_5(Settings& s, const ArtifactFacts& a, const ServingHost& host,
     if (shared_pool) {
         s.set("kv-capacity", "auto");
         s.set("device-state-slots", 0U);
+        // The other streams keep moving while one request's long prompt is read. The server refuses
+        // slices beside batched prompt steps.
+        if (!given.has("prefill-batch-tokens")) { s.set("prefill-layer-slices", 8U); }
     }
 
     const bool int8 = host.volta && !moe; // the 27B cache validated on the V100
