@@ -188,6 +188,12 @@ at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that 
 The other figures are their authors' own, from different machines, quants and power limits. Method
 and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26).
 
+**Against open-jet on the same card (2026-12-31).** On one RTX 3090 at 315 W with open-jet's own test client, writing speed is
+within 8% either way: 166 tok/s against 155 on short greedy prompts, 109 against 118 around 11K tokens of context, level at
+102K, and 336 against 352 with four requests. NInfer reads prompts 1.4-1.6x as fast. open-jet ran Unsloth's UD-Q4_K_XL, which is
+larger and more precise than this artifact. This replaces the open-jet figures in the table above, which were its
+published ones in November. [Full comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-open-jet-on-the-same-rtx-3090-2026-12-31).
+
 **Draft trees (2026-12-30).** With DFlash2 on an RTX 3090, NInfer now checks the drafter's best tree of
 seven tokens each round instead of one chain, by default. The eight chat prompts above run at **136.1 tok/s**, and
 questions after a 120,000-token context at **103.4 tok/s** (90.9 without trees). Code and file edits are

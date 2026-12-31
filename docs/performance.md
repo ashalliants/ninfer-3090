@@ -205,7 +205,7 @@ The two cards ran different releases of the model, with different tests, so don'
 ## Against other engines
 
 **NInfer is well ahead of llama.cpp on both cards.** The tables here are a selection of other projects' published figures,
-read on **2026-12-24**. Unless a row says "same box", their numbers come from other machines, prompts, quants and power limits.
+read on **2026-12-24** unless the row gives a date. Unless a row says "same box", their numbers come from other machines, prompts, quants and power limits.
 
 ### Where we've led, and when
 
@@ -225,9 +225,12 @@ Each line was checked against what other projects had published by that date.
 | **NInfer** | 136 chat · 194 code | 47.7 | 320 with 4 · 421 with 8 | 103 at 120K | 315 W |
 | [llama.cpp](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), tuned by open-jet | 88 short prompts | 43.8 | 137 with 4 | 55 at 102K | 480 W |
 | [llama.cpp](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090), tuned by thc1006 | 66 | 41.6 | — | — | 420 W |
+| [open-jet](https://github.com/L-Forster/open-jet/tree/master/megakernel) 0.5.6, **same box, 2026-12-31** | 155 short prompts (ours: 166) | — | 352 with 4 (ours: 336) | 98 at 102K (ours: 98) | 315 W |
 | [HyperQwen](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) (vLLM) | 131 chat, the same prompts as ours | — | 286 with 4 · 407 with 8 | — | 250 W |
 
-**1.5-2.0x llama.cpp** on chat, on different prompts, and level with HyperQwen for one to eight requests.
+**1.5-2.0x llama.cpp** on chat, on different prompts, and level with HyperQwen for one to eight requests. Against open-jet
+on the same card and prompts it's close: writing speed is within 8% either way, and we read prompts 1.4-1.6x as fast
+([full comparison](performance/measurement-log.md#qwen38-27b-against-open-jet-on-the-same-rtx-3090-2026-12-31)).
 
 ### Qwen4-35B-A3B on one RTX 3090
 

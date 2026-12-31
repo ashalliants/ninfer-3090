@@ -2579,9 +2579,12 @@ void sliced_prefill_matches_whole(DeviceContext& device, const qwen::execution::
     const bool whole_chunks = runs_chunks_whole(options);
     for (const std::uint32_t slices : {2U, 3U, 5U}) {
         const Outcome sliced = run(slices, false);
-        // Three chunks (128, 128, 40 tokens), each with slices-1 partial calls; none at all under
+        // The last chunk is short, so it runs in fewer slices (prefill_step_slices).
+        const std::uint32_t expected =
+            2 * (slices - 1) + (ninfer::runtime::prefill_step_slices(slices, 40, 128) - 1);
+        // Three chunks (128, 128, 40 tokens), the full ones with slices-1 partial calls; none at all under
         // a backend whose chunks run whole.
-        require(sliced.partial_calls == (whole_chunks ? 0U : 3 * (slices - 1)),
+        require(sliced.partial_calls == (whole_chunks ? 0U : expected),
                 whole_chunks ? "a chunk was sliced under a backend that runs chunks whole"
                              : "a chunk did not run in the requested number of slices");
         require(sliced.first == whole.first,

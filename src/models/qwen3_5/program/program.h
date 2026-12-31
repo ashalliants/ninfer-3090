@@ -763,8 +763,8 @@ public:
     // caller's choice of multiple of 128; a step that has to cover a media item ignores it.
     // The unit's reservation was made for the whole chunk, so a shorter step simply leaves part of
     // it unused, as a step cut at a capture frontier does.
-    // `layer_slices` (0 or 1: none) runs the step's chunk as that many slices of consecutive layers,
-    // one per call: every call but the last returns `partial` with nothing processed, and the
+    // `layer_slices` (0 or 1: none) runs a full chunk as that many slices of consecutive layers, and
+    // a shorter step as proportionally fewer (runtime::prefill_step_slices), one per call: every call but the last returns `partial` with nothing processed, and the
     // caller may run other lanes' units before the next. The slice count is fixed by the call that
     // starts the chunk. A lane mid-chunk must be advanced again before it can be paused or captured
     // (the Program refuses both until the chunk completes); aborting it is always allowed. Only

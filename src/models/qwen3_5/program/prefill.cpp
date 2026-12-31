@@ -754,12 +754,14 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             // passes now, and keeps the slice count its first call chose.
             const bool resuming = staged.slice.index != 0;
             if (resuming) { nominal = staged.slice_tokens; }
+            const std::uint32_t step_slices =
+                runtime::prefill_step_slices(layer_slices, nominal, prefill_chunk);
             const bool sliced_call =
-                resuming || (layer_slices > 1 && !staged.vision &&
+                resuming || (step_slices > 1 && !staged.vision &&
                              !is_masked_draft_backend(speculative_backend) &&
                              prefill_hidden.data != nullptr && !parameters.text.split_execution());
             if (!resuming && sliced_call) {
-                staged.slice        = execution::PrefillSliceState{.count = layer_slices, .index = 0};
+                staged.slice        = execution::PrefillSliceState{.count = step_slices, .index = 0};
                 staged.slice_tokens = nominal;
                 staged.slice_cap_applied = cap_shortened;
             }

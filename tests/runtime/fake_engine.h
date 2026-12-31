@@ -1172,8 +1172,8 @@ public:
             const std::uint32_t uncapped = step;
             if (max_tokens != 0) { step = std::min(step, max_tokens); }
             cap_narrowed = step < uncapped; // the fake has no capture frontiers
-            if (layer_slices > 1) {
-                lane.slice_count  = layer_slices;
+            if (const auto slices = prefill_step_slices(layer_slices, step, chunk_); slices > 1) {
+                lane.slice_count  = slices;
                 lane.slice_index  = 0;
                 lane.slice_tokens = step;
                 lane.slice_cap_applied = cap_narrowed;

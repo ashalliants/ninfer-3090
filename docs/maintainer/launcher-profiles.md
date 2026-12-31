@@ -54,8 +54,9 @@ window borrows from the output head and the embedding alone, and without the emb
 (960 MiB) is smaller than one window (1,056 MiB). `NINFER_HOT_EMBEDDING_ROWS=0` turns it off;
 `NINFER_EMBEDDING_Q4/Q6` and several `NINFER_DEVICES` turn it off too, since the server refuses the
 pair. With `mtp` at three or more lanes the server caps each request at 131,072 tokens and sizes
-the shared pool to the card (`--kv-capacity auto --device-state-slots 0`, no `--fit-context`); one
-and two lanes keep the pool of one context. Measured 2026-11-26 in
+the shared pool to the card (`--kv-capacity auto --device-state-slots 0`, no `--fit-context`), and reads long
+prompts in eight layer slices (`--prefill-layer-slices 8`, unless `--prefill-batch-tokens` is given) so
+the other requests keep moving; one and two lanes keep the pool of one context. Measured 2026-11-26 in
 [performance](../performance/measurement-log.md#qwen38-27b-hot-embedding-rows-and-a-shared-kv-pool-for-long-agent-sessions-2026-11-26).
 
 The default artifact (`download-model qwen38-27b`) stores the token embedding as Q4 and the head as
