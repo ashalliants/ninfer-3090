@@ -21,6 +21,71 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Qwen3.8-27B against open-jet on the same RTX 3090 (2026-12-31)
+
+open-jet's megakernel engine publishes figures above ours, so we ran both on one card with open-jet's own test client.
+**Writing speed is close, with small wins on both sides. We read prompts 1.4-1.6x as fast. open-jet is ahead with four
+requests at once and around 11K tokens of context.**
+
+One RTX 3090 at 315 W, native Windows 11. Two full runs per engine for one request, in the order ours, theirs, theirs, ours.
+
+| One request | NInfer | open-jet | Ours / theirs |
+|---|---:|---:|---:|
+| Short prompts, greedy, mean of 4 | **165.0 / 167.2** | 154.2 / 155.9 | 1.07x |
+| Short prompts, sampled with thinking, mean of 8 | 133.7 / 132.0 | **136.8 / 137.7** | 0.97x |
+| 12 questions about an 11K-token document (one run) | 108.6 | **117.5** | 0.92x |
+| After 38K tokens | 108.8 / 110.3 | **111.2 / 111.8** | 0.98x |
+| After 102K tokens | 97.4 / 98.3 | 97.7 / 98.1 | 1.00x |
+| Reading an 11.6K-token prompt | **4.2 / 4.1 s** | 6.7 / 6.7 s | 1.6x |
+| Reading a 38K-token prompt | **15.5 / 15.4 s** | 24.4 / 24.1 s | 1.6x |
+| Reading a 102K-token prompt from nothing | **55.0 / 54.7 s** | 78.1 s (one run) | 1.4x |
+
+| Four requests at once | NInfer | open-jet |
+|---|---:|---:|
+| Short coding prompts, all tokens over wall time | 317-354, mean 336 | **341-363, mean 352** |
+| 23K tokens of context each, the same | 272-296 | **284-307** |
+| A 20K-token prompt arriving while another request writes: its first token | **10.2 s** | 15.5 s |
+| Updates a second the other request gets meanwhile | 8.3 | **12.0** |
+
+- **The models differ.** Ours is this fork's Q4/Q5 mix (14.7 GiB of weights, mean KLD 0.0288 to the full model). open-jet
+  ran Unsloth's UD-Q4_K_XL (16.4 GiB, KLD 0.0156), which is more precise and has more to read each round.
+- **Settings.** Ours: `--profile tuned`, `--host-context-mib 1024`, and `--max-context 120000`, or `--max-context 32000
+  --max-concurrency 4` with both changes of that day (the queue fix and the layer slices). The 23K-token row was measured
+  without them. Theirs: 7 drafts, q8_0 KV, `--exact-reuse` for one request, `--agents 4` for four.
+- **Total speed is ours to compute.** open-jet's client adds up each request's own rate from its first token, which hides
+  time spent waiting. By that sum we get 360-376 and open-jet 386-406.
+- **Updates are not tokens.** One of our stream updates often carries several tokens, so the last row understates ours.
+- **One prompt misleads.** Their client asks one question at 11.6K tokens, where open-jet led by 42%. Over 12 questions it
+  leads by 8%.
+- **Where their lead comes from.** We accept as many guesses (3.2 tokens a round against 3.1 on those 12 questions) but a round takes 29 ms against
+  26. open-jet stops drafting when its drafter is unsure and checks about 4 guesses, where we check 7. Checking fewer every
+  round doesn't help us: 3, 4, 5 and 6 drafts gave 98, 104, 112 and 110 tok/s on the same questions.
+- **Their published figures** were taken at 480 W (423.7 for four requests, on another quant), so this run neither confirms
+  nor refutes them.
+- **Not checked:** clock-throttle reasons weren't sampled. The card read 57-77 °C at the start and end of runs, at 1,500-1,650 MHz
+  when warm, for both engines.
+
+## Qwen3.8-27B: a long prompt beside other requests (RTX 3090, 2026-12-31)
+
+From three requests at once, the 27B's `tuned` profile now reads long prompts in eight layer slices, and the other
+requests write between slices. A 20K-token prompt arriving while another request writes:
+
+| | Without slices | Now |
+|---|---:|---:|
+| Updates a second the other request gets | 1.7-1.8 | **8.3-8.4** |
+| The long prompt's first token | **8.3-8.5 s** | 10.2 s |
+| Four short prompts at once, total | 298-348, mean 333 | 333-347, mean 340 |
+
+The cost is the long prompt's own wait, 22% longer, and only while another request is writing.
+
+**Slices now scale with the step.** Before, a 30-token chat prompt was cut into as many slices as a full 2,048-token chunk,
+with a round of the other requests after each. That cost a burst of four short prompts about 13% of its total speed (283
+tok/s against 325, two runs of two rounds each). A shorter step now gets proportionally fewer slices, and a short prompt runs whole.
+
+One RTX 3090 at 315 W, native Windows 11, `--profile tuned --max-context 32000 --max-concurrency 4 --host-context-mib 1024`,
+`--prefill-layer-slices 0` against `8`, four runs each in the order A B B A B A A B. The short-prompt row is each run's second
+round: the first was disturbed in both arms by a queueing bug fixed separately.
+
 ## Qwen3.8-27B: three requests over the same new document (RTX 3090, 2026-12-30)
 
 Requests that arrive together and start with the same new document now read it once

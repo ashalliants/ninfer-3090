@@ -3463,7 +3463,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--prefill-stall-budget-ms N` | while another lane decodes, cut each prefill step so it is predicted to take at most N ms; see [execution behavior](#execution-behavior) | off |
 | `--yield-long-prefill-ms N` | let the request at the head of the queue pause a prefill with at least N ms of work left, when its own prefill costs at most a quarter of that; see [execution behavior](#execution-behavior) | off |
 | `--prefill-decode-share P` | after each prefill step, while another lane decodes, run decode rounds for P percent (0-90) of the step's time before the next step; see [execution behavior](#execution-behavior) | off |
-| `--prefill-layer-slices N` | while another lane decodes, run each text prefill chunk as N slices of layers with that lane's decode round between slices (2-16); see [execution behavior](#execution-behavior) | off |
+| `--prefill-layer-slices N` | while another lane decodes, run each text prefill chunk as N slices of layers with that lane's decode round between slices (2-16), or proportionally fewer for a shorter step; see [execution behavior](#execution-behavior) | off; 8 in the Qwen3.8-27B `tuned` profile from three MTP lanes |
 | `--prefill-batch-tokens N` | Qwen3.5/3.6 and Qwen4-35B-A3B: run the prefill steps of several waiting prompts as one step of at most N tokens (and one `--prefill-chunk`): the projections and FFN once over all of them, attention and recurrence per prompt. Cuts a burst's time to first token (35B-A3B on a V100: 8 chats of 250 tokens 707 → 502 ms mean). Output matches unbatched prefill to rounding, not bit for bit. Not with a stall budget, a decode share or layer slices; see [execution behavior](#execution-behavior) | off |
 | `--prefill-order rotate\|shortest` | which resident prefill runs next: `rotate` takes turns; `shortest` runs the earliest deadline first, a request's deadline being when it was submitted plus its own predicted prefill time, so short prompts overtake long ones and two long ones run one after the other instead of both finishing late; see [execution behavior](#execution-behavior). | `rotate` |
 | `--lossy-prefill-min-tokens N` | **experimental, opt-in, lossy.** Filter a cold prompt whose part after the product prompt (leading system/developer messages and tools) has more than N tokens: a scout scores it and only the kept blocks are prefilled, so the model never sees the dropped text. Text-only Qwen3.5 dense on one device; never when the conversation itself is cached. See [lossy long-prompt prefill](#lossy-long-prompt-prefill-experimental) | `0` (off) |
@@ -3780,17 +3780,19 @@ another lane is decoding, each text prefill chunk runs as N slices of consecutiv
 Engine runs that lane's decode round between slices: its next token waits one slice, about a step's time
 divided by N, instead of the whole step, and the chunk keeps its size, so the cuBLAS route's weight
 dequantise pass is still paid once per chunk. That is what separates it from a smaller `--prefill-chunk`
-or a stall budget, which buy the same gap with the prompt's own speed. What it costs: two copies of the
+or a stall budget, which buy the same gap with the prompt's own speed. A step shorter than
+`--prefill-chunk` runs in proportionally fewer slices, so a short chat prompt runs whole. What it costs: two copies of the
 residual stream per slice boundary (a few dozen MB at 4,096 tokens on the 27B, well under a millisecond),
 one extra decode round per boundary while the neighbour lasts, and a delay for anything that needs the
 prefill path while a chunk is part-way: a thinking-budget control batch waits until the chunk is done, a
 lane that wants to pause the prefill (yielding, or resource pressure) waits for the chunk boundary, and
 another prompt's prefill does not start until the chunk in progress has finished. Cancelling a request
 part-way is immediate. A chunk with media, with a DFlash backend, or on a pipeline split runs whole, so
-the default one-lane DFlash2 profile is unaffected; the two-lane MTP profile is the one it is for.
+the default one-lane DFlash2 profile is unaffected. The Qwen3.8-27B `tuned` profile passes 8 from three MTP
+lanes ([measurements](performance/measurement-log.md#qwen38-27b-a-long-prompt-beside-other-requests-rtx-3090-2026-12-31)).
 `ninfer_sliced_prefill_steps_total` and `ninfer_prefill_slice_boundaries_total` count the steps run
 sliced and the boundaries where the neighbour decoded. It combines with the stall budget (the budget
-cuts the chunk, the slices divide what is left) and the decode share. Off by default; Qwen3.8-Flash-Next
+cuts the chunk, the slices divide what is left) and the decode share. Off by default outside that profile; Qwen3.8-Flash-Next
 refuses the flag. Run on an RTX 3090 (2026-10-22, Qwen3.8-27B, a stream beside a 108K-token uncached
 prompt at chunk 4096): the neighbour's worst gap fell from 2.93 s to 402 ms at `--prefill-layer-slices 8`
 while the prompt took 61 s instead of 56 s (a 500 ms stall budget gets 528 ms at 72 s). Greedy output of

@@ -594,7 +594,7 @@ struct PrefillScheduleOptions {
     // waits a slice (a step's time divided by this) instead of the whole step. The chunk keeps its
     // size, so the cuBLAS route's weight dequantise pass is still paid once per chunk: this is the
     // way to short gaps that does not slow the prompt down the way a small --prefill-chunk or a
-    // stall budget does. It costs two copies of the residual stream per slice boundary (a few
+    // stall budget does. A step shorter than the chunk runs in proportionally fewer. It costs two copies of the residual stream per slice boundary (a few
     // dozen MB at 4096 tokens, well under a millisecond) and one extra decode round per boundary
     // while the neighbour lasts. A chunk with media, a DFlash backend or a pipeline split runs
     // whole. 0 or 1 (the default) never slices; at most 16.
