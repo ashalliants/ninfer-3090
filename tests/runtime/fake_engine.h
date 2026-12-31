@@ -1113,7 +1113,9 @@ public:
             // shortlist key there, so a later request of the same group is served by it.
             Lane& lane           = lanes_[tx.lane];
             lane.capture_pending = false;
-            lane.capture_pinned  = state_slots_ != 0;
+            // The checkpoint takes over the slot reserved for it.
+            lane.capture_reserved = false;
+            lane.capture_pinned   = state_slots_ != 0;
             const CheckpointHandle handle{kSharedBase + static_cast<std::uint32_t>(shared_.size()), 1};
             shared_.push_back({.group      = lane.base_plan.shared_group(),
                                .frontier   = lane.cursor,
