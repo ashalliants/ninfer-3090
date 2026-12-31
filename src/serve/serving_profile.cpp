@@ -349,7 +349,7 @@ void nemochonk(Settings& s, const GivenOptions& given) {
 }
 
 // Every option a profile sets.
-constexpr std::array<std::string_view, 46> kSettings{"adaptive-draft-tokens",
+constexpr std::array<std::string_view, 47> kSettings{"adaptive-draft-tokens",
                                                      "cpu-verify-misses",
                                                      "cpu-verify-workers",
                                                      "default-thinking-budget",
@@ -385,6 +385,7 @@ constexpr std::array<std::string_view, 46> kSettings{"adaptive-draft-tokens",
                                                      "prefill-cpu-max-columns",
                                                      "prefill-cpu-share",
                                                      "prefill-cublas",
+                                                     "prefill-layer-slices",
                                                      "presence-penalty",
                                                      "reasoning-loop",
                                                      "shared-expert-stream",

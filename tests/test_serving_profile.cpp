@@ -389,15 +389,19 @@ void overrides() {
           ServedModel::FlashNext, ServedModel::Qwen4_35B, ServedModel::Glimmer,
           ServedModel::NemoChonk}) {
         for (const ServingHost& host : {kLinux, kWindows, kV100}) {
-            for (const ProfileSetting& setting : tuned_settings(facts(model), host, {})) {
-                check(droppable_setting(setting.option),
-                      "--no-" + setting.option + " is not accepted");
-                for (const std::string& words :
-                     {"--no-" + setting.option, "--" + setting.option + " 1"}) {
-                    const auto left = tuned_settings(facts(model), host, given(words));
-                    check(std::ranges::find(left, setting.option, &ProfileSetting::option) ==
-                              left.end(),
-                          words + " did not win over the tuned setting");
+            // Four lanes too: some settings start at three.
+            for (const std::string lanes : {"", " --max-concurrency 4"}) {
+                for (const ProfileSetting& setting :
+                     tuned_settings(facts(model), host, given(lanes))) {
+                    check(droppable_setting(setting.option),
+                          "--no-" + setting.option + " is not accepted");
+                    for (const std::string& words :
+                         {"--no-" + setting.option + lanes, "--" + setting.option + " 1" + lanes}) {
+                        const auto left = tuned_settings(facts(model), host, given(words));
+                        check(std::ranges::find(left, setting.option, &ProfileSetting::option) ==
+                                  left.end(),
+                              words + " did not win over the tuned setting");
+                    }
                 }
             }
         }
