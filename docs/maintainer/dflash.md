@@ -289,7 +289,7 @@ mask        1     bits of the column's ancestors and itself
 The target verifies all K+1 columns in one pass. Each column attends to the committed context and
 to its own ancestors only, through the ancestor masks (`CausalAttentionTree`, one 64-bit mask per
 column, in the [128,32,2] grouped attention kernel for BF16 and k8i4 caches, and in the [256,24,4]
-small-T kernel for rk4v4 ones). A column's RoPE position and its window
+small-T kernels for rk4v4 ones). A column's RoPE position and its window
 are measured from its depth, so it sees exactly what it would see in a chain along its branch.
 
 `draft_tree_linearize` then follows the target's token for each column (the argmax, for a plain greedy

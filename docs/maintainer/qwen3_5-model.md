@@ -371,7 +371,7 @@ An optional proposal head supplies an indexed vocabulary subset for draft predic
 converts proposal rows to actual token IDs. Full target verification continues to use the full
 output head. Backend selection, draft width and proposal-head choice are fixed at startup.
 
-### Batched prefill (opt-in)
+### Batched prefill
 
 `--prefill-batch-tokens N` lets the Engine run the prefill steps of several waiting prompts as one
 step (`Program::advance_prefill_batch`, `TextContext::prefill_batch`). The prompts' columns sit side
@@ -390,7 +390,12 @@ RoPE-delta positions. Media, lossy prefill, logprobs, grammar masks, LoRA, contr
 backend, a pipeline split and a chunk begun in layer slices all keep the solo step. Batching turns on
 `Program::set_merge_capture_splits`, so a prompt's last step runs through its capture frontier
 (writing the checkpoint on the way, `merge_capture_split`) instead of ending there: the short steps
-after a frontier were a third of a burst's prefill steps and cost a batch more than they saved.
+after a frontier were a third of a burst's prefill steps and cost a batch more than they saved. The
+checkpoint needs somewhere to go. With a free Device slot, each GDN layer runs up to the frontier into
+that slot. With none (the usual case at four lanes, which keep no spare slots), the layer runs up to
+the frontier in the lane's own slot and copies that state into the reserved Host image on the same
+stream before it goes on (`reserve_host_destination`, `bind_merged_capture`), so the image is complete
+when the step synchronizes. Both give the same bytes.
 
 Batched results match solo prefill to rounding, not bit for bit: the projection, MoE and
 shared-expert kernels pick their routes by the call's width. To rule out a binding error, a
@@ -413,7 +418,8 @@ free destination) is resolved before the batch's Begin is committed, and `start_
 beside an uncommitted transaction. So `resolve_prefill_progress` only marks its capture pending, and
 `run_prefill_batch` starts it after the commit. The members' MTP prompt tails share the round's one
 `io_.backend_kv_table_row`, so each member writes its own MTP KV row there before its tail, as its
-solo step does.
+solo step does. So does `bridge_mtp_suffix`, which writes the one MTP row a prompt resuming from
+cache is missing and runs for each member before the joint pass.
 
 ## Control vectors
 
