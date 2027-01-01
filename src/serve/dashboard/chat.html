@@ -55,6 +55,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .under button { border: 0; background: none; color: var(--text-2); font-size: 12px; padding: 3px 7px; border-radius: 4px; }
 .under button:hover:not(:disabled) { color: var(--text); background: var(--raised); }
 .under button:disabled { opacity: 0.35; cursor: default; }
+.under button.play { border: 1px solid var(--accent); color: var(--accent); font-size: 14px; padding: 6px 14px; margin-right: 6px; }
 .under .stats { margin-left: 8px; font-variant-numeric: tabular-nums; }
 .msg.user .under { opacity: 0; transition: opacity 0.12s; }
 .msg.user:hover .under, .msg.user:focus-within .under { opacity: 1; }
@@ -110,9 +111,10 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .prose th { text-transform: none; letter-spacing: 0; font-size: 13px; } .prose td, .prose th { padding: 7px 12px 7px 6px; }
 .prose math { font-size: 1.12em; } .tex-boxed { border: 1px solid currentColor; padding: 4px 6px; } .tex-bold { font-weight: bold; } .tex-normal { font-style: normal; }
 .tex-left mtd { text-align: left; } .tex-aligned mtd:nth-child(odd) { text-align: right; } .tex-aligned mtd:nth-child(even) { text-align: left; }
-.code { margin: 0 0 14px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface); }
-.code-head { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; background: var(--raised); color: var(--text-2); font-size: 12px; }
-.code-head .play { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+.code { margin: 0 0 14px; border: 1px solid var(--border); border-radius: 6px; overflow: clip; background: var(--surface); }
+/* Stays in view while a long block is read, so its buttons do too. */
+.code-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; background: var(--raised); color: var(--text-2); font-size: 12px; }
+.play { color: var(--accent); border-color: var(--accent); font-weight: 600; }
 /* A page the model wrote, running beside the chat, or over it where there is no room. */
 .preview { flex: 1.3 1 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--surface); animation: slide 0.25s ease-out; }
 .preview[hidden] { display: none; } @keyframes slide { from { opacity: 0; transform: translateX(40px); } }
@@ -122,7 +124,13 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 @media (max-width: 1100px) { .preview { position: absolute; inset: 0; z-index: 30; border-left: 0; } }
 .code-head span { margin-right: auto; font-family: var(--mono); }
 .code pre { margin: 0; padding: 12px 14px; overflow-x: auto; } .code pre:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.code code { background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
+.code.folded pre, .writing .code.open pre { max-height: 290px; overflow: auto hidden; }
+.code.folded pre { mask-image: linear-gradient(#000 70%, transparent); }
+.code .more { display: block; width: 100%; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 9px; background: var(--raised); color: var(--accent); font-size: 13px; }
+.writing .code.open pre { mask-image: none; } .writing .code.open .more { display: none; }
+/* Not inside a list: that is drawn anew each time, which would lose the reader's place. */
+.writing > .code.open pre { overflow-y: auto; overflow-anchor: none; }
+.code code { display: block; background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
 :root { --hl-k: #7c3fc4; --hl-s: #1a7a3c; --hl-n: #a84b00; --hl-f: #0a6c9c; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; } }
 :root[data-theme="dark"], :root[data-theme="terminal"], :root[data-theme="synthwave"] { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; }
@@ -511,6 +519,8 @@ function drawMarkdown(view, into, text) {
   const before = view.drawn.get(into) || [], blocks = markdownBlocks(text);
   let same = 0;
   while (same < before.length && same < blocks.length && before[same].src === blocks[same].src && before[same].type === blocks[same].type && before[same].open === blocks[same].open) same++;
+  // Code still being written grows where it is, so it can be scrolled meanwhile.
+  if (same < before.length && same < blocks.length && before[same].open && blocks[same].type === 'code') into.childNodes[same].redraw(blocks[same++]);
   while (into.childNodes.length > same) into.lastChild.remove();
   for (const b of blocks.slice(same)) into.append(markdownNode(b));
   view.drawn.set(into, blocks);
@@ -529,6 +539,7 @@ function drawReply(m) {
   const text = m.text || '';
   drawMarkdown(v, v.body, now ? text.slice(0, now.shown) : text);
   v.body.classList.toggle('writing', !!(now && now.shown));
+  for (const box of v.body.querySelectorAll('.code.open')) box.follow(!!now);
   wetInk(now && moving() ? v.body : null);
   v.state.hidden = !now;
   if (now) drawState(v, m, now);
@@ -539,6 +550,9 @@ function drawReply(m) {
   const row = el('div', 'under' + (finished === m.id ? ' done' : '')), again = button('Try again', 'Get another answer. This one stays available.', () => ask(chat.messages[m.parent]));
   again.disabled = !!live;
   row.append(...switcher(m));
+  // What to do next with a page, where the eye is once it is written.
+  const page = v.drawn.get(v.body).filter(runnable).pop();
+  if (page) row.append(playButton(page.code));
   if (m.text) { const copy = button('Copy', 'Copy this reply', () => copyText(m.text, copy)); row.append(copy); }
   if (!m.problem) row.append(again);
   const s = m.stats, parts = [];

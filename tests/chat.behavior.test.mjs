@@ -40,6 +40,7 @@ class Node {
   async fire(type, extra = {}) { for (const fn of this.listeners[type] || []) await fn({ key: "", preventDefault() {}, ...extra }); }
   click() { return this.fire("click"); }
   focus() {} select() {}
+  querySelectorAll(s) { const want = s.split(".").filter(Boolean); return this.all((n) => want.every((c) => n.classList.contains(c))); }   // .a.b only
   all(match) { return this.childNodes.flatMap((c) => (c instanceof Node ? [...(match(c) ? [c] : []), ...c.all(match)] : [])); }
 }
 const byClass = (n, cls) => n.all((x) => x.classList.contains(cls));
@@ -302,7 +303,7 @@ tests["a faster reply than any before says so, the first one does not"] = async 
 tests["a finished page can be previewed, and only its own frame is heard"] = async () => {
   const p = await open();
   const plays = (text) => { p.ctx.src = text; return p.run("markdownBlocks(src).map((b) => markdownNode(b))").some((n) => label(n, "▶ Preview").length); };
-  for (const [text, want] of [["```html\n<p>x\n```", true], ["```HTML\n<p>x\n```", true], ["```svg\n<svg/>\n```", true], ["```\n<!DOCTYPE html>\n```", true], ["```html\n<p>x", false], ["```js\nx\n```", false], ["```\n<p>x\n```", false]]) assert.equal(plays(text), want, text);
+  for (const [text, want] of [["```html\n<p>x\n```", true], ["```HTML\n<p>x\n```", true], ["```svg\n<svg/>\n```", true], ["```\n<!DOCTYPE html>\n```", true], ["```html\n<p>x", false], ["```html5\n<!doctype html>\n```", true], ["```js\nx\n```", false], ["```\n<p>x\n```", false]]) assert.equal(plays(text), want, text);
   p.run("showPreview('<p>hi')");
   const frame = p.$("preview-hold").childNodes[0], posted = [];
   frame.contentWindow = { postMessage: (m) => posted.push(m) };
@@ -320,6 +321,53 @@ tests["a finished page can be previewed, and only its own frame is heard"] = asy
   assert.match(p.$("text").value, /x is not defined[^]*whole file/);
   assert.equal(p.$("preview").hidden, true);
   assert.equal(p.asked.length, 0);
+};
+tests["long code is folded until asked for, short code is not"] = async () => {
+  const p = await open(), made = (n, tail = "\n```") => { p.ctx.src = "```js\n" + Array.from({ length: n }, (_, i) => "line " + i).join("\n") + tail; return p.run("markdownNode(markdownBlocks(src)[0])"); };
+  const short = made(24), long = made(1200), folded = () => long.classList.contains("folded");
+  assert.deepEqual([short.classList.contains("folded"), byClass(short, "more").length], [false, 0]);
+  const more = byClass(long, "more")[0];
+  let back = 0; long.scrollIntoView = () => back++;
+  assert.deepEqual([folded(), more.textContent, more.attrs["aria-expanded"]], [true, "Show all 1,200 lines", "false"]);
+  more.click(); assert.deepEqual([folded(), more.textContent, more.attrs["aria-expanded"], back], [false, "Show less", "true", 0]);
+  more.click(); assert.deepEqual([folded(), back], [true, 1]);
+  assert.match(long.textContent, /line 1199/, "folding hides nothing from Copy or a search");
+  assert.equal(made(30, "").classList.contains("open"), true);
+};
+tests["code being written can be scrolled, and follows again from its end"] = async () => {
+  const p = await open();
+  p.run("into = el('div'), view = { drawn: new Map() }");
+  const draw = (n, tail = "") => { p.ctx.src = "Here:\n\n```js\n" + Array.from({ length: n }, (_, i) => "line " + i).join("\n") + tail; p.run("drawMarkdown(view, into, src)"); return p.run("into.childNodes[1]"); };
+  const box = draw(30), pre = box.all((x) => x.tag === "pre")[0];
+  // A stand-in for layout: 20 px a line in a box of 200, and a count of the times the page moves it.
+  let at = 0, moved = 0;
+  const tall = () => 20 * pre.textContent.split("\n").length;
+  Object.defineProperties(pre, { scrollHeight: { get: tall }, clientHeight: { get: () => 200 }, scrollTop: { get: () => at, set: (v) => { moved++; at = Math.max(0, Math.min(v, tall() - 200)); } } });
+  const more = (n) => { assert.equal(draw(n), box); moved = 0; box.follow(true); return [at, moved]; }, scroll = (to) => { at = to; return pre.fire("scroll"); };
+  assert.deepEqual(more(31), [420, 1], "follows the newest line");
+  await scroll(410); assert.deepEqual(more(36), [410, 0], "a small move up is not fought");
+  await scroll(200); await scroll(300); assert.deepEqual(more(37), [300, 0], "part of the way back still holds");
+  await scroll(250); await scroll(260); draw(60); await scroll(530);
+  assert.deepEqual(more(61), [1020, 1], "reaching where the end was when the move began follows again");
+  await scroll(100); draw(41, "\n```\n\nDone.");
+  assert.equal(box.all((x) => x.tag === "pre")[0], pre);
+  assert.deepEqual([at, box.classList.contains("open"), byClass(box, "more").map((b) => b.textContent)], [0, false, ["Show all 41 lines"]]);
+};
+tests["code still being written shows its newest line, in a list too"] = async () => {
+  const p = await open(), lines = (pad) => Array.from({ length: 40 }, (_, i) => pad + "line " + i).join("\n");
+  for (const text of ["```js\n" + lines(""), "1. Save this:\n\n   ```js\n" + lines("   ")]) {
+    p.ctx.text = text;
+    p.run("m = { id: 'm' + text.length, role: 'assistant', text }; replyNode(m); body = views.get(m.id).body; box = body.querySelectorAll('.code.open')[0]; seen = []; box.follow = (live) => seen.push(live)");
+    p.run("running.set(chat.id, { reply: m, shown: text.length, paces: [] }); drawReply(m); running.delete(chat.id); drawReply(m)");
+    assert.equal(p.run("seen.join()"), "true,false", text.slice(0, 12));
+  }
+};
+tests["a finished reply with a page offers it at the end, where the reader is"] = async () => {
+  const foot = async (text) => { const p = await open(() => plainReply(text)); await p.say("q"); return [p, byClass(p.$("column"), "under").at(-1)]; };
+  const [p, row] = await foot("```html\n<p>old\n```\nor\n```html\n<p>new\n```\nEnjoy.");
+  label(row, "▶ Preview")[0].click();
+  assert.equal(p.run("preview.code"), "<p>new");
+  assert.equal(label((await foot("just words"))[1], "▶ Preview").length, 0);
 };
 tests["a preview that never stops talking is stopped"] = async () => {
   const p = await open();
