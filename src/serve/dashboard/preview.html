@@ -37,9 +37,11 @@
   window.addEventListener('message', (e) => {
     if (e.source !== chat || !e.data || typeof e.data.code !== 'string') return;
     document.open();   // drops the listeners, so the ones that report trouble come after it
-    window.addEventListener('error', (x) => tell('error', x.message.replace(/^Uncaught |Failed to execute 'write' on 'Document': /g, '')));
-    window.addEventListener('unhandledrejection', (x) => tell('error', (x.reason && x.reason.message) || x.reason));
-    document.addEventListener('securitypolicyviolation', (x) => tell('blocked', x.blockedURI));
+    let told = false;   // the first problem is usually the cause, and some pages fail on every frame
+    const trouble = (kind, text) => { if (!told) tell(kind, text); told = true; };
+    window.addEventListener('error', (x) => trouble('error', x.message.replace(/^Uncaught |Failed to execute 'write' on 'Document': /g, '')));
+    window.addEventListener('unhandledrejection', (x) => trouble('error', (x.reason && x.reason.message) || x.reason));
+    document.addEventListener('securitypolicyviolation', (x) => trouble('blocked', x.blockedURI));
     document.write(e.data.code);
     document.close();
   });

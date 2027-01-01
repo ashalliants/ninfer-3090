@@ -860,13 +860,14 @@ document.addEventListener('keydown', (e) => {
 // ---- Preview: runs a page the model wrote. ----------------------------------------------------
 // The code goes to /chat/preview in a frame that has no address of its own and no network, so it can
 // reach neither the chats, the API key nor the server. All that comes back is a line of text.
-let preview = null;   // { code, frame }
+const PREVIEW_TALK = 100;   // messages a second; more, as from an alert in a loop, would hold up the chat
+let preview = null;   // { code, frame, since, heard }
 function showPreview(code) {
   const frame = el('iframe');
   frame.setAttribute('sandbox', 'allow-scripts allow-forms');
   frame.title = 'The page the model wrote';
   frame.src = '/chat/preview';
-  preview = { code: /^\s*(<\?xml[^>]*>\s*)?<svg\b/i.test(code) ? '<!doctype html><body style="margin:0;min-height:100vh;display:grid;place-items:center">' + code : code, frame };
+  preview = { code: /^\s*(<\?xml[^>]*>\s*)?<svg\b/i.test(code) ? '<!doctype html><body style="margin:0;min-height:100vh;display:grid;place-items:center">' + code : code, frame, since: 0, heard: 0 };
   previewNote();
   $('preview-hold').replaceChildren(frame);
   $('preview').hidden = false;
@@ -887,12 +888,18 @@ function previewNote(text, ask) {
   }));
 }
 function previewSaid(e) {
-  if (!preview || e.source !== preview.frame.contentWindow || !e.data) return;
+  if (!preview || !e.source || e.source !== preview.frame.contentWindow || !e.data) return;
+  if (Date.now() - preview.since > 1000) { preview.since = Date.now(); preview.heard = 0; }
+  if (++preview.heard > PREVIEW_TALK) {
+    preview.frame.remove();
+    previewNote('The page was stopped because it kept showing messages or restarting.', 'The page you wrote shows messages or reloads itself without end. Please fix it and send the whole file again.');
+    return;
+  }
   const kind = e.data.preview, text = String(e.data.text).slice(0, 300);
   // Also after the page reloads itself, as some games do to start over.
   if (kind === 'ready') { previewNote(); e.source.postMessage({ code: preview.code }, '*'); preview.frame.focus(); return; }
-  if (kind === 'says') { if ($('preview-note').childNodes.length < 2) previewNote(text); return; }
-  if ($('preview-note').childNodes.length > 1) return;   // the first problem is usually the cause
+  if ($('preview-note').childNodes.length > 1) return;   // a problem stays on show
+  if (kind === 'says') previewNote(text);
   if (kind === 'blocked') previewNote('This page needs something from outside (' + text + '). Previews are shut off from the internet, so parts of it may not work.', 'The page you wrote loads ' + text + ', but it has to work offline. Please put everything in one HTML file that loads nothing, and send the whole file again.');
   if (kind === 'error') previewNote('The page ran into an error: ' + text, 'The page you wrote fails with this error: ' + text + '\nPlease fix it and send the whole file again.');
 }

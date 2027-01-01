@@ -864,7 +864,7 @@ costs about 0.6% of the speed (same card and model). All of this stops with **Pa
 The page is an ordinary client of `/v1/chat/completions` and needs the same API key as the
 [dashboard](#dashboard). What a model writes is shown as text, and pictures a reply links to
 are not fetched. It runs only when you press **Preview**, in a sandboxed frame served from `/chat/preview`: it cannot read
-your chats or the API key, call this server, or load anything from the internet. So a page that needs a library from a
+your chats, the API key or anything from this server, or load anything from the internet. So a page that needs a library from a
 CDN does not work there. Browsers have no rule against WebRTC; the preview takes it away, but a page built to get round
 that could still send out what you type into it. In Chrome a page stuck in a loop does not stop the chat: press **Close**.
 Its `localStorage` lasts until the page reloads, `alert` shows as a note and `confirm` always answers yes.

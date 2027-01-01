@@ -52,7 +52,8 @@ DashboardPage preview_page() noexcept {
 std::string_view preview_content_security_policy() noexcept {
     // The code is a model's, so it may do as it likes inside and reach nothing outside. `sandbox`
     // without allow-same-origin gives it an origin of its own, also when opened outside Chat's
-    // frame. Leaving for another address is stopped by the Chat page's frame-src.
+    // frame. Leaving for another address is stopped by the Chat page's frame-src: what is left is
+    // a GET to this server, which counts as another site's: refused without a key, and it has none.
     return "sandbox allow-scripts allow-forms; default-src 'none'; "
            "script-src 'unsafe-inline' 'unsafe-eval' data: blob:; worker-src data: blob:; "
            "style-src 'unsafe-inline' data: blob:; img-src data: blob:; media-src data: blob:; "

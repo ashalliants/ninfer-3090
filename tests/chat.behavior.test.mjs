@@ -316,6 +316,23 @@ tests["a finished page can be previewed, and only its own frame is heard"] = asy
   assert.equal(p.$("preview").hidden, true);
   assert.equal(p.asked.length, 0);
 };
+tests["a preview that never stops talking is stopped"] = async () => {
+  const p = await open();
+  p.run("showPreview('x')");
+  const frame = p.$("preview-hold").childNodes[0], window = frame.contentWindow = { postMessage() {} };
+  p.ctx.e = { source: window, data: { preview: "says", text: "again" } };
+  p.run("for (let i = 0; i < 100; i++) previewSaid(e)");
+  assert.equal(p.$("preview-note").textContent, "again");
+  p.run("previewSaid(e)");
+  frame.contentWindow = null;   // as in a browser, for a frame taken off the page
+  assert.equal(p.$("preview-hold").childNodes.length, 0);
+  assert.match(p.$("preview-note").textContent, /was stopped/);
+  p.ctx.e = { source: null, data: { preview: "says", text: "late" } };
+  p.run("previewSaid(e)");
+  assert.match(p.$("preview-note").textContent, /was stopped/);
+  await p.$("preview-again").click();
+  assert.equal(p.$("preview-hold").childNodes.length, 1);
+};
 tests["a previewed page finds the storage it expects"] = () => {
   const window = { addEventListener() {} }, ctx = vm.createContext({ window, parent: { postMessage() {} } });
   vm.runInContext(file("preview.html").match(/<script>\n([^]*?)<\/script>/)[1], ctx);
