@@ -40,6 +40,10 @@ default ones; the last two are the loop guard, and `default` leaves the register
 `NINFER_HOST=0.0.0.0` exposes the server to the LAN, **unauthenticated**. On Windows,
 `set NINFER_SPEC=mtp && run.bat qwen38-27b`; on Linux, `NINFER_SPEC=mtp ./run.sh qwen38-27b`.
 
+**Browser pages.** The launcher prints a link to the [chat page](serving.md#chat-page) and one to the
+[dashboard](serving.md#dashboard), already signed in when you set `NINFER_API_KEY`. Once the model is ready it also opens the chat
+page in your browser, when you started it from a terminal on a machine with a screen. `NINFER_OPEN_CHAT=off` stops that.
+
 **Custom chat templates.** `NINFER_CHAT_TEMPLATE` points the launcher at a local Jinja file, which
 overrides the artifact's built-in template for that run — handy for a model-specific fixed template
 instead of the maintained one. It maps straight to `ninfer-serve`'s own `--chat-template FILE`

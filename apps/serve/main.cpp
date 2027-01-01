@@ -8,6 +8,7 @@
 #include "serve/http_server.h"
 #include "serve/model_catalog.h"
 #include "serve/model_registry.h"
+#include "serve/open_browser.h"
 #include "serve/routed_model.h"
 #include "serve/router_server.h"
 #include "serve/serve_options.h"
@@ -45,6 +46,18 @@ void handle_signal(int) {
     ninfer::serve::HttpServer* server = g_server.load();
     if (server != nullptr) { server->stop(); }
     g_router_stop_requested.store(true);
+}
+
+// --open-chat. The link carries no key, which other users of the machine could read from the browser's
+// command line: a server with one asks for it on the page.
+void open_chat(const ninfer::serve::ServeOptions& options, spdlog::logger& logger) {
+    if (!options.open_chat || !ninfer::serve::started_at_a_screen()) { return; }
+    const std::string url = ninfer::serve::local_chat_url(options.host, options.port);
+    if (ninfer::serve::open_in_browser(url)) {
+        logger.info("opening the chat page in your browser | {}", url);
+    } else {
+        logger.info("the chat page is ready | {}", url);
+    }
 }
 
 // Time for in-flight error responses to flush once the Engine has latched, before the exit.
@@ -285,6 +298,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
         if (ninfer::serve::exposed_without_key(options.host, !options.api_key.empty())) {
             operational_log.exposure_warning(options.host, options.port);
         }
+        open_chat(options, *logger);
         listener.join();
         join_watcher();
         g_router.store(nullptr);
@@ -418,6 +432,7 @@ int main(int argc, char** argv) {
         if (ninfer::serve::exposed_without_key(options.host, !options.api_key.empty())) {
             operational_log.exposure_warning(options.host, options.port);
         }
+        open_chat(options, *logger);
 
         const bool ok = server.listen();
         g_server.store(nullptr);

@@ -111,6 +111,9 @@ int config_refuses_api_key() {
         failures += check(std::find(argv->begin(), argv->end(), "sk-admin") == argv->end(),
                           "the admin key was not redacted from the logged arguments");
     }
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).open_chat &&
+                          parse({"ninfer-serve", "model.ninfer", "--open-chat"}).open_chat,
+                      "--open-chat was not read, or is on without being asked for");
     // --history: off by default, its limit only with it.
     failures += check(parse({"ninfer-serve", "model.ninfer"}).history_path.empty(),
                       "history is on by default");

@@ -126,7 +126,7 @@ expect_exit() { # expect_exit <status> <message> [NAME=value ...] -- <run.sh arg
   printf 'run.sh (%s) exited %s, expected %s with "%s":\n%s\n' "$*" "$got" "$want" "$message" "$out" >&2
   exit 1
 }
-tuned=(--host 127.0.0.1 --port 8080 --profile tuned)
+tuned=(--host 127.0.0.1 --port 8080 --profile tuned --open-chat)
 
 # Every model finds its file and adds nothing of its own.
 touch "$tmp/qwen4exp-ud-iq3xxs-mtp-vision.ninfer"
@@ -139,7 +139,7 @@ done
 for set in int8 c8; do
   run_sh -- qwen38-27b "$set" > /dev/null
   expect_args "27B $set" "$tmp/qwen3_8_27b.ninfer" --host 127.0.0.1 --port 8080 --profile none \
-    --config "$root/profiles/qwen38-27b-$set.json"
+    --config "$root/profiles/qwen38-27b-$set.json" --open-chat
 done
 # Flash-Next prefers the build with the drafter, then the one with vision too.
 mkdir -- "$tmp/fn"
@@ -207,6 +207,10 @@ expect_args 'Qwen4-35B drafter' "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "${tuned
 run_sh NINFER_DFLASH2_DIR="$tmp/drafter" NINFER_CONCURRENCY=2 -- qwen4-35b-a3b > /dev/null
 expect_args 'Qwen4-35B drafter, two lanes' "$tmp/qwen4_35b_a3b_q8_0_vision.ninfer" "${tuned[@]}" --max-concurrency 2
 
+# The chat page opens by itself unless told not to.
+run_sh NINFER_OPEN_CHAT=off -- qwen38-27b > /dev/null
+expect_args 'no chat page' "$tmp/qwen3_8_27b.ninfer" --host 127.0.0.1 --port 8080 --profile tuned
+
 # The settings come out alone, so they can be saved to a file.
 [[ -z "$(run_sh NINFER_PRINT_SETTINGS=on -- qwen38-27b)" ]] || { printf 'run.sh printed more than the settings\n' >&2; exit 1; }
 expect_args 'print settings' "$tmp/qwen3_8_27b.ninfer" "${tuned[@]}" --print-settings
@@ -223,9 +227,16 @@ expect_exit 2 'holds no DFlash2 drafter' NINFER_DFLASH2_DIR="$tmp" -- qwen4-35b-
 mkdir -- "$tmp/q4-alone"; touch "$tmp/q4-alone/qwen4_35b_a3b_q8_0_vision.ninfer"
 expect_exit 2 'Missing n-gram volume' NINFER_MODEL_DIR="$tmp/q4-alone" -- qwen4-35b-a3b
 banner="$(run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b)"
-[[ "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
-  printf 'run.sh banner lacks the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
+[[ "$banner" == *'Chat: http://127.0.0.1:8080/chat#key=a%20b%2Fc'* &&
+   "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
+  printf 'run.sh banner lacks the chat link, the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
 }
+for pair in '::1 [::1]' '[::1] [::1]' ':: 127.0.0.1' '192.168.1.20 192.168.1.20'; do
+  banner="$(run_sh NINFER_HOST="${pair% *}" -- qwen38-27b)"
+  [[ "$banner" == *"Chat: http://${pair#* }:8080/chat"* && "$banner" == *"Dashboard: http://${pair#* }:8080/dashboard"* ]] || {
+    printf 'run.sh printed links that do not open for host %s:\n%s\n' "${pair% *}" "$banner" >&2; exit 1
+  }
+done
 
 # Host retry. A machine short of RAM can fail to pin the tuned 8 GiB host cache; run.sh then halves it, down to none.
 # The stub refuses with the engine's own message until the size fits, and logs the size of every attempt.

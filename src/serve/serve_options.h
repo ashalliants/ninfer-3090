@@ -211,6 +211,7 @@ struct ServeOptions {
     // thinking by default is --no-thinking.
     std::optional<RequestedReasoningEffort> default_reasoning_effort;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
+    bool open_chat         = false; // open the chat page in a browser once ready, for a person at the screen
     // Process-level explicit overrides layered between registered model/mode defaults and request
     // fields. An omitted seed is replaced per request with a fresh random seed.
     SamplingOverrides sampling_overrides;

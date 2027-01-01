@@ -281,7 +281,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--prefill-cublas | --no-prefill-cublas] [--no-prefill-cublas-projections] "
            "[--no-thinking] [--preserve-thinking] [--tolerant-tool-calls] "
            "[--graft NAME=PATH]... [--default-graft NAME] [--lora NAME=PATH]... [--default-lora NAME] "
-           "[--reasoning-effort minimal|low|medium|high|xhigh|max] [--cors] "
+           "[--reasoning-effort minimal|low|medium|high|xhigh|max] [--cors] [--open-chat] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
@@ -327,6 +327,8 @@ std::string serve_usage_text(const char* argv0) {
            "0.0.0.0: the machine's names and host.docker.internal). Repeatable\n"
            "       without --api-key or --cors, a browser request from another web origin is "
            "refused\n"
+           "       --open-chat opens the chat page in your browser once the model is ready. It does nothing "
+           "unless you started the server from a terminal on a machine with a screen\n"
            "       Responses state is process-local and bounded to 1024 records / 256 MiB by "
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
@@ -1594,6 +1596,8 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             options.default_reasoning_effort = *effort;
         } else if (arg == "--cors") {
             options.enable_cors = true;
+        } else if (arg == "--open-chat") {
+            options.open_chat = true;
         } else if (arg == "--temperature") {
             options.sampling_overrides.temperature =
                 parse_float_in(require_value("--temperature"), "temperature", 0.0f, 2.0f);
