@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Chat · NInfer</title>
+<link rel="icon" id="favicon" href="data:,">
+<!--
+  ninfer-serve's Chat page (GET /chat), embedded in the binary with ui.css, ui.js and markdown.js at
+  build time: no external fetches, no libraries. It talks to /v1/models and /v1/chat/completions like
+  any other client. Chats live in this browser's IndexedDB and nowhere else. What a model writes
+  becomes text nodes, never markup (tests/test_dashboard_page.cpp checks it).
+-->
+<style>
+/*@include ui.css*/
+html, body { height: 100%; }
+body { padding: 0; display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); flex: none; }
+.app { flex: 1; min-height: 0; display: flex; position: relative; }
+
+/* The list of chats. */
+.side { width: 264px; flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-right: 1px solid var(--border); background: var(--surface); min-height: 0; }
+.side .new { padding: 8px 10px; font-weight: 600; }
+.side input { width: 100%; }
+.list { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
+.list h3 { margin: 14px 8px 4px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.list .empty { margin: 14px 8px; color: var(--text-2); font-size: 13px; }
+.chat-row { display: flex; align-items: center; border-radius: 4px; }
+.chat-row:hover, .chat-row:focus-within { background: var(--raised); }
+.chat-row.on { background: var(--raised); box-shadow: inset 2px 0 0 var(--accent); }
+.chat-row button { border: 0; background: none; }
+.chat-row .open { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; padding: 7px 8px; }
+.chat-row .act { padding: 4px 6px; color: var(--text-2); opacity: 0; flex: none; }
+.chat-row .act:hover { color: var(--text); }
+.chat-row:hover .act, .chat-row:focus-within .act, .chat-row.on .act { opacity: 1; }
+.chat-row input { margin: 2px; }
+.busy-dot { width: 7px; height: 7px; margin-right: 8px; flex: none; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; } .on .busy-dot { animation: none; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+#btn-side { display: none; }
+#shade { display: none; }
+
+/* The conversation. */
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+.scroll { flex: 1; overflow-y: auto; scrollbar-gutter: stable both-edges; overflow-anchor: none; }
+.column { width: 100%; max-width: 820px; margin: 0 auto; padding: 24px 20px; }
+.msg { margin-bottom: 26px; }
+.msg.user { display: flex; flex-direction: column; align-items: flex-end; }
+.bubble { max-width: 85%; padding: 10px 14px; border-radius: 14px 14px 3px 14px; background: var(--raised); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 15px; line-height: 1.55; }
+.pics { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-bottom: 6px; max-width: 85%; }
+.pics img { max-width: 260px; max-height: 220px; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; display: block; }
+.pics img.large { max-width: 100%; max-height: none; cursor: zoom-out; }
+.file { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); font-size: 13px; }
+.under { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-top: 6px; min-height: 26px; color: var(--text-2); font-size: 12px; }
+.under button { border: 0; background: none; color: var(--text-2); font-size: 12px; padding: 3px 7px; border-radius: 4px; }
+.under button:hover:not(:disabled) { color: var(--text); background: var(--raised); }
+.under button:disabled { opacity: 0.35; cursor: default; }
+.under .stats { margin-left: 8px; font-variant-numeric: tabular-nums; }
+.msg.user .under { opacity: 0; transition: opacity 0.12s; }
+.msg.user:hover .under, .msg.user:focus-within .under { opacity: 1; }
+@media (hover: none) { .msg.user .under, .chat-row .act { opacity: 1; } }
+.state { display: flex; align-items: center; gap: 10px; color: var(--text-2); min-height: 24px; }
+.writing + .state { margin-top: 12px; } .state .state { min-width: 0; }
+.state .bar { width: 160px; height: 6px; border-radius: 3px; background: var(--series-fill); overflow: hidden; }
+.state .bar i { display: block; height: 100%; background: var(--bar-read); border-radius: 3px; transition: width 0.25s linear; }
+/* What the model is doing, as nine cores at work. Smooth movement makes the browser draw at the screen's
+   full rate, on the card that is busy with the reply: 1.4% of its speed when measured. So only waiting
+   and reading move smoothly. Once words or thoughts arrive, drawState moves the cores in the same few
+   frames a second that draw the words. */
+.chip { display: inline-grid; grid-template-columns: repeat(3, 5px); gap: 2px; flex: none; padding: 3px; border-radius: 4px; background: var(--raised); --c: var(--accent); }
+.chip i { width: 5px; height: 5px; border-radius: 1px; background: var(--c); opacity: 0.28; }
+.chip[data-mode="wait"] i, .chip[data-mode="read"] i { animation: core 1.5s ease-in-out infinite; }
+@keyframes core { 0%, 80%, 100% { opacity: 0.28; transform: scale(0.8); } 20%, 45% { opacity: 1; transform: none; } }
+.chip[data-mode="wait"] i:nth-child(2), .chip[data-mode="wait"] i:nth-child(4) { animation-delay: 0.14s; } .chip[data-mode="wait"] i:nth-child(3), .chip[data-mode="wait"] i:nth-child(5), .chip[data-mode="wait"] i:nth-child(7) { animation-delay: 0.28s; }
+.chip[data-mode="wait"] i:nth-child(6), .chip[data-mode="wait"] i:nth-child(8) { animation-delay: 0.42s; } .chip[data-mode="wait"] i:nth-child(9) { animation-delay: 0.56s; }
+.chip[data-mode="read"] { --c: var(--bar-read); } .chip[data-mode="read"] i { animation-duration: 0.9s; }
+.chip[data-mode="read"] i:nth-child(3n+2) { animation-delay: 0.15s; } .chip[data-mode="read"] i:nth-child(3n) { animation-delay: 0.3s; }
+.chip[data-mode="write"] { --c: var(--bar-write); }
+.pace { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; } .pace i { width: 3px; border-radius: 1px 1px 0 0; background: var(--bar-write); }
+.pace i:last-child { animation: grow 0.3s ease-out; transform-origin: bottom; } @keyframes grow { from { transform: scaleY(0); } }
+.peek { min-width: 0; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; font-size: 13px; animation: rise 0.25s ease-out; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+.pop { animation: pop 0.28s cubic-bezier(0.2, 1.3, 0.5, 1); transform-origin: bottom right; } @keyframes pop { from { opacity: 0; transform: translateY(28px) scale(0.92); } }
+.done { animation: rise 0.35s ease-out; }
+.best { margin-left: 8px; color: var(--text); font-weight: 600; animation: pop 0.45s cubic-bezier(0.2, 1.8, 0.4, 1); transform-origin: left; }
+/* The newest words are still wet. Browsers without highlights just show them. */
+::highlight(ink-new) { color: var(--accent); } ::highlight(ink-wet) { color: color-mix(in srgb, var(--accent) 60%, var(--text)); } ::highlight(ink-dry) { color: color-mix(in srgb, var(--accent) 28%, var(--text)); }
+.think { margin: 0 0 12px; }
+.think summary { cursor: pointer; color: var(--text-2); font-size: 13px; width: fit-content; border-radius: 3px; }
+.think summary:hover { color: var(--text); }
+.think > div { margin: 8px 0 0 4px; padding-left: 14px; border-left: 2px solid var(--border); color: var(--text-2); font-size: 13.5px; }
+.note { margin: 10px 0 0; padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--warning); border-radius: 3px; background: var(--surface); }
+.note.bad { border-left-color: var(--critical); }
+.note button { margin: 8px 8px 0 0; display: inline-block; }
+
+/* What the model writes. */
+.prose { font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.prose > :first-child { margin-top: 0; } .prose > :last-child { margin-bottom: 0; }
+.prose p, .prose ul, .prose ol, .prose blockquote, .prose .table, .prose .math { margin: 0 0 12px; }
+.prose h3, .prose h4, .prose h5, .prose h6 { margin: 22px 0 8px; line-height: 1.3; font-weight: 650; letter-spacing: -0.01em; }
+.prose h3 { font-size: 21px; } .prose h4 { font-size: 18px; } .prose h5 { font-size: 16px; } .prose h6 { font-size: 15px; }
+.prose ul, .prose ol { padding-left: 26px; } .prose li { margin: 4px 0; } .prose li > ul, .prose li > ol, .prose li > p { margin: 4px 0; }
+.prose li.task { list-style: none; } .prose li.task > input { margin: 0 8px 0 -22px; }
+.prose blockquote { padding: 2px 0 2px 14px; border-left: 3px solid var(--border); color: var(--text-2); }
+.prose hr { border: 0; border-top: 1px solid var(--border); margin: 20px 0; }
+.prose a { color: var(--accent); }
+.prose code { font: 0.88em var(--mono); background: var(--raised); padding: 2px 5px; border-radius: 3px; }
+.toast { top: 64px; bottom: auto; }
+.prose .table, .prose .math { overflow-x: auto; } .prose .math { overflow-y: hidden; padding: 4px 0; } .prose .table table { width: auto; min-width: 50%; }
+.prose th { text-transform: none; letter-spacing: 0; font-size: 13px; } .prose td, .prose th { padding: 7px 12px 7px 6px; }
+.prose math { font-size: 1.12em; } .tex-boxed { border: 1px solid currentColor; padding: 4px 6px; } .tex-bold { font-weight: bold; } .tex-normal { font-style: normal; }
+.tex-left mtd { text-align: left; } .tex-aligned mtd:nth-child(odd) { text-align: right; } .tex-aligned mtd:nth-child(even) { text-align: left; }
+.code { margin: 0 0 14px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface); }
+.code-head { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; background: var(--raised); color: var(--text-2); font-size: 12px; }
+.code-head span { margin-right: auto; font-family: var(--mono); }
+.code pre { margin: 0; padding: 12px 14px; overflow-x: auto; } .code pre:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.code code { background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
+:root { --hl-k: #7c3fc4; --hl-s: #1a7a3c; --hl-n: #a84b00; --hl-f: #0a6c9c; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; } }
+:root[data-theme="dark"], :root[data-theme="terminal"], :root[data-theme="synthwave"] { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; }
+.hl-k { color: var(--hl-k); } .hl-s { color: var(--hl-s); } .hl-n { color: var(--hl-n); } .hl-f { color: var(--hl-f); } .hl-c { color: var(--text-2); font-style: italic; }
+.writing > :last-child::after { content: ''; display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -2px; background: var(--accent); }
+.writing > .code:last-child::after, .writing > .table:last-child::after { display: none; }
+
+/* A chat with nothing in it yet. */
+.hello { min-height: 100%; display: flex; flex-direction: column; justify-content: center; }
+.hello h2 { font-size: 30px; font-weight: 650; text-transform: none; letter-spacing: -0.02em; color: var(--text); margin: 0 0 6px; }
+.hello > p { margin: 0 0 24px; color: var(--text-2); font-size: 15px; }
+.ideas { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.idea { display: flex; gap: 12px; align-items: flex-start; text-align: left; white-space: normal; padding: 14px; border-radius: 8px; transition: transform 0.12s, border-color 0.12s; }
+.idea:hover { border-color: var(--accent); transform: translateY(-2px); }
+.idea { animation: rise 0.35s ease-out backwards; } .idea:nth-child(2) { animation-delay: 0.05s; } .idea:nth-child(3) { animation-delay: 0.1s; } .idea:nth-child(4) { animation-delay: 0.15s; }
+.idea:hover i { animation: wiggle 0.45s ease-in-out; } @keyframes wiggle { 25% { transform: rotate(-14deg) scale(1.15); } 75% { transform: rotate(12deg) scale(1.15); } }
+#shuffle span { display: inline-block; } #shuffle.rolled span { animation: roll 0.5s ease-out; } @keyframes roll { from { transform: rotate(-540deg) scale(0.6); } }
+.idea i { font-style: normal; font-size: 22px; line-height: 1.1; } .idea b { display: block; font-weight: 600; } .idea span span { color: var(--text-2); font-size: 13px; }
+#shuffle { margin-top: 14px; width: fit-content; }
+
+/* Where you type. */
+.dock { flex: none; width: 100%; max-width: 820px; margin: 0 auto; padding: 0 20px 12px; position: relative; }
+.composer { border: 1px solid var(--border); border-radius: 14px; background: var(--surface); padding: 10px 12px; transition: border-color 0.12s; }
+.composer { position: relative; } .composer:focus-within { border-color: var(--accent); }
+/* A light runs along the top edge while a reply is on its way. */
+.run { position: absolute; left: 14px; right: 14px; top: -1px; height: 2px; overflow: hidden; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
+.run::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 30%; background: linear-gradient(90deg, transparent, var(--accent), transparent); transform: translateX(-100%); }
+/* Until the first words: see .chip. */
+.busy .run { opacity: 1; } .busy .run::before { animation: run 1.8s ease-in-out infinite; } @keyframes run { to { transform: translateX(340%); } }
+.controls .go:active { transform: scale(0.95); }
+.composer textarea { display: block; width: 100%; border: 0; outline: 0; resize: none; background: none; color: var(--text); font: 15px/1.5 inherit; font-family: inherit; max-height: 40vh; padding: 2px; }
+.tray { display: flex; flex-wrap: wrap; gap: 8px; } .tray:not(:empty) { margin-bottom: 8px; }
+.tray .thumb { position: relative; display: inline-flex; } .tray img { height: 64px; max-width: 120px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); }
+.tray .drop { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; line-height: 1; border-radius: 50%; background: var(--text); color: var(--bg); border: 0; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.controls select, .controls button { border-radius: 8px; font-size: 13px; }
+.controls select { max-width: 240px; text-overflow: ellipsis; }
+.controls .go { margin-left: auto; min-width: 76px; padding: 6px 14px; font-size: 14px; }
+.controls .set { border-color: var(--accent); }
+.fine { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; margin: 7px 4px 0; font-size: 12px; color: var(--text-2); }
+.fine .full { color: var(--critical); font-weight: 600; }
+#latest { position: absolute; left: 50%; top: -42px; transform: translateX(-50%); border-radius: 16px; padding: 5px 14px; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2); }
+.style { position: absolute; left: 20px; right: 20px; bottom: calc(100% + 4px); z-index: 20; padding: 16px; border-radius: 10px; box-shadow: 0 8px 32px rgba(0, 0, 0, 0.25); max-height: 65vh; overflow-y: auto; }
+.style label, .style .label { display: block; font-weight: 600; margin: 0 0 6px; }
+.style p { margin: 0 0 8px; color: var(--text-2); font-size: 13px; }
+.style textarea { width: 100%; min-height: 76px; resize: vertical; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.style .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; } .style .chips button { border-radius: 16px; font-size: 13px; }
+.style .foot { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; } .style .foot .primary { margin-left: auto; }
+.style .seg { margin-bottom: 4px; flex-wrap: wrap; } .style .seg button + button { margin-left: -1px; }
+.drop-here { position: absolute; inset: 8px; z-index: 30; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 600; background: var(--bg); opacity: 0.94; border: 2px dashed var(--accent); border-radius: 12px; pointer-events: none; }
+textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; } .composer textarea:focus-visible { outline: 0; }
+.edit { width: 100%; } .edit textarea { width: 100%; font: 15px/1.5 inherit; font-family: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; padding: 10px; resize: vertical; }
+.edit .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+@media (max-width: 760px) {
+  header { padding: 8px 12px; gap: 8px 10px; } header h1, .dot.good + #status { display: none; } .tools { width: auto; margin-left: auto; }
+  #btn-side { display: inline-block; }
+  .side { position: absolute; inset: 0 auto 0 0; z-index: 50; width: min(300px, 86vw); transform: translateX(-102%); visibility: hidden; transition: transform 0.18s, visibility 0.18s; }
+  .side.open { transform: none; visibility: visible; }
+  .side.open + #shade { display: block; position: absolute; inset: 0; z-index: 49; background: rgba(0, 0, 0, 0.45); }
+  .column { padding: 16px 14px; } .dock { padding: 0 10px 8px; } .style { left: 10px; right: 10px; } .ideas { grid-template-columns: 1fr; }
+  .idea span span { display: none; } .hello h2 { font-size: 24px; } .idea { padding: 10px 12px; } .controls select { max-width: 150px; } .bubble, .pics { max-width: 92%; }
+}
+</style>
+</head>
+<body>
+<header>
+  <button type="button" id="btn-side" aria-controls="side" aria-expanded="false">☰ Chats</button>
+  <h1>NInfer</h1>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/chat" aria-current="page">Chat</a><a href="/dashboard/history">History</a></nav>
+  <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
+  <div class="tools"><select id="btn-theme" aria-label="Theme" title="Colours">
+      <option value="auto">Theme: auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="terminal">Terminal</option><option value="synthwave">Synthwave</option>
+    </select></div>
+  <div class="key" id="keybox" hidden>
+    <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
+    <button id="use-key" type="button">Use key</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
+  </div>
+</header>
+<math id="mathml" hidden></math>
+<div class="app">
+  <aside class="side" id="side" aria-label="Your chats">
+    <button type="button" class="new" id="new">+ New chat</button>
+    <input type="search" id="find" placeholder="Search your chats" aria-label="Search your chats" hidden>
+    <div class="list" id="list"></div>
+  </aside>
+  <div id="shade"></div>
+  <main class="main" id="main">
+    <div class="scroll" id="scroll"><div class="column" id="column"></div></div>
+    <div class="dock">
+      <button type="button" id="latest" hidden>↓ Latest</button>
+      <section class="panel style" id="style-panel" aria-label="How it replies" hidden>
+        <label for="system">How should it reply in this chat?</label>
+        <p>Pick one, or write your own instructions. It follows them in every reply.</p>
+        <div class="chips" id="voices"></div>
+        <textarea id="system" placeholder="For example: Keep it short. I'm a beginner, so explain any jargon."></textarea>
+        <div class="label" style="margin-top:16px">How adventurous?</div>
+        <div class="seg" id="moods"></div>
+        <p id="mood-note"></p>
+        <div class="foot"><button type="button" id="export">Save this chat as a file</button><button type="button" id="wipe">Delete all chats</button><button type="button" class="primary" id="style-done">Done</button></div>
+      </section>
+      <form class="composer" id="composer">
+        <div class="run"></div><div class="tray" id="tray"></div>
+        <textarea id="text" rows="1" placeholder="Ask anything" aria-label="Your message"></textarea>
+        <div class="controls">
+          <button type="button" id="attach" title="Add pictures or text files. You can also paste or drop them here.">+ Add file</button>
+          <input type="file" id="file" multiple hidden>
+          <select id="model" aria-label="Model" title="Which model answers"></select>
+          <select id="effort" aria-label="Thinking" title="Thinking first gives better answers to hard questions, but takes longer">
+            <option value="">Thinks as usual</option><option value="none">Answers right away</option><option value="low">Thinks a little</option><option value="high">Thinks hard</option>
+          </select>
+          <button type="button" id="btn-style" aria-expanded="false" aria-controls="style-panel">Style</button>
+          <button type="submit" class="primary go" id="go">Send</button>
+        </div>
+      </form>
+      <div class="fine"><span>Chats are saved in this browser only. Models make mistakes, so check what matters.</span><span id="room"></span></div>
+    </div>
+    <div class="drop-here" id="drop-here" hidden>Drop it here to add it to your message</div>
+  </main>
+</div>
+<div class="sr" id="say" role="status"></div>
+
+<script>
+'use strict';
+/*@include ui.js*/
+/*@include markdown.js*/
+const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort';
+const BEST_STORE = 'ninfer-chat-best';
+const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
+
+const IDEAS = [
+  ['🎮', 'Write me a tiny game', 'One HTML file I can save and play', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
+  ['🌭', 'Settle an argument', 'Is a hot dog a sandwich?', 'Is a hot dog a sandwich? Argue both sides with total conviction, then give a final ruling as a very serious judge.'],
+  ['🕳️', 'Explain black holes', 'As if I were ten', 'Explain black holes as if I were ten years old, with one comparison I will remember tomorrow.'],
+  ['🍝', 'Plan dinners for the week', 'Quick, cheap and not boring', 'Plan five weekday dinners that take under 30 minutes, are cheap and are not boring. Put them in a table and add a shopping list.'],
+  ['🤖', 'Write a limerick', 'About a graphics card with big dreams', 'Write three limericks about a graphics card that dreams of becoming a toaster.'],
+  ['🃏', 'Teach me a card trick', 'One I can do tonight', 'Teach me one impressive card trick a complete beginner can do tonight. Go step by step, including what to say while I do it.'],
+  ['🗺️', 'Start an adventure', 'You choose, I play', 'Run a text adventure for me. Set a vivid scene in a few sentences, give me three choices, and wait for mine. Keep track of what I carry.'],
+  ['🧠', 'Quiz me', 'Five questions, getting harder', 'Quiz me on general knowledge: five questions that get harder, one at a time. Wait for my answer each time and keep score.'],
+  ['🐍', 'Help me learn Python', 'Starting from nothing', 'I have never programmed. Teach me Python from nothing with one small, useful project. Give me the first step only, then wait for me.'],
+  ['✉️', 'Write a tricky email', 'Firm but friendly', 'Help me write a firm but friendly email. Ask me who it is to, what happened and what I want, then write it.'],
+  ['🔭', 'Tell me something odd', 'That is actually true', 'Tell me three strange facts that sound made up but are well established, and say briefly how we know each one.'],
+  ['🎲', 'Invent a board game', 'For two people and a pencil', 'Invent a two-player game that needs only paper, a pencil and two dice. Give the rules in under 200 words and an example turn.'],
+];
+const VOICES = [
+  ['Short and direct', 'Be brief and direct. Lead with the answer. No preamble and no summary at the end.'],
+  ['Patient teacher', 'Explain things step by step in plain words, as if to a beginner. Define any jargon. Check that I followed before you move on.'],
+  ['Rubber duck', 'You are a rubber duck helping me think. Do not give solutions. Ask one short, sharp question at a time that helps me find the answer myself. You may quack occasionally.'],
+  ['Pirate', 'Talk like a salty but helpful pirate captain. Keep the facts correct and the answers useful.'],
+  ['Shakespeare', 'Answer in the style of Shakespeare, in verse when it suits, but keep the facts correct.'],
+  ['Devil\'s advocate', 'Challenge my thinking. Point out weak arguments, missing evidence and risks, politely and specifically, and say what would change your mind.'],
+];
+const MOODS = [['', 'Model\'s choice', 'The setting the model\'s makers recommend.'], ['0.3', 'Careful', 'More predictable. Good for facts and code.'], ['1.2', 'Adventurous', 'More surprising word choices. Good for stories and ideas.']];
+
+// ---- Storage: one record per chat, pictures apart so the list stays light. ---------------------
+// Without IndexedDB (some private windows) chats last until the page closes.
+const db = (() => {
+  const memory = { chats: new Map(), pictures: new Map() };
+  const open = new Promise((done) => {
+    try {
+      const r = indexedDB.open('ninfer-chat', 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore('chats', { keyPath: 'id' }); r.result.createObjectStore('pictures', { keyPath: 'id' }); };
+      r.onsuccess = () => done(r.result); r.onerror = () => done(null);
+    } catch (e) { done(null); }
+  });
+  const run = async (name, mode, act, fallback) => {
+    const d = await open;
+    if (!d) return fallback(memory[name]);
+    return new Promise((done, fail) => {
+      const t = d.transaction(name, mode), r = act(t.objectStore(name));
+      t.oncomplete = () => done(r.result); t.onerror = t.onabort = () => fail(t.error || new Error('not saved'));
+    });
+  };
+  return {
+    all: (name) => run(name, 'readonly', (s) => s.getAll(), (m) => [...m.values()]),
+    keys: (name) => run(name, 'readonly', (s) => s.getAllKeys(), (m) => [...m.keys()]),
+    get: (name, id) => run(name, 'readonly', (s) => s.get(id), (m) => m.get(id)),
+    put: (name, v) => run(name, 'readwrite', (s) => s.put(v), (m) => { m.set(v.id, v); }),
+    del: (name, id) => run(name, 'readwrite', (s) => s.delete(id), (m) => { m.delete(id); }),
+  };
+})();
+let saveWarned = false;
+async function save(chat) {
+  if (!chats.has(chat.id)) return;
+  try { await db.put('chats', chat); } catch (e) {
+    if (!saveWarned) toast('This browser could not save the chat. Its storage may be full: delete old chats to make room.');
+    saveWarned = true;
+  }
+}
+
+// ---- Chats. ------------------------------------------------------------------------------------
+// The messages are a tree: every one names its parent, so a second answer or an edited question is a
+// sibling and nothing already written is lost. `leaf` is the end of the branch on show.
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const chats = new Map(), running = new Map();   // running: chat id -> its request
+let chat = blankChat(), tray = [], models = [], modelsOk = false, editing = null;
+function blankChat() { return { id: newId(), title: '', created: Date.now(), updated: Date.now(), leaf: null, messages: {}, system: '', mood: '' }; }
+
+function branch(c) {
+  const out = [];
+  for (let m = c.messages[c.leaf]; m; m = c.messages[m.parent]) out.push(m);
+  return out.reverse();
+}
+const siblings = (c, m) => Object.values(c.messages).filter((x) => x.parent === m.parent && x.role === m.role).sort((a, b) => a.at - b.at);
+function addMessage(c, parent, fields) {
+  const last = Math.max(0, ...Object.values(c.messages).map((m) => m.at));
+  const m = { id: newId(), parent, at: Math.max(Date.now(), last + 1), ...fields };
+  c.messages[m.id] = m; c.leaf = m.id; c.updated = Date.now();
+  return m;
+}
+// Shows `m` and, after it, the branch that was written to last.
+function goTo(c, m) {
+  const under = (x) => { while (x && x !== m) x = c.messages[x.parent]; return !!x; };
+  c.leaf = Object.values(c.messages).sort((a, b) => b.at - a.at).find(under).id;
+  save(c); renderChat();
+}
+
+function openChat(id) {
+  chat = chats.get(id) || blankChat();
+  editing = null;
+  history.replaceState(null, '', location.pathname + (chats.has(chat.id) ? '#c=' + chat.id : ''));
+  showStyle(false); toggleSide(false);
+  renderList(); renderChat(true);
+  if (!matchMedia('(pointer: coarse)').matches) $('text').focus();
+}
+
+async function removeChat(c) {
+  const stop = running.get(c.id);
+  if (stop) stop.abort.abort();
+  chats.delete(c.id);
+  await db.del('chats', c.id);
+  if (chat.id === c.id) openChat(null); else renderList();
+  let kept = false;
+  toast('Deleted "' + (c.title || 'New chat') + '"', 'Undo', () => { kept = true; chats.set(c.id, c); save(c); openChat(c.id); });
+  // Its pictures go once Undo has, or with sweepPictures if the page is closed before that.
+  setTimeout(() => { if (!kept) for (const m of Object.values(c.messages)) for (const p of m.pictures || []) db.del('pictures', p); }, 9000);
+}
+
+function renderList() {
+  const find = $('find').value.trim().toLowerCase(), list = $('list');
+  $('find').hidden = chats.size < 8 && !find;
+  const day = new Date(); day.setHours(0, 0, 0, 0);
+  const group = (t) => (t >= day ? 'Today' : t >= day - 864e5 ? 'Yesterday' : t >= day - 7 * 864e5 ? 'Last 7 days' : t >= day - 30 * 864e5 ? 'Last 30 days' : 'Older');
+  const shown = [...chats.values()].filter((c) => !find || c.title.toLowerCase().includes(find) || Object.values(c.messages).some((m) => (m.text || '').toLowerCase().includes(find)))
+    .sort((a, b) => b.updated - a.updated);
+  const out = [];
+  let head = '';
+  for (const c of shown) {
+    if (group(c.updated) !== head) out.push(el('h3', '', head = group(c.updated)));
+    const row = el('div', 'chat-row' + (c.id === chat.id ? ' on' : '')), open = el('button', 'open', c.title || 'New chat');
+    const rename = el('button', 'act', '✎'), drop = el('button', 'act', '✕');
+    open.type = rename.type = drop.type = 'button';
+    open.title = c.title; if (c.id === chat.id) open.setAttribute('aria-current', 'true');
+    rename.title = 'Rename'; rename.setAttribute('aria-label', 'Rename ' + c.title);
+    drop.title = 'Delete'; drop.setAttribute('aria-label', 'Delete ' + c.title);
+    open.addEventListener('click', () => openChat(c.id));
+    drop.addEventListener('click', () => removeChat(c));
+    rename.addEventListener('click', () => {
+      const box = el('input'); let done = false;
+      box.value = c.title; box.setAttribute('aria-label', 'Name of this chat');
+      const end = (keep) => { if (done) return; done = true; if (keep && box.value.trim()) { c.title = box.value.trim(); save(c); } renderList(); setTitle(); };
+      box.addEventListener('blur', () => end(true));
+      box.addEventListener('keydown', (e) => { if (e.key === 'Enter') end(true); else if (e.key === 'Escape') end(false); });
+      row.replaceChildren(box); box.focus(); box.select();
+    });
+    row.append(open);
+    if (running.has(c.id)) row.append(el('span', 'busy-dot'));
+    row.append(rename, drop); out.push(row);
+  }
+  if (!out.length) out.push(el('p', 'empty', find ? 'No chat mentions that.' : 'Your chats will be listed here.'));
+  list.replaceChildren(...out);
+}
+function setTitle() { document.title = (running.has(chat.id) ? '✍ ' : '') + (chat.title ? chat.title + ' · ' : '') + 'Chat · NInfer'; }
+
+// ---- The conversation. -------------------------------------------------------------------------
+const views = new Map();   // message id -> what redraws it while it is being written
+function button(text, title, run) {
+  const b = el('button', '', text);
+  b.type = 'button'; b.title = title; b.addEventListener('click', run);
+  return b;
+}
+
+function renderChat(toEnd) {
+  const box = $('column'), path = branch(chat);
+  views.clear();
+  setTitle(); renderStyle();
+  box.classList.toggle('hello', !path.length);
+  if (path.length) box.replaceChildren(...path.map(messageNode)); else renderHello();
+  renderControls();
+  if (toEnd) { stick = true; follow(); }
+}
+
+let ideas = [];
+function renderHello(shuffle) {
+  if (shuffle || !ideas.length) ideas = IDEAS.map((x) => [Math.random(), x]).sort((a, b) => a[0] - b[0]).slice(0, 4).map((x) => x[1]);
+  const h = new Date().getHours(), grid = el('div', 'ideas');
+  for (const [icon, title, sub, prompt] of ideas) {
+    const b = el('button', 'idea'), words = el('span');
+    b.type = 'button'; words.append(el('b', '', title), el('span', '', sub)); b.append(el('i', '', icon), words);
+    b.addEventListener('click', () => send(prompt));
+    grid.append(b);
+  }
+  const more = button('', 'Show four different ones', () => renderHello(true));
+  more.id = 'shuffle'; more.append(el('span', '', '🎲'), ' Other ideas'); more.classList.toggle('rolled', !!shuffle);
+  $('column').replaceChildren(el('h2', '', h < 5 ? 'Up late?' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'),
+    el('p', '', 'Ask anything below, or start with one of these.'), grid, more);
+}
+
+function switcher(m) {
+  const all = siblings(chat, m), at = all.indexOf(m);
+  if (all.length < 2) return [];
+  const go = (d) => button(d < 0 ? '‹' : '›', d < 0 ? 'The one before' : 'The next one', () => goTo(chat, all[at + d])), back = go(-1), on = go(1);
+  back.disabled = at === 0; on.disabled = at === all.length - 1;
+  back.setAttribute('aria-label', 'Previous version'); on.setAttribute('aria-label', 'Next version');
+  return [back, el('span', '', (at + 1) + ' of ' + all.length), on];
+}
+
+// The message that was just sent and the reply that was just finished: only those move.
+let sent = null, finished = null;
+function messageNode(m) { return m.role === 'user' ? userNode(m) : replyNode(m); }
+
+function userNode(m) {
+  const box = el('article', 'msg user' + (sent === m.id ? ' pop' : ''));
+  box.append(el('h3', 'sr', 'You'));
+  if (editing === m.id) { box.append(editNode(m)); return box; }
+  if ((m.pictures || []).length || (m.files || []).length) {
+    const pics = el('div', 'pics');
+    for (const id of m.pictures || []) {
+      const img = el('img'); img.alt = 'Picture you sent';
+      img.addEventListener('click', () => img.classList.toggle('large'));
+      db.get('pictures', id).then((p) => { if (p) img.src = p.url; follow(); }, () => {});
+      pics.append(img);
+    }
+    for (const f of m.files || []) pics.append(el('span', 'file', '📄 ' + f.name));
+    box.append(pics);
+  }
+  if (m.text) box.append(el('div', 'bubble', m.text));
+  const under = el('div', 'under'), copy = button('Copy', 'Copy this message', () => copyText(m.text, copy));
+  const edit = button('Edit', 'Change it and ask again. The first version stays available.', () => { editing = m.id; renderChat(); });
+  edit.disabled = running.has(chat.id);
+  under.append(...switcher(m), copy, edit);
+  box.append(under);
+  return box;
+}
+
+function editNode(m) {
+  const box = el('div', 'edit'), area = el('textarea'), row = el('div', 'row');
+  area.value = m.text; area.rows = Math.min(14, m.text.split('\n').length + 1); area.setAttribute('aria-label', 'Edit your message');
+  const cancel = button('Cancel', 'Keep it as it was', () => { editing = null; renderChat(); });
+  const again = button('Ask again', 'Send the changed message', () => {
+    const text = area.value.trim();
+    if (!text && !(m.pictures || []).length && !(m.files || []).length) return;
+    editing = null;
+    ask(addMessage(chat, m.parent, { role: 'user', text, pictures: m.pictures, files: m.files }));
+  });
+  again.className = 'primary';
+  area.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancel.click(); else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) again.click(); });
+  row.append(cancel, again); box.append(area, row);
+  setTimeout(() => area.focus());
+  return box;
+}
+
+function replyNode(m) {
+  const box = el('article', 'msg reply'), think = el('details', 'think'), sum = el('summary'), thoughts = el('div', 'prose'), body = el('div', 'prose'), state = el('div', 'state'), under = el('div'), chip = el('span', 'chip'), words = el('span', 'state');
+  const cores = Array.from({ length: 9 }, () => el('i'));
+  chip.append(...cores);
+  chip.setAttribute('aria-hidden', 'true'); state.append(chip, words);
+  think.append(sum, thoughts);
+  box.append(el('h3', 'sr', 'Reply'), think, body, state, under);
+  const view = { box, think, sum, thoughts, body, state, chip, cores, words, under, drawn: new Map() };
+  views.set(m.id, view);
+  // Thoughts are drawn only once they are opened: they can be far longer than the reply.
+  think.addEventListener('toggle', () => { if (think.open) drawMarkdown(view, thoughts, m.thinking || ''); });
+  drawReply(m);
+  return box;
+}
+
+// Draws the blocks that changed since the last call and keeps the rest, selection and all.
+function drawMarkdown(view, into, text) {
+  const before = view.drawn.get(into) || [], blocks = markdownBlocks(text);
+  let same = 0;
+  while (same < before.length && same < blocks.length && before[same].src === blocks[same].src && before[same].type === blocks[same].type && before[same].open === blocks[same].open) same++;
+  while (into.childNodes.length > same) into.lastChild.remove();
+  for (const b of blocks.slice(same)) into.append(markdownNode(b));
+  view.drawn.set(into, blocks);
+}
+
+const seconds = (ms) => (ms < 9950 ? nf1.format(ms / 1000) + ' s' : ms < 60000 ? nf0.format(ms / 1000) + ' s' : fmtDuration(ms));
+function drawReply(m) {
+  const v = views.get(m.id);
+  if (!v) return;
+  const live = running.get(chat.id), now = live && live.reply === m ? live : null;
+  v.think.hidden = !m.thinking;
+  if (m.thinking) {
+    v.sum.textContent = now && !m.text ? 'Thinking… ' + seconds(Date.now() - now.thoughtFrom) + (now.speed ? ' · ' + nf0.format(now.speed) + ' tokens/s' : '') : 'Thought for ' + seconds(m.thinkMs || 0);
+    if (v.think.open) drawMarkdown(v, v.thoughts, m.thinking);
+  }
+  const text = m.text || '';
+  drawMarkdown(v, v.body, now ? text.slice(0, now.shown) : text);
+  v.body.classList.toggle('writing', !!(now && now.shown));
+  wetInk(now && moving() ? v.body : null);
+  v.state.hidden = !now;
+  if (now) drawState(v, m, now);
+  v.under.replaceChildren();
+  if (now) return;
+  if (m.problem) v.under.append(problemNode(m));
+  else if (m.end === 'length') v.under.append(noteNode('The reply reached its length limit and was cut off.', ['Carry on', () => send('Please carry on exactly where you stopped.')]));
+  const row = el('div', 'under' + (finished === m.id ? ' done' : '')), again = button('Try again', 'Get another answer. This one stays available.', () => ask(chat.messages[m.parent]));
+  again.disabled = !!live;
+  row.append(...switcher(m));
+  if (m.text) { const copy = button('Copy', 'Copy this reply', () => copyText(m.text, copy)); row.append(copy); }
+  if (!m.problem) row.append(again);
+  const s = m.stats, parts = [];
+  if (m.end === 'stopped') parts.push('You stopped it');
+  if (s && s.speed) parts.push(nf0.format(s.speed) + ' tokens/s');
+  if (s && s.written) parts.push(nf0.format(s.written) + ' tokens');
+  if (m.firstMs && !m.problem) parts.push('first word after ' + seconds(m.firstMs));
+  if (m.model && models.length > 1) parts.push(m.model);
+  if (parts.length) row.append(el('span', 'stats', parts.join(' · ')));
+  if (m.best) row.append(el('span', 'best', '🏆 Your fastest reply yet'));
+  v.under.append(row);
+}
+
+// Colours the last words written, which reach their own colour as more follow.
+const INK = [['ink-new', 10], ['ink-wet', 14], ['ink-dry', 18]];
+function wetInk(body) {
+  if (typeof Highlight !== 'function' || typeof CSS === 'undefined' || !CSS.highlights) return;
+  for (const [name] of INK) CSS.highlights.delete(name);
+  const last = body && body.lastElementChild;
+  if (!last) return;
+  const walk = document.createTreeWalker(last, NodeFilter.SHOW_TEXT);
+  let node = walk.lastChild();
+  while (node && node.nodeType !== 3) node = walk.lastChild();
+  let end = node ? node.data.length : 0;
+  for (const [name, size] of INK) {
+    const mark = new Highlight();
+    for (let left = size; node && left > 0;) {
+      const from = Math.max(0, end - left), range = new Range();
+      range.setStart(node, from); range.setEnd(node, end); mark.add(range);
+      left -= end - from; end = from;
+      if (!end) { node = walk.previousNode(); end = node ? node.data.length : 0; }
+    }
+    CSS.highlights.set(name, mark);
+  }
+}
+
+const ROUND = [0, 0.125, 0.25, 0.875, 0.5, 0.375, 0.75, 0.625, 0.5], SCATTER = [0.34, 0.08, 0.58, 0.2, 0.73, 0.44, 0.66, 0.28, 0.9];
+// What is happening right now, in the reader's words.
+function drawState(v, m, now) {
+  const waited = Date.now() - now.from, p = now.progress, out = [];
+  let mode = 'wait';
+  if (m.text) {
+    mode = 'write';
+    out.push(el('span', '', 'Writing' + (now.speed ? ' · ' + nf0.format(now.speed) + ' tokens/s' : '')));
+    if (now.paces.length > 2) out.push(paceNode(now.paces));
+  } else if (m.thinking) {
+    mode = 'think';
+    // The thought before the one being written: whole, so it can be read.
+    const thought = m.thinking.slice(-600).split(/\n+|(?<=[.?!]) +/).map((x) => x.replace(/^[\s#>*-]+|[*`]/g, '').trim()).filter((x) => x.length > 12).slice(-2)[0];
+    if (thought && !v.think.open) { const peek = el('span', 'peek', thought); peek.setAttribute('aria-hidden', 'true'); out.push(peek); }
+  } else if (p && p.total > 2000 && p.processed < p.total) {
+    mode = 'read';
+    const bar = el('span', 'bar'), fill = el('i');
+    fill.style.width = (100 * p.processed / p.total) + '%'; bar.append(fill);
+    out.push(el('span', '', 'Reading'), bar, el('span', '', nf0.format(p.processed) + ' of ' + nf0.format(p.total) + ' tokens'));
+  } else if (waited > 2500) out.push(el('span', '', (now.opened ? 'Starting' : now.loads ? 'Loading the model. A big one can take a minute' : 'Waiting for the model') + ' · ' + seconds(waited)));
+  if (v.chip.dataset.mode !== mode) v.chip.dataset.mode = mode;
+  if (mode === 'write' || mode === 'think') {
+    $('composer').classList.remove('busy');
+    // Thinking goes round the edge. Writing flickers, faster for a faster reply.
+    const turn = Date.now() / (mode === 'think' ? 1200 : Math.max(300, Math.min(900, 45000 / (now.speed || 50))));
+    if (moving()) v.cores.forEach((c, i) => { c.style.opacity = 0.28 + 0.72 * Math.max(0, Math.cos(2 * Math.PI * (turn - (mode === 'think' ? ROUND : SCATTER)[i]))); });
+  }
+  // Only redrawn when what it says changes, so nothing starts moving again for no reason.
+  const key = mode + out.map((n) => n.textContent + n.className).join('|') + (p ? p.processed : '') + (mode === 'write' ? now.paces.join() : '');
+  if (v.words.dataset.key !== key) { v.words.dataset.key = key; v.words.replaceChildren(...out); }
+}
+// The last seconds of writing, a bar for each half second.
+function paceNode(paces) {
+  const box = el('span', 'pace'), top = Math.max(...paces, 1);
+  for (const x of paces) { const bar = el('i'); bar.style.height = Math.max(8, 100 * x / top) + '%'; box.append(bar); }
+  box.title = 'Tokens per second, every half second'; box.setAttribute('aria-hidden', 'true');
+  return box;
+}
+
+function noteNode(text, ...actions) {
+  const n = el('div', 'note', text);
+  if (actions.length) n.append(el('br'));
+  for (const [label, run] of actions) n.append(button(label, '', run));
+  return n;
+}
+function problemNode(m) {
+  const again = ['Try again', () => ask(chat.messages[m.parent])], fresh = ['Start a new chat', () => openChat(null)];
+  const n = m.problem.code === 'context_length_exceeded' ? noteNode('This chat is now longer than the model can take in at once. Start a new chat, or edit an earlier message to go on from there.', fresh)
+    : noteNode(m.problem.text, again);
+  n.classList.add('bad');
+  return n;
+}
+
+// Keeps the newest words in view until the reader scrolls away.
+let stick = true;
+function follow() { if (stick) $('scroll').scrollTop = $('scroll').scrollHeight; $('latest').hidden = stick; }
+$('scroll').addEventListener('scroll', () => {
+  const s = $('scroll');
+  stick = s.scrollHeight - s.scrollTop - s.clientHeight < 60;
+  $('latest').hidden = stick;
+}, { passive: true });
+$('latest').addEventListener('click', () => { stick = true; follow(); });
+
+// ---- Asking. -----------------------------------------------------------------------------------
+async function wireMessages(c) {
+  const out = [];
+  if (c.system.trim()) out.push({ role: 'system', content: c.system.trim() });
+  for (const m of branch(c)) {
+    if (m.role === 'assistant') {
+      if (m.text) out.push(Object.assign({ role: 'assistant', content: m.text }, m.thinking ? { reasoning_content: m.thinking } : {}));
+      continue;
+    }
+    const files = (m.files || []).map((f) => 'File "' + f.name + '":\n\n' + fenced(f.text)), text = [...files, m.text].filter(Boolean).join('\n\n');
+    const pictures = (await Promise.all((m.pictures || []).map((id) => db.get('pictures', id)))).filter(Boolean);
+    out.push({ role: 'user', content: pictures.length ? [...pictures.map((p) => ({ type: 'image_url', image_url: { url: p.url } })), ...(text ? [{ type: 'text', text }] : [])] : text });
+  }
+  return out;
+}
+// Fenced with more ticks than the text itself holds, so it cannot end early.
+function fenced(text) {
+  const ticks = '`'.repeat(Math.max(3, ...[...text.matchAll(/`{3,}/g)].map((x) => x[0].length + 1)));
+  return ticks + '\n' + text + '\n' + ticks;
+}
+
+// False when nothing was sent, so what was typed stays.
+function send(text) {
+  if (running.has(chat.id)) return false;
+  const pictures = tray.filter((t) => t.url), files = tray.filter((t) => t.text !== undefined).map((t) => ({ name: t.name, text: t.text }));
+  if (!text && !pictures.length && !files.length) return false;
+  if (!models.length) { toast(modelsOk ? 'The server has no model to answer.' : 'The server is not answering yet.'); return false; }
+  // The model may have been changed since the picture was added.
+  if (tray.some((t) => t.url) && !seesPictures()) { toast('This model cannot see pictures. Remove the picture, or pick a model with vision.'); return false; }
+  if (!chats.has(chat.id)) { chats.set(chat.id, chat); history.replaceState(null, '', location.pathname + '#c=' + chat.id); }
+  if (!chat.title) chat.title = (text || (files[0] && files[0].name) || 'A picture').replace(/\s+/g, ' ').slice(0, 60);
+  for (const p of pictures) db.put('pictures', { id: p.id, url: p.url }).catch(() => toast('This browser has no room left to save that picture.'));
+  tray = []; renderTray(); showStyle(false);
+  ask(addMessage(chat, chat.leaf, { role: 'user', text, pictures: pictures.map((p) => p.id), files }));
+  return true;
+}
+
+// Asks for an answer to `question`, next to any it already has.
+async function ask(question) {
+  const c = chat;
+  if (running.has(c.id)) return;
+  c.leaf = question.id;
+  const model = $('model').value, effort = $('effort').value, known = models.find((m) => m.id === model);
+  const reply = { role: 'assistant', text: '', thinking: '', model };
+  const now = { abort: new AbortController(), from: Date.now(), reply: null, progress: null, opened: false, speed: 0, thoughtFrom: 0, shown: 0, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: known && known.state && known.state !== 'loaded' };
+  const placed = now.reply = addMessage(c, question.id, reply);
+  running.set(c.id, now);
+  sent = question.id;
+  renderList(); renderChat(true); save(c);
+  sent = null;
+  let saved = Date.now(), finish = '', queued = false;
+  // Tokens arrive in bursts. The words are let out evenly, a third of a second behind at most.
+  const draw = () => {
+    const at = Date.now(), behind = placed.text.length - now.shown, dt = Math.min(2 * DRAW_MS, at - now.drawnAt);
+    queued = false; now.drawnAt = at;
+    if (behind > 0) {
+      now.shown += moving() && !document.hidden ? Math.min(behind, Math.max(1, Math.ceil(behind * dt / CATCH_UP_MS))) : behind;
+      if (/[\ud800-\udbff]/.test(placed.text[now.shown - 1] || '')) now.shown++;   // not half an emoji
+    }
+    if (chat.id === c.id) { drawReply(placed); follow(); }
+    if (now.shown < placed.text.length && running.get(c.id) === now) { queued = true; setTimeout(draw, DRAW_MS); }
+  };
+  const keepPace = () => {
+    const at = Date.now();
+    if (!placed.text || !now.tokens) return;
+    if (now.paceAt && now.tokens >= now.paceFrom) now.paces = [...now.paces, Math.round((now.tokens - now.paceFrom) * 1000 / (at - now.paceAt))].slice(-24);
+    now.paceAt = at; now.paceFrom = now.tokens;
+  };
+  const changed = () => { if (!queued) { queued = true; setTimeout(draw, DRAW_MS); } if (Date.now() - saved > SAVE_MS) { saved = Date.now(); save(c); } };
+  const clock = setInterval(() => { keepPace(); if (!queued) draw(); }, 500);
+  try {
+    // The question and what led to it; the reply just placed is empty, so it adds nothing.
+    const body = { model, messages: await wireMessages(c), stream: true, stream_options: { include_usage: true }, timings_per_token: true, return_progress: true };
+    if (effort) body.reasoning_effort = effort;
+    if (c.mood) body.temperature = Number(c.mood);
+    const res = await fetch('/v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal: now.abort.signal, cache: 'no-store', credentials: 'omit',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) });
+    if (!res.ok) {
+      let e = null;
+      try { e = (await res.json()).error; } catch (x) { /* not JSON */ }
+      throw Object.assign(new Error(res.status === 401 ? 'The server needs its API key. Type it at the top of the page, then try again.' : (e && e.message) || 'The server answered with error ' + res.status + '.'), { code: e && e.code, status: res.status });
+    }
+    now.opened = true;
+    await readEvents(res.body, (d) => {
+      if (d.error) throw Object.assign(new Error(d.error.message || 'The server stopped with an error.'), { code: d.error.code });
+      if (d.prompt_progress) now.progress = d.prompt_progress;
+      const choice = d.choices && d.choices[0], delta = (choice && choice.delta) || {}, thought = delta.reasoning_content || '', text = delta.content || '';
+      if ((thought || text) && !placed.firstMs) placed.firstMs = Date.now() - now.from;
+      if (thought) { if (!now.thoughtFrom) now.thoughtFrom = Date.now(); placed.thinking += thought; placed.thinkMs = Date.now() - now.thoughtFrom; }
+      if (text) placed.text += text;
+      if (choice && choice.finish_reason) finish = choice.finish_reason;
+      if (d.timings) { now.speed = d.timings.predicted_per_second; now.tokens = d.timings.predicted_n; placed.stats = { speed: d.timings.predicted_per_second, written: d.timings.predicted_n, read: d.timings.prompt_n, reused: d.timings.cache_n }; }
+      if (d.usage) placed.used = d.usage.prompt_tokens + d.usage.completion_tokens;
+      changed();
+    });
+    if (!finish) throw new Error('The connection ended before the reply did.');
+    placed.end = finish;
+    if (placed.stats && placed.stats.written >= 100 && finish === 'stop') {
+      const best = Number(store.get(BEST_STORE)) || 0;
+      if (placed.stats.speed > best * 1.01) { placed.best = best > 0; store.set(BEST_STORE, String(placed.stats.speed)); }
+    }
+    // Models start a reply with blank lines after thinking.
+    placed.text = placed.text.trim();
+    if (!placed.text) placed.problem = { text: finish === 'length' ? 'The model used all its room thinking and never got to the answer. Try again, or choose "Thinks a little".' : 'The model sent an empty reply.' };
+  } catch (e) {
+    if (now.abort.signal.aborted) placed.end = 'stopped';
+    else placed.problem = { text: e instanceof TypeError ? 'Could not reach the server. Is it still running?' : e.message, code: e.code };
+    if (e.status === 401) needKey();
+  } finally {
+    clearInterval(clock);
+    running.delete(c.id);
+    c.updated = Date.now();
+    save(c); renderList();
+    if (chat.id === c.id) {
+      finished = placed.id; renderChat(); follow(); finished = null;
+      $('say').textContent = placed.problem ? 'The reply failed.' : 'The reply is ready.';
+    } else if (chats.has(c.id)) toast((placed.problem ? 'A reply failed in "' : 'A reply is ready in "') + c.title + '"', 'Open', () => openChat(c.id));
+  }
+}
+
+// Calls `on` with each JSON event of a server-sent event stream.
+async function readEvents(stream, on) {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  let held = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    held += done ? '\n' : decoder.decode(value, { stream: true });
+    const lines = held.split('\n');
+    held = lines.pop();
+    for (const line of lines) {
+      const data = line.startsWith('data:') ? line.slice(5).trim() : '';
+      if (data && data !== '[DONE]') on(JSON.parse(data));
+    }
+    if (done) return;
+  }
+}
+
+// ---- Pictures and files. -----------------------------------------------------------------------
+const dataUrl = (blob) => new Promise((done, fail) => { const r = new FileReader(); r.onload = () => done(r.result); r.onerror = () => fail(r.error); r.readAsDataURL(blob); });
+async function pictureUrl(file) {
+  if (/^image\/(?:png|jpeg|webp|gif)$/.test(file.type) && file.size <= MAX_PICTURE) return dataUrl(file);
+  // Anything else the browser can show goes in as a JPEG, and a huge one at a size a model can use.
+  const bitmap = await createImageBitmap(file), k = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height)), canvas = el('canvas');
+  canvas.width = Math.round(bitmap.width * k); canvas.height = Math.round(bitmap.height * k);
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.92);
+}
+const seesPictures = () => { const m = models.find((x) => x.id === $('model').value); return !m || m.pictures; };
+async function addFiles(files) {
+  for (const file of files) {
+    if (file.type.startsWith('image/') && file.type !== 'image/svg+xml') {
+      if (!seesPictures()) { toast('This model cannot see pictures right now. That needs a model with vision, started with --vision.'); continue; }
+      try { tray.push({ id: newId(), name: file.name, url: await pictureUrl(file) }); } catch (e) { toast('This browser could not open "' + file.name + '" as a picture.'); }
+      continue;
+    }
+    const text = file.size <= MAX_TEXT ? await file.text() : null;
+    if (text === null) toast('"' + file.name + '" is too big. Text files up to 1 MB work.');
+    // A PDF can be all plain characters and still say nothing to a model.
+    else if (/\0|\ufffd/.test(text) || text.startsWith('%PDF-') || file.type === 'application/pdf') toast('"' + file.name + '" is not something the model can read. Pictures and plain text files work, so copy the text out and paste it instead.');
+    else tray.push({ id: newId(), name: file.name, text });
+  }
+  renderTray(); $('text').focus();
+}
+function renderTray() {
+  $('tray').replaceChildren(...tray.map((t) => {
+    const box = el('span', 'thumb'), drop = button('✕', 'Remove', () => { tray = tray.filter((x) => x !== t); renderTray(); });
+    drop.className = 'drop'; drop.setAttribute('aria-label', 'Remove ' + t.name);
+    if (t.url) { const img = el('img'); img.src = t.url; img.alt = t.name; box.append(img); } else box.append(el('span', 'file', '📄 ' + t.name));
+    box.append(drop);
+    return box;
+  }));
+  renderControls();
+}
+$('attach').addEventListener('click', () => $('file').click());
+$('file').addEventListener('change', async () => { await addFiles([...$('file').files]); $('file').value = ''; });
+$('text').addEventListener('paste', (e) => { const files = [...e.clipboardData.files]; if (files.length) { e.preventDefault(); addFiles(files); } });
+let dragDepth = 0;
+const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes('Files');
+window.addEventListener('dragenter', (e) => { if (hasFiles(e)) { dragDepth++; $('drop-here').hidden = false; } });
+window.addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; $('drop-here').hidden = true; } });
+window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+window.addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth = 0; $('drop-here').hidden = true; addFiles([...e.dataTransfer.files]); });
+
+// ---- The box you type in. ----------------------------------------------------------------------
+function renderControls() {
+  const busy = running.has(chat.id), go = $('go');
+  go.textContent = busy ? '■ Stop' : 'Send';
+  $('composer').classList.toggle('busy', busy && !running.get(chat.id).reply.firstMs);
+  go.title = busy ? 'Stop this reply (Esc)' : 'Send (Enter). Shift+Enter starts a new line.';
+  go.disabled = !busy && !$('text').value.trim() && !tray.length;
+  $('btn-style').classList.toggle('set', !!(chat.system.trim() || chat.mood));
+  // How full the model's memory is, once that matters.
+  const last = branch(chat).filter((m) => m.used).pop(), model = models.find((m) => m.id === $('model').value), share = last && model && model.context ? last.used / model.context : 0;
+  $('room').textContent = share >= 0.9 ? 'This chat is nearly as long as the model can handle' : share >= 0.5 ? 'This chat fills ' + nf0.format(share * 100) + '% of what the model can keep in mind' : '';
+  $('room').className = share >= 0.9 ? 'full' : '';
+}
+function fitText() { const t = $('text'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, innerHeight * 0.4) + 'px'; }
+function submit() {
+  const busy = running.get(chat.id);
+  if (busy) { busy.abort.abort(); return; }
+  const text = $('text').value.trim();
+  if (!text && !tray.length) return;
+  if (send(text)) { $('text').value = ''; fitText(); renderControls(); }
+}
+$('composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+$('text').addEventListener('input', () => { fitText(); renderControls(); });
+$('text').addEventListener('keydown', (e) => {
+  // On a phone Enter is the only way to a new line, and the button is under the thumb.
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && !matchMedia('(pointer: coarse)').matches) { e.preventDefault(); if (!running.has(chat.id)) submit(); }
+  if (e.key === 'ArrowUp' && !$('text').value && !running.has(chat.id)) {
+    const last = branch(chat).filter((m) => m.role === 'user').pop();
+    if (last) { e.preventDefault(); editing = last.id; renderChat(); }
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented) return;
+  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) running.get(chat.id).abort.abort();
+});
+
+// ---- Style: instructions and how adventurous. --------------------------------------------------
+function showStyle(on) { $('style-panel').hidden = !on; $('btn-style').setAttribute('aria-expanded', String(on)); if (on) $('system').focus(); }
+function renderStyle() {
+  if (document.activeElement !== $('system')) $('system').value = chat.system;
+  $('voices').replaceChildren(...VOICES.map(([name, text]) => {
+    const on = chat.system.trim() === text, b = button(name, text, () => { chat.system = on ? '' : text; $('system').value = chat.system; styled(); });
+    b.setAttribute('aria-pressed', String(on));
+    return b;
+  }));
+  $('moods').replaceChildren(...MOODS.map(([value, name]) => {
+    const b = button(name, '', () => { chat.mood = value; styled(); });
+    b.setAttribute('aria-pressed', String(chat.mood === value));
+    return b;
+  }));
+  $('mood-note').textContent = MOODS.find((m) => m[0] === chat.mood)[2];
+  $('export').disabled = !chat.leaf; $('wipe').hidden = !chats.size;
+}
+function styled() { renderStyle(); renderControls(); if (chats.has(chat.id)) save(chat); }
+$('btn-style').addEventListener('click', () => showStyle($('style-panel').hidden));
+$('style-done').addEventListener('click', () => { showStyle(false); $('text').focus(); });
+$('system').addEventListener('input', () => { chat.system = $('system').value; styled(); });
+$('export').addEventListener('click', () => {
+  const parts = ['# ' + chat.title];
+  if (chat.system.trim()) parts.push('> ' + chat.system.trim().split('\n').join('\n> '));
+  for (const m of branch(chat)) parts.push('## ' + (m.role === 'user' ? 'You' : m.model || 'Reply'), ...(m.pictures || []).map(() => '*(a picture)*'), ...(m.files || []).map((f) => '**' + f.name + '**\n\n' + fenced(f.text)), m.text || '');
+  saveFile((chat.title.replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'chat') + '.md', parts.join('\n\n') + '\n', 'text/markdown');
+});
+let wipeArmed = 0;
+$('wipe').addEventListener('click', async () => {
+  const calm = () => { $('wipe').textContent = 'Delete all chats'; wipeArmed = 0; };
+  if (Date.now() > wipeArmed) { wipeArmed = Date.now() + 5000; $('wipe').textContent = 'Click again to delete ' + (chats.size === 1 ? 'your chat' : 'all ' + chats.size + ' chats') + ' for good'; setTimeout(() => { if (Date.now() >= wipeArmed) calm(); }, 5100); return; }
+  calm();
+  for (const r of running.values()) r.abort.abort();
+  dismissToast();   // its Undo would bring one back
+  const ids = [...chats.keys()];
+  chats.clear();
+  for (const id of ids) await db.del('chats', id);
+  for (const p of await db.all('pictures')) await db.del('pictures', p.id);
+  openChat(null);
+});
+
+// ---- Models, and the page as a whole. ----------------------------------------------------------
+function needKey() { showKey(true); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); }
+let modelsSeq = 0;
+async function refreshModels() {
+  const mine = ++modelsSeq, r = await get('/v1/models', true);
+  if (mine !== modelsSeq) return;   // a newer one is out, perhaps with another key
+  modelsOk = r.status === 200 && !!r.body && Array.isArray(r.body.data);
+  if (r.status === 401) { needKey(); return; }
+  if (!modelsOk) { setStatus(r.status === 503 ? 'warning' : 'critical', r.status === 0 ? 'Cannot reach the server' : r.status === 503 ? 'The model is still loading' : errorText(r)); return; }
+  showKey(false);
+  setStatus('good', 'Ready');
+  const next = [];
+  for (const m of r.body.data) {
+    const about = { state: m.status && m.status.value, context: m.context_length || 0, pictures: !!(m.architecture && (m.architecture.input_modalities || []).includes('image')) };
+    for (const id of [m.id, ...(Array.isArray(m.aliases) ? m.aliases : [])]) next.push({ id: String(id), ...about });
+  }
+  const before = JSON.stringify(models);
+  models = next;
+  if (before === JSON.stringify(next)) return;
+  const select = $('model'), want = select.value || store.get(MODEL_STORE), ready = next.find((m) => m.state === 'loaded') || next[0];
+  select.replaceChildren(...next.map((m) => { const o = el('option', '', m.id + (m.state && m.state !== 'loaded' ? ' (' + (m.state === 'unloaded' ? 'loads when asked' : m.state) + ')' : '')); o.value = m.id; return o; }));
+  if (next.length) select.value = next.some((m) => m.id === want) ? want : ready.id;
+  renderControls();
+}
+$('model').addEventListener('change', () => { store.set(MODEL_STORE, $('model').value); renderControls(); });
+$('effort').addEventListener('change', () => store.set(EFFORT_STORE, $('effort').value));
+if (['none', 'low', 'high'].includes(store.get(EFFORT_STORE))) $('effort').value = store.get(EFFORT_STORE);
+function onKeyChange() { refreshModels(); }
+function onThemeChange() {}
+function toggleSide(on) { $('side').classList.toggle('open', on); $('btn-side').setAttribute('aria-expanded', String(on)); }
+$('btn-side').addEventListener('click', () => toggleSide(!$('side').classList.contains('open')));
+$('shade').addEventListener('click', () => toggleSide(false));
+$('new').addEventListener('click', () => openChat(null));
+$('find').addEventListener('input', renderList);
+window.addEventListener('beforeunload', () => { for (const id of running.keys()) save(chats.get(id)); });
+
+// Deletes pictures no chat has, left when the page was closed right after deleting one. One from the
+// last minute may belong to a message another tab is just sending.
+async function sweepPictures() {
+  const kept = new Set([...chats.values()].flatMap((c) => Object.values(c.messages).flatMap((m) => m.pictures || [])));
+  for (const id of await db.keys('pictures')) if (!kept.has(id) && parseInt(id.slice(0, 8), 36) < Date.now() - 60000) await db.del('pictures', id);
+}
+
+async function start() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  takeKey(hash);
+  // Out of the address bar before anything is waited for.
+  if (hash.has('key')) history.replaceState(null, '', location.pathname + (hash.get('c') ? '#c=' + encodeURIComponent(hash.get('c')) : ''));
+  refreshModels();
+  setInterval(() => { if (!document.hidden) refreshModels(); }, 10000);
+  try {
+    for (const c of await db.all('chats')) {
+      // A reply the page was closed on keeps what had arrived.
+      for (const m of Object.values(c.messages)) if (m.role === 'assistant' && !m.end && !m.problem) { if (m.text) m.end = 'stopped'; else m.problem = { text: 'The page was closed before this reply was finished.' }; }
+      chats.set(c.id, c);
+    }
+    sweepPictures().catch(() => {});   // tried again next time
+  } catch (e) { toast('This browser could not open your saved chats.'); }
+  openChat(hash.get('c'));
+}
+start();
+</script>
+</body>
+</html>

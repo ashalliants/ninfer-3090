@@ -8,6 +8,8 @@ namespace ninfer::embedded {
 // Generated from dashboard/*.html by cmake/EmbedFile.cmake.
 extern const unsigned char dashboard_html[];
 extern const std::size_t dashboard_html_size;
+extern const unsigned char chat_html[];
+extern const std::size_t chat_html_size;
 extern const unsigned char history_html[];
 extern const std::size_t history_html_size;
 } // namespace ninfer::embedded
@@ -19,8 +21,9 @@ std::span<const DashboardPage> dashboard_pages() noexcept {
         return std::string_view(reinterpret_cast<const char*>(bytes), size);
     };
     namespace html = ninfer::embedded;
-    static const std::array<DashboardPage, 2> pages{
+    static const std::array<DashboardPage, 3> pages{
         {{"/dashboard", text(html::dashboard_html, html::dashboard_html_size)},
+         {"/chat", text(html::chat_html, html::chat_html_size)},
          {"/dashboard/history", text(html::history_html, html::history_html_size)}}};
     return pages;
 }

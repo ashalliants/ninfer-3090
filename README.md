@@ -97,7 +97,7 @@ sudo apt install cuda-libraries-12-8 ffmpeg libcurl4t64 libzstd1
 ```
 
 **3. Connect your tool** to `http://127.0.0.1:8080/v1` and leave the API key blank. That is the OpenAI address; the
-Anthropic Messages API is served too. Open `http://127.0.0.1:8080/dashboard` for live speeds and ready-to-copy client settings.
+Anthropic Messages API is served too. Open `http://127.0.0.1:8080/chat` to talk to the model in your browser, or `/dashboard` for live speeds and ready-to-copy client settings.
 
 The first download is about 19 GB and resumes if it stops. If something else is using the card, the server starts with a
 shorter context and tells you.
@@ -135,7 +135,7 @@ too, with a longer command: [all models](docs/models.md) · [all launcher settin
 
 ## What it does
 
-- **APIs:** OpenAI Chat Completions and Responses, Anthropic Messages, tool calls, JSON Schema and grammars, metrics, a live dashboard and an optional history page.
+- **APIs:** OpenAI Chat Completions and Responses, Anthropic Messages, tool calls, JSON Schema and grammars, metrics, a built-in chat page, a live dashboard and an optional history page.
 - **Speed without changing the model's mind:** drafting guesses ahead, and the model checks every token.
 - **Long sessions:** cached conversations move to system RAM or disk when the card is full, and can survive a restart.
 - **Vision:** images on Qwen3.8-27B, Qwen3.6-35B-A3B and others, at little or no cost in context.

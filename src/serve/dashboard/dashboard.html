@@ -27,6 +27,15 @@
 .tile .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .tile .stat { flex: 0 0 100%; }
 .lanes-panel { margin-bottom: 16px; }
+.stage-box { margin-bottom: 16px; padding-bottom: 10px; overflow: hidden; }
+.stage-words { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 24px; color: var(--text-2); }
+.stage-count { color: var(--text); font-size: 30px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.stage-count small { margin-left: 8px; font-size: 13px; font-weight: 400; letter-spacing: 0; color: var(--text-2); }
+.stage-box canvas { height: 188px; }
+.stage-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; font-size: 12px; color: var(--text-2); }
+.stage-foot i { display: inline-block; width: 7px; height: 7px; margin-right: 6px; } .stage-foot button { margin-left: auto; font-size: 12px; padding: 2px 8px; }
+body.display .stage-box canvas { height: 34vh; } body.display .stage-box a, body.display .stage-foot button { display: none; }
+@media (max-width: 640px) { .stage-box canvas { height: 130px; } .stage-count small { display: block; margin: 0; } }
 .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; margin-bottom: 16px; background: var(--border); border: 1px solid var(--border); border-radius: 3px; }
 @media (max-width: 760px) { .charts { grid-template-columns: 1fr; } }
 .charts .panel { border: 0; border-radius: 0; }
@@ -205,22 +214,33 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 <body>
 <header>
   <h1>NInfer <button type="button" class="model-btn" id="model" aria-controls="setup" aria-expanded="true" title="Show models and client setup"></button></h1>
-  <nav class="pages" aria-label="Pages"><a href="/dashboard" aria-current="page">Live</a><a href="/dashboard/history">History</a></nav>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard" aria-current="page">Live</a><a href="/chat">Chat</a><a href="/dashboard/history">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Starting</span></div>
   <div class="tools" role="group" aria-label="Page options">
-    <button type="button" id="btn-theme" title="Switch between automatic, light and dark colours (t)">Theme: auto</button>
+    <select id="btn-theme" aria-label="Theme" title="Colours (t)">
+      <option value="auto">Theme: auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="terminal">Terminal</option><option value="synthwave">Synthwave</option>
+    </select>
     <button type="button" id="btn-density" title="Smaller type and spacing (d)" aria-pressed="false">Dense</button>
     <button type="button" id="btn-display" title="Big numbers for a spare monitor (f)">Display mode</button>
     <button type="button" id="btn-alerts" title="Get a desktop notification when something needs attention while this tab is in the background" aria-pressed="false">Alerts: off</button>
   </div>
-  <div class="key" id="keybox">
+  <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
-    <button id="forget-key" type="button">Forget</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
   </div>
 </header>
 
 <section class="attention" id="attention" hidden aria-live="polite"></section>
+
+<section class="panel stage-box" aria-label="What the server is doing now">
+  <div class="stage-words">
+    <div class="stage-count"><span id="stage-total">-</span><small>tokens written since the server started</small></div>
+    <div><span id="stage-say" role="status"></span> <a class="linklike" href="/chat">Open Chat</a></div>
+  </div>
+  <canvas id="stage" role="img" aria-label="Prompts going into the graphics card and replies coming out, one lane each"></canvas><div class="tip" id="stage-tip"></div>
+  <div class="stage-foot"><span><i style="background: var(--bar-read)"></i>50 tokens read</span><span><i style="background: var(--bar-write)"></i>1 token written</span><span id="stage-best" hidden></span><button type="button" id="stage-motion">Pause animation</button></div>
+</section>
 
 <section class="tiles" aria-label="Current values">
   <div class="tile"><div class="label">Decode</div><div class="value" id="t-decode">-</div><div class="sub">tokens/s</div><canvas class="spark" id="sp-decode" aria-hidden="true"></canvas><div class="stat" id="st-decode"></div></div>
@@ -281,7 +301,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 
 <section class="panel lanes-panel">
   <h2>Lanes</h2>
-  <div class="idle-hint" id="idle-hint" hidden>Waiting for the first request. Copy a snippet from <button type="button" class="linklike" id="open-setup">Models &amp; client setup</button>, or send a test message from there to see this page light up.</div>
+  <div class="idle-hint" id="idle-hint" hidden>Waiting for the first request. Copy a snippet from <button type="button" class="linklike" id="open-setup">Models &amp; client setup</button>, or <a class="linklike" href="/chat">say hello in Chat</a>, and watch this page light up.</div>
   <div class="wide">
     <table class="lanes-table">
       <thead><tr>
@@ -667,6 +687,13 @@ function onMetrics(text, now) {
   gpu = { temp: temp === undefined ? null : temp, vramUsed: used === undefined ? null : used, vramTotal: total || null };
   level('t-temp', gpu.temp === null ? '' : levelOf(gpu.temp, 80, 85));
   level('t-vram', gpu.vramTotal && gpu.vramUsed !== null ? levelOf(gpu.vramUsed / gpu.vramTotal, 0.9, 0.95) : '');
+}
+
+// Tokens the model has written since the server started, or null where the server does not say.
+function written() {
+  if (!previous) return null;
+  const n = previous.m.get('ninfer_generation_tokens_total') ?? previous.m.get('ninfer_decode_tokens_total');
+  return n === undefined ? null : n;
 }
 
 function onLoad(load) {
@@ -1164,6 +1191,7 @@ function pinBaseline() {
 }
 
 // Briefly show a message on a button, then put its own text back.
+/*@include stage.js*/
 // ---- Copy status and download history ------------------------------------------------------
 function statusText() {
   const line = (name, field, fmt, activeOnly) => {
@@ -1198,14 +1226,7 @@ function downloadHistory() {
     rows.push([new Date(s.t).toISOString(), cellv(s.decode), cellv(s.prefill), cellv(s.accept), cellv(s.power), cellv(s.temp)].join(','));
   }
   if (rows.length === 1) { flashButton($('download-csv'), 'No history yet'); return; }
-  const url = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'ninfer-history-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  saveFile('ninfer-history-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv', rows.join('\n') + '\n', 'text/csv');
 }
 
 // ---- Tab title, tab icon and desktop alerts ------------------------------------------------
@@ -1719,7 +1740,7 @@ function renderConnect() {
     : alias ? 'Uses the model name ' + alias + ', which the server turns into ' + extraText + ' for clients that cannot send it. '
     : NO_EXTRA_FIELDS[kind] + ' cannot add ' + extraText + ' to its requests, so it gets the model without that choice. Use the curl, Python, Continue or JSON snippet for it. ';
   show('connect-hint', extraHint + (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
-    ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
+    ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget key removes it.'
     : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.'));
 }
 
@@ -1787,7 +1808,7 @@ async function tick() {
     samples = samples.filter((s) => s.t >= now - HISTORY_S * 1000);
     const results = [metrics, load, slots];
     const failed = results.find((r) => r.status !== 200);
-    $('keybox').classList.toggle('needed', results.some((r) => r.status === 401));
+    showKey(results.some((r) => r.status === 401));
     let live = false;
     if (results.some((r) => r.status === 0)) {
       setStatus('critical', 'Cannot reach the server');
@@ -1826,6 +1847,7 @@ async function tick() {
     // Tag this sample with the requests running at the time, for the chart tooltips.
     const lastSample = samples[samples.length - 1];
     if (lastSample && !torn && slots.status === 200) lastSample.reqs = busyLanes().map((l) => l.request_id);
+    if (!torn) stageUpdate(!live ? null : { slots: lastSlots, total: written(), power: lastSample.power, temp: gpu.temp, decode: lastSample.decode, model: metricsModel, now });
     const issues = renderSummary();
     let kind = 'offline';
     if (live) {
@@ -1866,10 +1888,10 @@ function start() {
 
 document.addEventListener('visibilitychange', () => {
   schedule();
-  if (document.hidden) saveHistory(); else tick();
+  if (document.hidden) saveHistory(); else { tick(); stageWake(); }
 });
 window.addEventListener('pagehide', saveHistory);
-window.addEventListener('resize', drawAll);
+window.addEventListener('resize', () => { drawAll(); stageWake(); });
 for (const chart of charts) {
   const canvas = $(chart.id);
   canvas.addEventListener('mousemove', (e) => { chart.hoverX = e.offsetX; draw(chart); });
@@ -1878,7 +1900,7 @@ for (const chart of charts) {
 
 // ---- Wiring --------------------------------------------------------------------------------
 function onKeyChange() { renderConnect(); tick(); }
-function onThemeChange() { drawAll(); }
+function onThemeChange() { stageColours(); drawAll(); }
 
 function setRange(seconds) {
   windowS = seconds;

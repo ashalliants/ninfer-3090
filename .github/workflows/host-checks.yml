@@ -62,6 +62,8 @@ jobs:
         run: node tests/dashboard.behavior.test.mjs
       - name: Run tests/history.behavior.test.mjs
         run: node tests/history.behavior.test.mjs
+      - name: Run tests/chat.behavior.test.mjs
+        run: node tests/chat.behavior.test.mjs
 
   linux-scripts:
     name: Linux launcher and downloader guard

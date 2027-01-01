@@ -30,7 +30,26 @@
   --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
   --bar-write: #1899a6; --bar-read: #9a7bf0;
 }
+/* Two for fun, both dark. */
+:root[data-theme="terminal"] {
+  color-scheme: dark;
+  --bg: #050a06; --surface: #0a120b; --border: #1d3a22; --raised: #11200f;
+  --text: #c9f7cf; --text-2: #8fc79a; --muted: #6a9a73;
+  --grid: #142618; --series: #39ff6a; --series-fill: rgba(57, 255, 106, 0.13); --track: #1d3a22; --accent: #39ff6a;
+  --good: #39ff6a; --warning: #ffd24a; --critical: #ff7a66; --prefill: #b3a1ff; --bar-write: #1fa04c; --bar-read: #8d78e0;
+}
+:root[data-theme="terminal"] body { font-family: var(--mono); font-size: 13px;
+  background-image: repeating-linear-gradient(0deg, rgba(57, 255, 106, 0.035) 0 1px, transparent 1px 3px); background-attachment: fixed; }
+:root[data-theme="synthwave"] {
+  color-scheme: dark;
+  --bg: #120824; --surface: #1b0f33; --border: #412a6b; --raised: #2a1a4a;
+  --text: #f7ecff; --text-2: #c9b3e6; --muted: #9a83bd;
+  --grid: #2c1c4e; --series: #ff71ce; --series-fill: rgba(255, 113, 206, 0.16); --track: #412a6b; --accent: #ff71ce;
+  --good: #3df5c4; --warning: #ffc857; --critical: #ff6b81; --prefill: #7ab2ff; --bar-write: #e0529c; --bar-read: #4a8df0;
+}
+:root[data-theme="synthwave"] body { background-image: linear-gradient(180deg, #120824 0%, #1d0b3a 55%, #3a1049 82%, #6b1d52 100%); background-attachment: fixed; }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0; padding: 16px 20px 32px; background: var(--bg); color: var(--text);
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -61,6 +80,7 @@ button:hover { border-color: var(--muted); }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 640px) { .key { margin-left: 0; width: 100%; } .key input { flex: 1; width: auto; min-width: 0; } }
 .key.needed input { border-color: var(--critical); }
+.key:not(.needed) input, .key:not(.needed) #use-key { display: none; } .key:not(.needed) { width: auto; }
 .panel { padding: 14px; position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -93,9 +113,9 @@ button[aria-pressed="true"] { background: var(--accent); color: var(--bg); borde
 select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 4px 8px; }
 /* Header tools: theme, density, display mode, alerts. */
 .tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.tools button { font-size: 12px; padding: 3px 8px; }
+.tools button, .tools select { font-size: 12px; padding: 3px 8px; }
 .key { margin-left: 0; }
-@media (max-width: 640px) { .tools { margin-left: 0; width: 100%; } }
+@media (max-width: 640px) { .tools { margin-left: 0; width: auto; } }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 button.primary:disabled { opacity: 0.6; cursor: default; }
 /* The pages, in the header. */
@@ -105,3 +125,12 @@ button.primary:disabled { opacity: 0.6; cursor: default; }
 .pages a[aria-current] { color: var(--text); font-weight: 600; background: var(--raised); box-shadow: inset 0 -2px 0 var(--accent); }
 .pages a:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 body.display .pages { display: none; }
+.toast { position: fixed; z-index: 60; left: 50%; bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 14px; max-width: calc(100vw - 32px);
+  padding: 10px 14px; background: var(--text); color: var(--bg); border-radius: 6px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); animation: toast 0.2s ease-out; }
+.toast button { background: none; border: 0; padding: 0; color: inherit; font-weight: 700; text-decoration: underline; }
+@keyframes toast { from { opacity: 0; transform: translate(-50%, 12px); } }
+/* Going from one page to another fades instead of flashing. */
+@view-transition { navigation: auto; }
+/* "Pause animations" on the live page holds on every page, and so does the system's own setting. */
+.still *, .still *::before, .still *::after { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } *, *::before, *::after { animation: none !important; transition: none !important; } }

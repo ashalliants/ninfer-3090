@@ -78,6 +78,8 @@ h2.big { font-size: 15px; text-transform: none; letter-spacing: -0.01em; color: 
 .cal .lbl { font-size: 10px; color: var(--text-2); line-height: 12px; white-space: nowrap; }
 .sq { width: 12px; height: 12px; border-radius: 2px; background: var(--heat-0); border: 0; padding: 0; display: block; }
 button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
+.grow { animation: grow 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) backwards; transform-box: fill-box; transform-origin: bottom; } @keyframes grow { from { transform: scaleY(0); } }
+.draw { stroke-dasharray: 1; animation: draw 0.8s ease-out; } @keyframes draw { from { stroke-dashoffset: 1; } }
 .week { display: grid; grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 3px; }
 .week .sq { width: auto; height: 18px; }
 .week .lbl { font-size: 11px; color: var(--text-2); line-height: 18px; }
@@ -86,6 +88,8 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 :root { --heat-0: #e9ebee; --heat-1: #b5dfe3; --heat-2: #74c2ca; --heat-3: #2d9ba7; --heat-4: #0a6670; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; } }
 :root[data-theme="dark"] { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; }
+:root[data-theme="terminal"] { --heat-0: #142016; --heat-1: #14451f; --heat-2: #1c7332; --heat-3: #27a84a; --heat-4: #7dffa0; }
+:root[data-theme="synthwave"] { --heat-0: #2a1a4a; --heat-1: #5c2266; --heat-2: #96337f; --heat-3: #d84c98; --heat-4: #ffa3dc; }
 
 .req { cursor: pointer; } .req:hover td, .req[aria-expanded="true"] td { background: var(--raised); }
 .req:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -104,7 +108,6 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 .card h2 { font-size: 20px; text-transform: none; letter-spacing: -0.01em; color: var(--text); margin-bottom: 8px; }
 .card p { margin: 0 0 14px; color: var(--text-2); } .card .snippet-row { display: flex; gap: 8px; align-items: flex-start; }
 .card pre { flex: 1; min-width: 0; margin: 0 0 14px; padding: 10px 12px; background: var(--raised); border-radius: 2px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-[hidden] { display: none !important; }
 @media (min-width: 761px) { .show-s { display: none; } }
 @media (max-width: 1000px) { .figures { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 760px) {
@@ -118,13 +121,15 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 <body>
 <header>
   <h1>NInfer</h1>
-  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/dashboard/history" aria-current="page">History</a></nav>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/chat">Chat</a><a href="/dashboard/history" aria-current="page">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
-  <div class="tools"><button type="button" id="btn-theme" title="Switch between automatic, light and dark colours">Theme: auto</button></div>
+  <div class="tools"><select id="btn-theme" aria-label="Theme" title="Colours">
+      <option value="auto">Theme: auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="terminal">Terminal</option><option value="synthwave">Synthwave</option>
+    </select></div>
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
-    <button id="forget-key" type="button">Forget</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
   </div>
 </header>
 
@@ -139,7 +144,7 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 <section class="panel card" id="none" hidden>
   <h2>History is on, and empty so far</h2>
   <p>Send the server a message and it shows up here within a few seconds. Everything from then on is kept, restarts included.</p>
-  <p><a class="linklike" href="/dashboard">Connect a client or send a test message</a></p>
+  <p><a class="linklike" href="/chat">Say hello in Chat</a>, or <a class="linklike" href="/dashboard">connect another app</a></p>
 </section>
 
 <main class="page" id="page" hidden>
@@ -295,7 +300,7 @@ async function timeline(p) {
 function showOnly(id) { for (const x of ['off', 'none', 'page']) $(x).hidden = x !== id; }
 function showProblem(r) {
   if (r.status === 404 && r.body && r.body.error && r.body.error.code === 'history_disabled') { setStatus('', 'History is off'); showOnly('off'); return; }
-  if (r.status === 401) { $('keybox').hidden = false; $('keybox').classList.add('needed'); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); return; }
+  if (r.status === 401) { showKey(true); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); return; }
   setStatus(r.status === 503 ? 'warning' : 'critical', r.status === 0 ? 'Cannot reach the server' : errorText(r));
 }
 
@@ -308,7 +313,7 @@ async function refresh(quiet) {
     if (s.status !== 200) throw s;
     if (mine !== seq) return;
     summary = s.body;
-    $('keybox').hidden = true;
+    showKey(false);
     setStatus('good', 'Recording');
     if (!summary.since_ms) { showOnly('none'); return; }
     const now = Date.now(), p = period(now);
@@ -357,12 +362,6 @@ function when(ms) {
 }
 
 // ---- The floating tooltip ---------------------------------------------------------------------
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
 // `lines`: [value, name, colour or nothing].
 function tip(x, y, head, lines) {
   const f = $('float');
@@ -484,7 +483,7 @@ function axisText(t, i, rows, bucket) {
   return (bucket < 60e3 ? clockS : clock)(t);
 }
 
-let hover = -1;
+let hover = -1, drawnFor = '';
 function renderChart() {
   const svg = $('chart'), f = FIGURES[figure], rows = view.rows, n = rows.length, bucket = view.bucket;
   const W = svg.clientWidth, H = svg.clientHeight;
@@ -494,6 +493,9 @@ function renderChart() {
     const k = el('span'), box = el('i'); box.style.background = 'var(' + color + ')'; k.append(box, name); return k;
   }));
   if (!W || !n) return;
+  // The chart builds itself when it shows something else, not each time it is brought up to date.
+  const showing = [figure, rangeId, model, view.p.from === undefined || !zooms.length ? '' : view.p.from].join(), fresh = showing !== drawnFor;
+  drawnFor = showing;
   const value = (r) => (f.rate ? f.rate(r) : f.parts.reduce((a, p) => a + (r[p[1]] || 0), 0));
   const peak = Math.max(0, ...rows.map((r) => value(r) || 0)), top = niceTop(peak);
   const left = 46, right = 6, head = 10, foot = 22, pw = W - left - right, ph = H - head - foot;
@@ -514,7 +516,8 @@ function renderChart() {
   if (f.parts) {
     const w = Math.min(24, Math.max(1, band - 2));
     rows.forEach((r, i) => {
-      const g = mark('g', {}, 'col');
+      const g = mark('g', {}, fresh ? 'col grow' : 'col');
+      if (fresh) g.style.animationDelay = Math.round(260 * i / n) + 'ms';
       let base = 0;
       const live = f.parts.filter((p) => r[p[1]] > 0);
       live.forEach((p, k) => {
@@ -530,7 +533,7 @@ function renderChart() {
   } else {
     let d = '';
     rows.forEach((r, i) => { const v = value(r); if (v !== null) d += (i && value(rows[i - 1]) !== null ? 'L' : 'M') + mid(i) + ' ' + y(v); });
-    const line = mark('path', { d: d || 'M0 0', fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+    const line = mark('path', { d: d || 'M0 0', fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', ...(fresh ? { pathLength: 1 } : {}) }, fresh ? 'draw' : '');
     line.style.stroke = 'var(' + f.color + ')'; out.push(line);
     // A dot where a reading stands alone, and a ring of them when there are few enough to read.
     rows.forEach((r, i) => {
@@ -799,9 +802,7 @@ $('csv').addEventListener('click', async () => {
     if (r.body.requests.length < 500) break;
   }
   $('csv').disabled = false;
-  const url = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' })), a = el('a');
-  a.href = url; a.download = 'ninfer-requests.csv'; document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  saveFile('ninfer-requests.csv', lines.join('\n') + '\n', 'text/csv');
   $('kept-note').textContent = lines.length > most ? 'Only the newest ' + nf0.format(most) + ' requests were downloaded.' : '';
 });
 

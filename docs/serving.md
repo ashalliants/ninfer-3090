@@ -467,6 +467,7 @@ about 0.5 s of encoding before the first token ([measurements](performance/measu
 | `GET /slots` | each execution lane's state and progress, in llama.cpp's array shape (see [Slots](#slots)) |
 | `GET /metrics` | Prometheus counters, gauges and latency histograms, plus llama.cpp-compatible series (see [Metrics](#metrics)) |
 | `GET /dashboard` | a live dashboard page for a browser, drawn from `/metrics`, `/v1/load`, `/slots` and `/v1/models`, with copyable model names and client settings (see [Dashboard](#dashboard)) |
+| `GET /chat` | a browser page to chat with the served models (see [Chat page](#chat-page)) |
 | `GET /dashboard/history` | a browser page over the saved history (see [History](#history)) |
 | `GET /v1/history`, `/v1/history/timeline`, `/v1/history/requests`, `POST /v1/history/clear` | the saved history as JSON (see [History](#history)); 404 `history_disabled` without `--history` |
 | `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`/`context_window`/`context_length`) and input modalities (see [Model discovery](#model-discovery)) |
@@ -811,11 +812,21 @@ the counters, and the counters advance at prefill steps and decode rounds, so a 
 or low next to its neighbours. An hour of samples at the one-second rate is about 3,600 points per
 chart.
 
+**The stage** at the top shows what the server is doing: a small graphics card that prompts fly into and replies fly out
+of, one rail per lane, at the speed each lane really ran over the last second. Point at a rail for its request and click it
+for the details. It counts every token written since the server started, keeps the best speed this browser has seen
+(a five-second average) and says so when it is beaten. The animation is drawn by the browser, usually on the same GPU as the model, so it
+runs at 30 frames a second only while something moves, and not at all in a background tab. While a model writes, watching it costs about 1% of
+the speed (27B on an RTX 3090 that also draws the screen). **Pause animation** stops it for good, here and on the other pages,
+and a system set to reduced motion gets a still picture.
+
+**Themes.** Light, dark or whatever the system uses, plus Terminal and Synthwave for fun. The choice holds for all three pages.
+
 **The key.** The page itself is served without `--api-key`, since it holds no data, but everything
 it polls needs the key. If the server has one, the page says so: type the key into the field at the
 top and press Enter or **Use key**. The page sends it as `Authorization: Bearer` on its own
 requests and saves it in the browser's local storage for that address (host and port), so it is still there after
-a reload, closing the tab or coming back weeks later; **Forget** clears it. Anyone using the same browser profile can read it from there. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...`;
+a reload, closing the tab or coming back weeks later; **Forget key** clears it. Anyone using the same browser profile can read it from there. `scripts/run.sh` and `scripts/run.bat` print a ready-to-open link ending in `#key=...`;
 the part after `#` is never sent to the server, and the page saves the key and removes it from the address bar
 right away. The status endpoints still need the key. On a server without a key the
 [Host check](#host-and-origin-checks) applies to the page like every route, so open it by a name
@@ -826,6 +837,31 @@ The page is served with a `Content-Security-Policy` that lets it run only its ow
 style and connect only to its own origin, forbids framing it, and with
 `X-Content-Type-Options: nosniff`. Under the [router](#several-models-router) the router serves the
 page itself, and what it polls answers for the model that last served.
+
+### Chat page
+
+Open `http://127.0.0.1:8080/chat`, or **Chat** at the top of the dashboard, to talk to the model without
+installing anything.
+
+- Replies appear as they are written, with their thinking folded away, tables, formulas and code with copy and save
+  buttons. While a long message is being read, the page shows how far the model has got.
+- Add pictures (when the server runs with `--vision`) and text files by button, paste or drag and drop.
+  Other files, such as PDF, are refused with a hint.
+- **Try again** and **Edit** keep the earlier version: the arrows under a message switch between them.
+- Choose the model, how long it thinks and, under **Style**, standing instructions for the chat.
+  Under the router the list includes every model and alias, and asking one that is not loaded loads it.
+
+**Where chats are kept.** Only in that browser, in its IndexedDB for this address: the server stores none of them, and
+another browser or device does not see them. Clearing the browser's site data deletes them; **Style > Save this chat
+as a file** writes one as Markdown. The server still sees each request, as from any client.
+
+While a reply is on its way, a small chip shows whether the model is waiting, reading, thinking or writing, with its
+latest thought or its speed beside it. New words are let out evenly, about a third of a second behind the server. Watching it
+costs about 0.6% of the speed (same card and model). All of this stops with **Pause animation** on the live page, or with the system's own "reduce motion" setting.
+
+The page is an ordinary client of `/v1/chat/completions` and needs the same API key as the
+[dashboard](#dashboard). What a model writes is shown as text and never run as markup, and pictures a reply links to
+are not fetched.
 
 ### History
 

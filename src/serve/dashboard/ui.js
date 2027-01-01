@@ -65,6 +65,33 @@ function cell(row, text, cls) {
   return td;
 }
 
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+// Gives the user `text` as a file.
+function saveFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type })), a = el('a');
+  a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// A short message at the bottom of the page, with one optional button ("Undo"). A newer one
+// replaces it.
+let toastNode = null;
+function dismissToast() { if (toastNode) toastNode.remove(); }
+function toast(text, action, run) {
+  dismissToast();
+  const box = toastNode = el('div', 'toast');
+  box.setAttribute('role', 'status');
+  box.append(el('span', '', text));
+  if (action) { const b = el('button', '', action); b.type = 'button'; b.addEventListener('click', () => { box.remove(); run(); }); box.append(b); }
+  document.body.append(box);
+  setTimeout(() => box.remove(), action ? 8000 : 5000);
+}
+
 function flashButton(button, text, ok) {
   const before = button.dataset.label || button.textContent;
   button.dataset.label = before;
@@ -74,14 +101,14 @@ function flashButton(button, text, ok) {
   button.flash = setTimeout(() => { button.textContent = button.dataset.label; button.classList.remove('done'); }, 1400);
 }
 
-const THEMES = ['auto', 'light', 'dark'];
+const THEMES = ['auto', 'light', 'dark', 'terminal', 'synthwave'];
 let theme = THEMES.includes(store.get(THEME_STORE)) ? store.get(THEME_STORE) : 'auto';
 function applyTheme() {
   if (theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
-  $('btn-theme').textContent = 'Theme: ' + theme;
+  $('btn-theme').value = theme;
 }
-function cycleTheme() {
-  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+function setTheme(name) {
+  theme = THEMES.includes(name) ? name : 'auto';
   store.set(THEME_STORE, theme);
   applyTheme();
   onThemeChange();
@@ -113,6 +140,24 @@ $('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') useKey(); }
 $('forget-key').addEventListener('click', () => { $('key').value = ''; useKey(); });
 if (apiKey) $('key').placeholder = 'Key saved in this browser';
 
+// The field shows when the server wants a key. With one saved only its Forget button does, and
+// without either nothing.
+function showKey(wanted) {
+  $('keybox').hidden = !wanted && !apiKey;
+  $('keybox').classList.toggle('needed', wanted);
+}
+
+// ---- Movement. ---------------------------------------------------------------------------------
+// One switch for every page, on the live one; the system's own setting wins.
+const MOTION_STORE = 'ninfer-dashboard-motion';
+const calm = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+const moving = () => store.get(MOTION_STORE) !== 'off' && !calm();
+function setMotion(on) {
+  store.set(MOTION_STORE, on ? 'on' : 'off');
+  document.documentElement.classList.toggle('still', !on);
+}
+if (store.get(MOTION_STORE) === 'off') document.documentElement.classList.add('still');
+
 // The launch scripts print a link ending in #key=...: the part after # stays in the browser and is
 // never sent to the server. Saves that key in this browser; the page then drops it from the address.
 function takeKey(params) {
@@ -122,5 +167,6 @@ function takeKey(params) {
   $('key').placeholder = 'Key saved in this browser';
 }
 
-$('btn-theme').addEventListener('click', cycleTheme);
+const cycleTheme = () => setTheme(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]);
+$('btn-theme').addEventListener('change', () => setTheme($('btn-theme').value));
 applyTheme();
