@@ -171,8 +171,14 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes) noexcep
 // MiniCPM5's k=8192 down projection: bands borrowed from the k=6144 table; unmeasured for this
 // shape, revisit with q5_linear_add_schedule_bench.
 constexpr std::array<RouteSpec, 6> kK8192Routes{{
-    {{1, 2}, Q5LinearAddScheduleId::Split2ExactResidual},
-    {{3, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    // On sm_70 the two narrow kernels stream any shape. Elsewhere they are built for the 5120-row
+    // shapes only, so narrow steps take the wide tile (correct, not timed).
+    {{1, 2},
+     kVoltaBuild ? Q5LinearAddScheduleId::Split2ExactResidual
+                 : Q5LinearAddScheduleId::MmaResidualR64C32S3},
+    {{3, 32},
+     kVoltaBuild ? Q5LinearAddScheduleId::SmallTMmaResidual
+                 : Q5LinearAddScheduleId::MmaResidualR64C32S3},
     {{33, 103}, Q5LinearAddScheduleId::MmaResidualR64C32S3},
     {{104, 127}, Q5LinearAddScheduleId::MmaResidualR64C64},
     {{128, 512}, Q5LinearAddScheduleId::MmaResidualR64C128},
@@ -193,9 +199,11 @@ static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes
 //   k=17408  passes      202    214    267    340    404    481    537    539
 //            best wide   435    432    441    623    635    786    769    674
 //
-// k=8192 sits between the two and was not measured. sm_70 emulates mma.sync and keeps the tables.
-constexpr bool small_t_passes_win(std::int32_t cols) noexcept {
-    return !kVoltaBuild && cols > kSmallTMaxColumns && cols <= 128;
+// The small-T tile exists only for these two shapes, so 2048x8192 keeps its table. So does sm_70,
+// which emulates mma.sync.
+constexpr bool small_t_passes_win(const Q5LinearAddProblem& problem) noexcept {
+    const bool has_tile = problem.rows == 5120 && (problem.k == 6144 || problem.k == 17408);
+    return !kVoltaBuild && has_tile && problem.cols > kSmallTMaxColumns && problem.cols <= 128;
 }
 
 bool supported_shape(const Q5LinearAddProblem& problem) noexcept {
@@ -298,9 +306,7 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem) {
         throw std::invalid_argument("q5 linear_add: exact problem or column count is not admitted");
     }
 
-    if (small_t_passes_win(problem.cols)) {
-        return {Q5LinearAddScheduleId::SmallTMmaResidualPasses, 0};
-    }
+    if (small_t_passes_win(problem)) { return {Q5LinearAddScheduleId::SmallTMmaResidualPasses, 0}; }
     const auto resolve_from = [&](const auto& routes) -> Q5LinearAddPlan {
         for (const RouteSpec& route : routes) {
             if (route.cols.contains(problem.cols)) { return {route.schedule, 0}; }
