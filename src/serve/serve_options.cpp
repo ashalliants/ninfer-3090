@@ -2255,9 +2255,6 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.profile_notice = std::move(notice);
     options.tuned_settings = std::move(tuned);
     options.unused_preferences = std::move(unused);
-    if (!options.history_path.empty() && options.history_path == options.request_log_jsonl) {
-        throw std::invalid_argument("--history and --request-log-jsonl must be different files");
-    }
     if (!options.admin_key.empty() && options.admin_key == options.api_key) {
         throw std::invalid_argument("--admin-key must differ from --api-key: every client holds "
                                     "the API key");

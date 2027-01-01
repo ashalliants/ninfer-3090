@@ -878,7 +878,9 @@ the chart to zoom into it. **Download requests** saves the listed period as CSV,
   oldest individual requests are dropped first; the totals stay. Totals are kept every 10 seconds for 3 days,
   every 5 minutes for 90 days and every 30 minutes after that, which takes about 2 MiB a year. SQLite's write-ahead file
   beside it (`-wal`) can add a few MiB.
-- **Energy counts only time spent serving**, so a game on the same card is not added to it.
+- **Energy is the whole card's**, counted only while a request runs (to about a second). Time between requests is left out, but a game
+  running at the same moment is included, because the card reports one figure for everything. When two models of a
+  router work at once it is counted once, under either of them.
 - Under the router all models share the one file.
 - If the file cannot be written later on (a full disk, say), the server logs it and keeps serving.
 
@@ -1406,8 +1408,8 @@ model (`api-key`, `admin-key`, `allowed-host`, `host`, `port`, `model-id`) and t
 at startup. A model id may not contain `/`, `?`, `#`, `%` or `\`. With
 `--context-store DIR` each model keeps its store in `DIR/<model id>` (and under `<prefix><model id>/`
 in S3; characters other than letters, digits, `-` and `_` are written as `%XX`). `--request-log-jsonl`
-may not name any model's artifact, n-gram volume or expert state, whether it comes from the command
-line or a model's own section; models that name the same file append to one shared log, one record
+and `--history` may not name each other or any model's artifact, n-gram volume or expert state, whether
+they come from the command line or a model's own section; models that name the same file append to one shared log, one record
 at a time. The router accepts a request body up to the largest `--max-request-mib` of any model, and
 that model's own server then applies its limit.
 `--ngram-volume`, `--expert-state` and `--default-expert-state` may not give the same file to two

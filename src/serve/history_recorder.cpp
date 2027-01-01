@@ -47,10 +47,10 @@ HistoryRequest describe(const Context& context, const std::string& model) {
 
 } // namespace
 
-HistoryRecorder::HistoryRecorder(std::shared_ptr<HistoryStore> store, std::string model,
+HistoryRecorder::HistoryRecorder(std::shared_ptr<HistoryStore> store, std::string model, int device,
                                  Stats stats, Gpu gpu)
-    : store_(std::move(store)), model_(std::move(model)), stats_(std::move(stats)),
-      gpu_(std::move(gpu)), last_(stats_()), last_energy_(gpu_().energy_joules),
+    : store_(std::move(store)), model_(std::move(model)), device_(device), stats_(std::move(stats)),
+      gpu_(std::move(gpu)), last_(stats_()), metered_(last_), last_energy_(gpu_().energy_joules),
       last_time_(std::chrono::steady_clock::now()) {}
 
 HistoryRecorder::~HistoryRecorder() { stop(); }
@@ -97,7 +97,16 @@ void HistoryRecorder::rejected(const RequestRejectionLogContext& context) {
 void HistoryRecorder::start(std::chrono::milliseconds interval) {
     thread_ = std::thread([this, interval] {
         std::unique_lock lock(mutex_);
-        while (!changed_.wait_for(lock, interval, [this] { return stopping_; })) { sample(); }
+        // Energy is read every second: the closer the reading, the less of what the card did before
+        // and after a request is counted with it.
+        const auto step = std::min<std::chrono::milliseconds>(interval, std::chrono::seconds(1));
+        while (!changed_.wait_for(lock, step, [this] { return stopping_; })) {
+            if (std::chrono::steady_clock::now() - last_time_ >= interval) {
+                sample();
+            } else {
+                meter(stats_(), gpu_());
+            }
+        }
         sample();
     });
 }
@@ -112,10 +121,23 @@ void HistoryRecorder::stop() {
     thread_.join();
 }
 
+void HistoryRecorder::meter(const ninfer::RuntimeStats& now, const ninfer::GpuSample& gpu) {
+    const bool worked = now.running_requests != 0 || metered_.running_requests != 0 ||
+                        now.computed_prefill_tokens != metered_.computed_prefill_tokens ||
+                        now.generated_tokens != metered_.generated_tokens;
+    if (worked && gpu.energy_joules && last_energy_) {
+        energy_ = energy_.value_or(0.0) +
+                  store_->claim_energy(device_, *last_energy_, *gpu.energy_joules);
+    }
+    metered_     = now;
+    last_energy_ = gpu.energy_joules;
+}
+
 void HistoryRecorder::sample() {
     const ninfer::RuntimeStats now = stats_();
     const ninfer::GpuSample gpu    = gpu_();
     const auto time                = std::chrono::steady_clock::now();
+    meter(now, gpu);
 
     HistorySample out;
     out.at_ms           = unix_ms();
@@ -131,16 +153,14 @@ void HistoryRecorder::sample() {
         increase(now.speculative_accepted_tokens, last_.speculative_accepted_tokens);
     out.rounds     = increase(now.decode_rounds, last_.decode_rounds);
     out.row_rounds = increase(now.decode_row_rounds, last_.decode_row_rounds);
-    if (gpu.energy_joules && last_energy_) {
-        out.energy_joules = increase(*gpu.energy_joules, *last_energy_);
-    }
+    out.energy_joules = energy_;
     if (gpu.temperature_celsius) { out.temperature_celsius = *gpu.temperature_celsius; }
     out.memory_used_bytes = gpu.memory_used_bytes;
     last_                 = now;
-    last_energy_          = gpu.energy_joules;
     last_time_            = time;
-    // Idle time is left out: the card may be running a game, and its power is not this model's.
+    // Idle time is left out, and energy taken without any count moving waits for the next sample.
     if (out.prefill_tokens != 0 || out.output_tokens != 0 || out.decode_seconds > 0.0) {
+        energy_.reset();
         store_->add(std::move(out));
     }
 }

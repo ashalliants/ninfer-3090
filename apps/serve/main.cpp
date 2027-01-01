@@ -350,6 +350,8 @@ int main(int argc, char** argv) {
     }
 
     try {
+        ninfer::serve::check_model_state_paths(
+            {ninfer::serve::ModelDefinition{.id = "the served model", .options = options}});
         ninfer::serve::HttpServer server(options, logger, nullptr, nullptr,
                                          ninfer::serve::open_history(options, logger));
         if (!server.bind()) {

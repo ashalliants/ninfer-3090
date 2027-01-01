@@ -366,6 +366,17 @@ void shared_state_files_are_refused() {
     expect(refused({a, b}), "a later model's own request log may not land on another model's artifact");
     b.options.request_log_jsonl = "/m/b-requests.jsonl";
     expect(!refused({a, b}), "each model may have a request log of its own");
+    a.options.history_path = b.options.history_path = "/m/history.db";
+    expect(!refused({a, b}), "models share one history");
+    b.options.request_log_jsonl = "/m/x/../history.db";
+    expect(refused({a, b}), "a model's request log may not be the history under another spelling");
+    b.options.request_log_jsonl = "/m/history.db-wal";
+    expect(refused({b}), "nor one of SQLite's own files beside it");
+    b.options.request_log_jsonl = "/m/b-requests.jsonl";
+    b.options.history_path      = "/m/./b.ninfer";
+    expect(refused({b}), "the history may not land on a single model's artifact");
+    a.options.history_path.clear();
+    b.options.history_path.clear();
     // Same artifact basename in two folders, one shared NVMe directory: one scratch file.
     auto c = with_artifact("c", "/m/one/model.ninfer");
     auto d = with_artifact("d", "/m/two/model.ninfer");

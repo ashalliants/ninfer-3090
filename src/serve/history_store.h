@@ -93,6 +93,10 @@ public:
 
     void add(HistoryRequest request);
     void add(HistorySample sample);
+    // The joules of [from, to], two readings of one card's energy counter, that no earlier call was
+    // given. The counter covers the whole card, so the models of a router, which all watch it, share
+    // it out here instead of each recording all of it.
+    [[nodiscard]] double claim_energy(int device, double from, double to);
     // Returns once everything added before the call has been written or dropped.
     void flush();
     // Deletes everything recorded.

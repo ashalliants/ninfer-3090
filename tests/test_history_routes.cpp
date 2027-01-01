@@ -124,7 +124,7 @@ void recorder(const TempDir& dir) {
     ninfer::GpuSample gpu;
     gpu.energy_joules = 5000.0;
     {
-        HistoryRecorder out(store, "alpha", [&] { return stats; }, [&] { return gpu; });
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
         RequestLogContext context;
         context.protocol   = "openai_chat_completions";
         context.tool_count = 2;
@@ -173,13 +173,13 @@ void recorder(const TempDir& dir) {
           "recorder: totals are what changed since the server attached: " + totals.dump());
 
     {
-        HistoryRecorder out(store, "alpha", [&] { return stats; }, [&] { return gpu; });
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
         gpu.energy_joules = 9000.0; // the card was busy with something else
         out.start(std::chrono::hours(1));
         out.stop();
     }
     {
-        HistoryRecorder out(store, "alpha", [&] { return stats; }, [&] { return gpu; });
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
         stats.generated_tokens = 20; // the Engine restarted
         out.start(std::chrono::hours(1));
         out.stop();
@@ -188,6 +188,40 @@ void recorder(const TempDir& dir) {
     totals = Json::parse(store->summary(0))["totals"];
     check(totals["output"] == 520 && totals["energy"] == 600.0,
           "recorder: idle time and a restarted counter: " + totals.dump());
+
+    // Two models at work on one card share its energy; one on another card has its own.
+    {
+        const auto statistics = [&] { return stats; };
+        const auto reading    = [&] { return gpu; };
+        HistoryRecorder first(store, "alpha", 0, statistics, reading);
+        HistoryRecorder second(store, "beta", 0, statistics, reading);
+        HistoryRecorder other(store, "gamma", 1, statistics, reading);
+        stats.generated_tokens += 10;
+        gpu.energy_joules = 9400.0;
+        for (HistoryRecorder* each : {&first, &second, &other}) {
+            each->start(std::chrono::hours(1));
+            each->stop();
+        }
+    }
+    store->flush();
+    totals = Json::parse(store->summary(0))["totals"];
+    check(totals["output"] == 550 && totals["energy"] == 1400.0,
+          "recorder: one card's energy is counted once: " + totals.dump());
+
+    // A request that has not moved a counter yet still uses energy, which goes with its first
+    // count.
+    {
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
+        stats.running_requests = 1;
+        gpu.energy_joules      = 9500.0;
+        out.start(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        out.stop();
+        stats.running_requests = 0;
+    }
+    store->flush();
+    check(Json::parse(store->summary(0))["totals"]["energy"] == 1400.0,
+          "recorder: no row without work to show");
 }
 
 } // namespace
