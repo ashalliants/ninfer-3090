@@ -200,6 +200,17 @@ function highlight(code, lang, into) {
   into.append(code.slice(at));
 }
 
+// Whether a block is a page that can run. Only once it is whole: half a page would run as a broken
+// one. Models name the language loosely, so what the code starts with counts too.
+function runnable(block) {
+  return block.type === 'code' && !block.open && (/^(x?html?|svg)$/i.test(block.lang) || /^\s*<(!doctype html|html|svg)\b/i.test(block.code));
+}
+function playButton(code) {
+  const play = el('button', 'play', '▶ Preview');
+  play.type = 'button'; play.title = 'Run this page here, shut off from your chats and the internet';
+  play.addEventListener('click', () => showPreview(code));
+  return play;
+}
 function codeNode(block) {
   const box = el('div', 'code'), head = el('div', 'code-head'), pre = el('pre'), code = el('code'), lang = block.lang.replace(/[^\w+#.-]/g, '').slice(0, 20);
   const copy = el('button', 'copy', 'Copy'), save = el('button', 'copy', 'Save');
@@ -208,12 +219,9 @@ function codeNode(block) {
   copy.addEventListener('click', () => copyText(block.code, copy));
   save.addEventListener('click', () => saveFile('code.' + (EXTENSIONS[lang.toLowerCase()] || (/^\w{1,5}$/.test(lang) ? lang.toLowerCase() : 'txt')), block.code + '\n', 'text/plain'));
   head.append(el('span', '', lang || 'text'));
-  // Only once it is whole: half a page would run as a broken one.
-  if (!block.open && (/^(x?html?|svg)$/i.test(lang) || (/^(xml|text|)$/i.test(lang) && /^\s*<(!doctype html|html|svg)\b/i.test(block.code)))) {
-    const play = el('button', 'copy play', '▶ Preview');
-    play.type = 'button'; play.title = 'Run this page here, shut off from your chats and the internet';
-    play.addEventListener('click', () => showPreview(block.code));
-    head.append(play);
+  if (runnable(block)) {
+    const play = playButton(block.code);
+    play.classList.add('copy'); head.append(play);
   }
   head.append(copy, save);
   highlight(block.code, lang, code);

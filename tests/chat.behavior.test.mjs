@@ -302,7 +302,7 @@ tests["a faster reply than any before says so, the first one does not"] = async 
 tests["a finished page can be previewed, and only its own frame is heard"] = async () => {
   const p = await open();
   const plays = (text) => { p.ctx.src = text; return p.run("markdownBlocks(src).map((b) => markdownNode(b))").some((n) => label(n, "▶ Preview").length); };
-  for (const [text, want] of [["```html\n<p>x\n```", true], ["```HTML\n<p>x\n```", true], ["```svg\n<svg/>\n```", true], ["```\n<!DOCTYPE html>\n```", true], ["```html\n<p>x", false], ["```js\nx\n```", false], ["```\n<p>x\n```", false]]) assert.equal(plays(text), want, text);
+  for (const [text, want] of [["```html\n<p>x\n```", true], ["```HTML\n<p>x\n```", true], ["```svg\n<svg/>\n```", true], ["```\n<!DOCTYPE html>\n```", true], ["```html\n<p>x", false], ["```html5\n<!doctype html>\n```", true], ["```js\nx\n```", false], ["```\n<p>x\n```", false]]) assert.equal(plays(text), want, text);
   p.run("showPreview('<p>hi')");
   const frame = p.$("preview-hold").childNodes[0], posted = [];
   frame.contentWindow = { postMessage: (m) => posted.push(m) };
@@ -320,6 +320,13 @@ tests["a finished page can be previewed, and only its own frame is heard"] = asy
   assert.match(p.$("text").value, /x is not defined[^]*whole file/);
   assert.equal(p.$("preview").hidden, true);
   assert.equal(p.asked.length, 0);
+};
+tests["a finished reply with a page offers it at the end, where the reader is"] = async () => {
+  const foot = async (text) => { const p = await open(() => plainReply(text)); await p.say("q"); return [p, byClass(p.$("column"), "under").at(-1)]; };
+  const [p, row] = await foot("```html\n<p>old\n```\nor\n```html\n<p>new\n```\nEnjoy.");
+  label(row, "▶ Preview")[0].click();
+  assert.equal(p.run("preview.code"), "<p>new");
+  assert.equal(label((await foot("just words"))[1], "▶ Preview").length, 0);
 };
 tests["a preview that never stops talking is stopped"] = async () => {
   const p = await open();

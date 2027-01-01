@@ -888,7 +888,7 @@ installing anything. The [launchers](launchers.md) print the link and open the p
 - If the connection drops, for example because a phone was locked or changed network, the page picks the reply up where
   it was. It does the same after a reload. The server goes on writing for two minutes with nobody connected.
 - **Try again** and **Edit** keep the earlier version: the arrows under a message switch between them.
-- **Preview** on a finished block of HTML or SVG runs it beside the chat, with restart and full screen. If the page
+- **Preview**, under a finished reply and on each block of HTML or SVG, runs the page beside the chat, with restart and full screen. If the page
   fails, **Ask for a fix** writes the question for you to send.
 - On a server with [LoRA adapters](#lora-adapters), pick one, or none, beside the model. You can switch in the middle of a
   chat, or press **Try again** after switching to compare the two answers. Each reply says which it used. The first message
