@@ -2242,8 +2242,11 @@ not invalidate a request reference, and live bytes are returned only when the fi
 released. Each preparing request first reserves its payloads' bytes from the live limit, so
 concurrent partial builds cannot deadlock the memory account.
 
-An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
-the prepared token count and configured context ceiling. A media preprocessing resource rejection
+An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, with the
+prompt's token count and the limit: `prompt is too long: 140250 tokens > 131072 maximum (this model's
+maximum context length is 131072 tokens)`. Agents look for this wording to decide when, and how
+much, to compact. Counting stops at four times the limit, and a prompt with media may be refused
+before the media is decoded; the message then adds `the prompt is at least this long`. A media preprocessing resource rejection
 returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
 body that exceeds `--max-request-mib` before JSON parsing; it is not used for model-context or media
 resource errors.
