@@ -205,7 +205,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 <body>
 <header>
   <h1>NInfer <button type="button" class="model-btn" id="model" aria-controls="setup" aria-expanded="true" title="Show models and client setup"></button></h1>
-  <nav class="pages" aria-label="Pages"><a href="/dashboard" aria-current="page">Live</a><a href="/dashboard/history">History</a></nav>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard" aria-current="page">Live</a><a href="/chat">Chat</a><a href="/dashboard/history">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Starting</span></div>
   <div class="tools" role="group" aria-label="Page options">
     <button type="button" id="btn-theme" title="Switch between automatic, light and dark colours (t)">Theme: auto</button>
@@ -1198,14 +1198,7 @@ function downloadHistory() {
     rows.push([new Date(s.t).toISOString(), cellv(s.decode), cellv(s.prefill), cellv(s.accept), cellv(s.power), cellv(s.temp)].join(','));
   }
   if (rows.length === 1) { flashButton($('download-csv'), 'No history yet'); return; }
-  const url = URL.createObjectURL(new Blob([rows.join('\n') + '\n'], { type: 'text/csv' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'ninfer-history-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  saveFile('ninfer-history-' + new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19) + '.csv', rows.join('\n') + '\n', 'text/csv');
 }
 
 // ---- Tab title, tab icon and desktop alerts ------------------------------------------------

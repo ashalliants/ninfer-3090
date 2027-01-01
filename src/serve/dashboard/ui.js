@@ -65,6 +65,32 @@ function cell(row, text, cls) {
   return td;
 }
 
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+// Gives the user `text` as a file.
+function saveFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type })), a = el('a');
+  a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// A short message at the bottom of the page, with one optional button ("Undo"). A newer one
+// replaces it.
+let toastNode = null;
+function toast(text, action, run) {
+  if (toastNode) toastNode.remove();
+  const box = toastNode = el('div', 'toast');
+  box.setAttribute('role', 'status');
+  box.append(el('span', '', text));
+  if (action) { const b = el('button', '', action); b.type = 'button'; b.addEventListener('click', () => { box.remove(); run(); }); box.append(b); }
+  document.body.append(box);
+  setTimeout(() => box.remove(), action ? 8000 : 5000);
+}
+
 function flashButton(button, text, ok) {
   const before = button.dataset.label || button.textContent;
   button.dataset.label = before;

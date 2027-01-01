@@ -98,6 +98,7 @@ void keyless_route() {
     check(is_dashboard_request("HEAD", "/dashboard"), "keyless_route: HEAD /dashboard");
     check(is_dashboard_request("GET", "/dashboard/history"),
           "keyless_route: GET /dashboard/history");
+    check(is_dashboard_request("GET", "/chat"), "keyless_route: GET /chat");
     check(!is_dashboard_request("GET", "/v1/history"), "keyless_route: not the history itself");
     check(!is_dashboard_request("POST", "/dashboard"), "keyless_route: not POST /dashboard");
     check(!is_dashboard_request("DELETE", "/dashboard"), "keyless_route: not DELETE /dashboard");

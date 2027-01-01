@@ -118,7 +118,7 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 <body>
 <header>
   <h1>NInfer</h1>
-  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/dashboard/history" aria-current="page">History</a></nav>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/chat">Chat</a><a href="/dashboard/history" aria-current="page">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
   <div class="tools"><button type="button" id="btn-theme" title="Switch between automatic, light and dark colours">Theme: auto</button></div>
   <div class="key" id="keybox" hidden>
@@ -139,7 +139,7 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 <section class="panel card" id="none" hidden>
   <h2>History is on, and empty so far</h2>
   <p>Send the server a message and it shows up here within a few seconds. Everything from then on is kept, restarts included.</p>
-  <p><a class="linklike" href="/dashboard">Connect a client or send a test message</a></p>
+  <p><a class="linklike" href="/chat">Say hello in Chat</a>, or <a class="linklike" href="/dashboard">connect another app</a></p>
 </section>
 
 <main class="page" id="page" hidden>
@@ -328,12 +328,6 @@ function when(ms) {
 }
 
 // ---- The floating tooltip ---------------------------------------------------------------------
-function el(tag, cls, text) {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
 // `lines`: [value, name, colour or nothing].
 function tip(x, y, head, lines) {
   const f = $('float');
@@ -771,9 +765,7 @@ $('csv').addEventListener('click', async () => {
     if (r.body.requests.length < 500) break;
   }
   $('csv').disabled = false;
-  const url = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' })), a = el('a');
-  a.href = url; a.download = 'ninfer-requests.csv'; document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  saveFile('ninfer-requests.csv', lines.join('\n') + '\n', 'text/csv');
   $('kept-note').textContent = lines.length > most ? 'Only the newest ' + nf0.format(most) + ' requests were downloaded.' : '';
 });
 

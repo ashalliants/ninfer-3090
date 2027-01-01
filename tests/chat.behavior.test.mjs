@@ -1,0 +1,235 @@
+// Run the Chat page's own script (src/serve/dashboard/chat.html, with markdown.js) in a vm sandbox
+// with a small DOM stub and a scripted server, and check:
+//
+//   * Markdown: what each construct becomes, that tags and odd link schemes stay text, that broken or
+//     hostile text neither throws nor hangs, and that a growing reply redraws only its last block;
+//   * asking: what is sent, in which order, and what a stream split anywhere adds up to;
+//   * a second answer and an edited question keep the first ones, and the request follows the
+//     branch on show;
+//   * stopping, errors before and during the stream, and an answer that arrives while another chat
+//     is open.
+//
+// No dependencies and no browser: node tests/chat.behavior.test.mjs
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const file = (name) => readFileSync(new URL("../src/serve/dashboard/" + name, import.meta.url), "utf8");
+const html = file("chat.html").replace(/\/\*@include (\S+)\*\//g, (_, name) => file(name));
+const source = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
+
+class Node {
+  constructor(tag) {
+    Object.assign(this, { tag, childNodes: [], dataset: {}, style: {}, attrs: {}, listeners: {}, hidden: false, disabled: false, value: "", className: "", open: false, options: [], scrollHeight: 0, clientHeight: 0, scrollTop: 0, namespaceURI: "mathml" });
+    const set = () => new Set(this.className.split(" ").filter(Boolean)), put = (s) => { this.className = [...s].join(" "); };
+    this.classList = { add: (c) => put(set().add(c)), remove: (c) => { const s = set(); s.delete(c); put(s); }, contains: (c) => set().has(c),
+      toggle: (c, on) => { const s = set(), want = on === undefined ? !s.has(c) : on; if (want) s.add(c); else s.delete(c); put(s); return want; } };
+  }
+  append(...n) { for (const x of n) { if (x instanceof Node) x.parent = this; this.childNodes.push(x); } }
+  appendChild(n) { this.append(n); return n; }
+  replaceChildren(...n) { this.childNodes = []; this.append(...n); }
+  get lastChild() { return this.childNodes.at(-1) || null; }
+  remove() { if (this.parent) this.parent.childNodes = this.parent.childNodes.filter((x) => x !== this); }
+  get textContent() { return this.childNodes.map((c) => (c instanceof Node ? c.textContent : c)).join(""); }
+  set textContent(t) { this.childNodes = t === "" ? [] : [String(t)]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  async fire(type, extra = {}) { for (const fn of this.listeners[type] || []) await fn({ key: "", preventDefault() {}, ...extra }); }
+  click() { return this.fire("click"); }
+  focus() {} select() {}
+  all(match) { return this.childNodes.flatMap((c) => (c instanceof Node ? [...(match(c) ? [c] : []), ...c.all(match)] : [])); }
+}
+const byClass = (n, cls) => n.all((x) => x.classList.contains(cls));
+const label = (n, text) => n.all((x) => x.tag === "button" && x.textContent === text);
+// <tag>..</tag> for reading a tree at a glance; formulas by their element names too.
+const show = (n) => (n instanceof Node ? "<" + n.tag + ">" + n.childNodes.map(show).join("") + "</" + n.tag + ">" : n);
+
+const tick = async (n = 12) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+const sse = (...events) => events.map((e) => "data: " + (typeof e === "string" ? e : JSON.stringify(e)) + "\n\n").join("");
+const words = (text, more) => ({ choices: [{ delta: { content: text }, ...more }] });
+const plainReply = (text) => sse({ choices: [{ delta: { role: "assistant", content: "" } }] }, words(text), { choices: [{ delta: {}, finish_reason: "stop" }] },
+  { choices: [], usage: { prompt_tokens: 30, completion_tokens: 10 }, timings: { predicted_per_second: 88, predicted_n: 10 } }, "[DONE]");
+
+async function open(reply = () => plainReply("ok"), hash = "") {
+  const ids = new Map(), asked = [], timers = [];
+  const $ = (id) => { if (!ids.has(id)) ids.set(id, new Node("div")); return ids.get(id); };
+  const storage = new Map();
+  async function fetchMock(url, init) {
+    if (url === "/v1/models") {
+      return { status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ data: [{ id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } }] }) };
+    }
+    const body = JSON.parse(init.body);
+    asked.push(body);
+    const r = await reply(body, asked.length, init.signal);
+    if (r.status) return { status: r.status, ok: false, json: async () => r.body };
+    const bytes = new TextEncoder().encode(typeof r === "string" ? r : r.text), cut = r.cut || bytes.length;
+    let at = 0;
+    return { status: 200, ok: true, body: { getReader: () => ({ read: async () => {
+      if (at >= bytes.length) {
+        if (r.hang) await new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(new Error("aborted"))));
+        return { done: true };
+      }
+      at += cut;
+      return { done: false, value: bytes.slice(at - cut, at) };
+    } }) } };
+  }
+  const ctx = vm.createContext({
+    document: { title: "", hidden: false, activeElement: null, body: new Node("body"), documentElement: new Node("html"), getElementById: $, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), addEventListener() {} },
+    window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), innerHeight: 900, location: { hash, pathname: "/chat" }, history: { replaceState() {} },
+    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
+    fetch: fetchMock, navigator: {}, URLSearchParams, Intl, TextDecoder, AbortController, console,
+    setTimeout: (fn) => timers.push(fn), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+  });
+  vm.runInContext(source, ctx, { filename: "chat.html inline script" });
+  const page = { $, asked, run: (code) => vm.runInContext(code, ctx), ctx,
+    draw: async () => { await tick(); while (timers.length) timers.shift()(); await tick(); },
+    say: async (text) => { $("text").value = text; $("composer").fire("submit"); await tick(60); } };
+  await tick();
+  return page;
+}
+const md = async (text) => { const p = await open(); p.ctx.src = text; return p.run("markdownBlocks(src).map((b) => markdownNode(b))").map(show).join(""); };
+const sent = (body) => body.messages.map((m) => m.role[0] + ":" + (typeof m.content === "string" ? m.content : JSON.stringify(m.content)));
+
+const tests = {
+  async "markdown: each construct"() {
+    for (const [text, want] of [
+      ["## Two **words**", "<h4>Two <strong>words</strong></h4>"],
+      ["one\ntwo\n\nthree", "<p>one<br></br>two</p><p>three</p>"],
+      ["*a* _b_ ***c*** ~~d~~ snake_case_name 2*3*4", "<p><em>a</em> <em>b</em> <strong><em>c</em></strong> <del>d</del> snake_case_name 2<em>3</em>4</p>"],
+      ["`` a`b `` and `x`", "<p><code>a`b</code> and <code>x</code></p>"],
+      ["- a\n- b\n  - c\n\n1. d\n2. e", "<ul><li>a</li><li>b<ul><li>c</li></ul></li></ul><ol><li>d</li><li>e</li></ol>"],
+      ["1. a\n\n   more\n\n2. b", "<ol><li>a<p>more</p></li><li>b</li></ol>"],
+      ["> a\n> - b", "<blockquote><p>a</p><ul><li>b</li></ul></blockquote>"],
+      ["a | b\n--|--\n1 | `x\\|y`", "<div><table><thead><tr><th>a</th><th>b</th></tr></thead><tbody><tr><td>1</td><td><code>x|y</code></td></tr></tbody></table></div>"],
+      ["---", "<hr></hr>"],
+      ["a \\* b \\_ c", "<p>a * b _ c</p>"],
+      ["$x_1^2$ costs $5 and $6", "<p><math><msubsup><mi>x</mi><mn>1</mn><mn>2</mn></msubsup></math> costs $5 and $6</p>"],
+      ["\\(\\frac{1}{\\sqrt{2}}\\)", "<p><math><mfrac><mn>1</mn><msqrt><mn>2</mn></msqrt></mfrac></math></p>"],
+      ["$$\n\\sum_{i=1}^n i\n$$", "<div><math><mrow><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><mi>i</mi></mrow></math></div>"],
+      ["$\\nosuch{x}$", "<p><code>\\nosuch{x}</code></p>"],
+    ]) assert.equal(await md(text), want, text);
+  },
+  async "markdown: code keeps every character, closed or not"() {
+    const p = await open();
+    for (const tail of ["\n```", ""]) {
+      p.ctx.src = "```html\n<b>\"hi\" // x</b>\n\n  & done" + tail;
+      const [b] = p.run("markdownBlocks(src)");
+      assert.equal(b.code, '<b>"hi" // x</b>\n\n  & done');
+      assert.equal(p.run("markdownNode(markdownBlocks(src)[0])").all((n) => n.tag === "code")[0].textContent, b.code);
+    }
+  },
+  async "markdown: tags stay text and only web and mail links are links"() {
+    assert.equal(await md("<img src=x onerror=alert(1)><script>x</script>"), "<p><img src=x onerror=alert(1)><script>x</script></p>");
+    const p = await open();
+    p.ctx.src = "[a](https://x.test/p_(q)) [b](javascript:alert(1)) ![c](https://x.test/c.png) [d](data:text/html,x) https://x.test/e).";
+    const links = p.run("markdownNode(markdownBlocks(src)[0])").all((n) => n.tag === "a" || n.tag === "img");
+    assert.deepEqual(links.map((a) => [a.tag, a.href, a.rel]), ["https://x.test/p_(q)", "https://x.test/c.png", "https://x.test/e"].map((u) => ["a", u, "noopener noreferrer"]));
+  },
+  async "markdown: broken and hostile text draws quickly"() {
+    const p = await open(), started = Date.now();
+    for (const s of ["*", "**a", "`", "[", "![", "$", "> ", "- ", "  - ", "|", "|-", "\\(", "{", "_a", "~~", "<", "1. ", "```\n", "$$\n", "a\n"]) {
+      p.ctx.src = s.repeat(3000);
+      p.run("markdownBlocks(src).map((b) => markdownNode(b))");
+    }
+    p.ctx.src = "$" + "{".repeat(390) + "}".repeat(390) + "$";
+    p.run("markdownBlocks(src).map((b) => markdownNode(b))");
+    assert.ok(Date.now() - started < 15000, "took " + (Date.now() - started) + " ms");
+  },
+  async "a growing reply keeps the blocks that are done"() {
+    const p = await open();
+    p.run("v = { drawn: new Map() }; box = el('div'); drawMarkdown(v, box, 'one\\n\\ntwo'); first = box.childNodes[0]; drawMarkdown(v, box, 'one\\n\\ntwo three\\n\\nfour')");
+    assert.equal(p.run("box.childNodes[0] === first"), true);
+    assert.equal(p.run("box.textContent"), "onetwo threefour");
+  },
+  async "a stream cut anywhere adds up to the same reply"() {
+    const text = sse({ choices: [{ delta: { reasoning_content: "hm é" } }] }, words("\n\nnaïve "), words("👍 done"), { choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]");
+    for (const cut of [1, 7, 1000]) {
+      const p = await open(() => ({ text, cut }));
+      p.$("text").value = "hi"; p.$("composer").fire("submit"); await tick(900);
+      const m = p.run("branch(chat).at(-1)");
+      assert.deepEqual([m.text, m.thinking, m.end], ["naïve 👍 done", "hm é", "stop"], "cut every " + cut);
+    }
+  },
+  async "asking sends the chat so far, its style and its choices"() {
+    const p = await open((b, n) => plainReply("answer " + n));
+    await p.say("first");
+    p.run("chat.system = ' Be brief. '; chat.mood = '0.3'"); p.$("effort").value = "low";
+    await p.say("second");
+    assert.deepEqual(sent(p.asked[1]), ["s:Be brief.", "u:first", "a:answer 1", "u:second"]);
+    assert.deepEqual([p.asked[0].temperature, p.asked[1].temperature, p.asked[1].reasoning_effort, p.asked[1].model], [undefined, 0.3, "low", "alpha"]);
+    assert.equal(p.run("chat.title"), "first");
+    assert.match(p.$("room").textContent, /40%|^$/);
+  },
+  async "pictures and files go with the message that has them"() {
+    const p = await open();
+    p.run("tray = [{ id: 'p1', name: 'a.png', url: 'data:image/png;base64,AA' }, { id: 'f1', name: 'n.md', text: 'x\\n```\\ny' }]");
+    await p.say("look");
+    const parts = p.asked[0].messages[0].content;
+    assert.deepEqual(parts[0], { type: "image_url", image_url: { url: "data:image/png;base64,AA" } });
+    assert.equal(parts[1].text, 'File "n.md":\n\n````\nx\n```\ny\n````\n\nlook');
+    assert.equal(p.run("tray.length"), 0);
+  },
+  async "another answer and an edit keep what was there"() {
+    const p = await open((b, n) => plainReply("answer " + n));
+    await p.say("q");
+    await label(p.$("column"), "Try again")[0].click(); await tick(60);
+    assert.deepEqual(sent(p.asked[1]), ["u:q"], "the first answer is not sent back");
+    assert.equal(label(p.$("column"), "‹").length, 1);
+    label(p.$("column"), "‹")[0].click(); await tick();
+    assert.match(p.$("column").textContent, /answer 1/);
+    await p.say("more");
+    assert.deepEqual(sent(p.asked[2]), ["u:q", "a:answer 1", "u:more"], "goes on from the answer on show");
+    label(p.$("column"), "Edit")[0].click(); await tick();
+    p.$("column").all((n) => n.tag === "textarea")[0].value = "q2";
+    label(p.$("column"), "Ask again")[0].click(); await tick(60);
+    assert.deepEqual(sent(p.asked[3]), ["u:q2"]);
+    label(p.$("column"), "‹")[0].click(); await tick();
+    assert.match(p.$("column").textContent, /answer 3/, "going back shows the newest end of that branch");
+  },
+  async "stop keeps what had arrived"() {
+    const p = await open(() => ({ text: sse(words("half a")), hang: true }));
+    await p.say("q");
+    assert.equal(p.$("go").textContent, "■ Stop");
+    p.$("composer").fire("submit"); await tick(60);
+    const m = p.run("branch(chat).at(-1)");
+    assert.deepEqual([m.text, m.end, m.problem], ["half a", "stopped", undefined]);
+    assert.equal(p.$("go").textContent, "Send");
+  },
+  async "errors say what to do and are not sent back"() {
+    const replies = [{ status: 400, body: { error: { message: "raw", code: "context_length_exceeded" } } }, sse(words("par"), { error: { message: "it broke" } }), sse(words("par")), { status: 401, body: {} }, plainReply("fine")];
+    const p = await open((b, n) => replies[n - 1]), last = () => byClass(p.$("column"), "note").at(-1).textContent;
+    await p.say("a"); assert.match(last(), /longer than the model can take in/);
+    await p.say("b"); assert.match(last(), /it broke/);
+    await p.say("c"); assert.match(last(), /connection ended/);
+    await p.say("d"); assert.match(last(), /API key/); assert.equal(p.$("keybox").hidden, false);
+    await label(p.$("column"), "Try again").at(-1).click(); await tick(60);
+    assert.deepEqual(sent(p.asked[4]), ["u:a", "u:b", "a:par", "u:c", "a:par", "u:d"]);
+    assert.match(p.$("column").textContent, /fine/);
+  },
+  async "an answer lands in its own chat when another is open"() {
+    let finish;
+    const p = await open((b, n) => (n === 1 ? new Promise((r) => { finish = () => r(plainReply("late")); }) : plainReply("quick")));
+    await p.say("slow one");
+    const id = p.run("chat.id");
+    p.$("new").click(); await p.say("other");
+    finish(); await tick(60);
+    assert.doesNotMatch(p.$("column").textContent, /late/);
+    assert.equal(p.run(`branch(chats.get('${id}')).at(-1).text`), "late");
+    assert.equal(byClass(p.ctx.document.body, "toast").length, 1);
+  },
+  async "a deleted chat comes back with Undo"() {
+    const p = await open();
+    await p.say("keep me");
+    label(p.$("list"), "✕")[0].click(); await tick();
+    assert.equal(p.run("chats.size"), 0);
+    label(p.ctx.document.body, "Undo")[0].click(); await tick();
+    assert.equal(p.run("chats.size"), 1);
+    assert.match(p.$("column").textContent, /keep me/);
+  },
+};
+let failed = 0;
+for (const [name, fn] of Object.entries(tests)) {
+  try { await fn(); console.log("PASS " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n  " + String(e.stack).split("\n").slice(0, 30).join("\n  ")); }
+}
+if (failed) { console.log(failed + " failed"); process.exit(1); }
+console.log("all " + Object.keys(tests).length + " chat page tests passed");

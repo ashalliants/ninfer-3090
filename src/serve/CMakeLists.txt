@@ -24,6 +24,8 @@ foreach(page IN ITEMS dashboard history)
   ninfer_embed_file(ninfer_serve_dashboard dashboard/${page}.html ${page}_html
     INCLUDES dashboard/ui.css dashboard/ui.js)
 endforeach()
+ninfer_embed_file(ninfer_serve_dashboard dashboard/chat.html chat_html
+  INCLUDES dashboard/ui.css dashboard/ui.js dashboard/markdown.js)
 ninfer_internal_includes(ninfer_serve_dashboard)
 
 add_library(ninfer_serve STATIC

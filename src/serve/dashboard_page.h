@@ -1,9 +1,9 @@
 #pragma once
 
-// The browser pages the server holds: GET /dashboard (live) and GET /dashboard/history. Each is one
-// HTML file from src/serve/dashboard/ with the shared ui.css and ui.js put inside it at build time
-// (inline script and style, nothing fetched from elsewhere). They read the server's own endpoints
-// and draw what they say.
+// The browser pages the server holds: GET /dashboard (live), GET /chat and GET /dashboard/history.
+// Each is one HTML file from src/serve/dashboard/ with the shared ui.css and ui.js put inside it at
+// build time (inline script and style, nothing fetched from elsewhere). They read the server's own
+// endpoints and draw what they say.
 
 #include <span>
 #include <string_view>
