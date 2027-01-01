@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "product/logging/logging.h"
+#include "serve/history_store.h"
 #include "serve/request.h"
 
 #include <cstddef>
@@ -41,6 +42,10 @@ struct ServeOptions {
     // --request-log-lossy-detail: request_done records add lossy_prefill.kept_runs (the kept offsets
     // of the filtered part), which the lossy sweep's kept-block overlap reads. Off by default.
     bool request_log_lossy_detail = false;
+    // --history FILE: where finished requests and token, speed and GPU totals are kept (numbers
+    // only, history_store.h), and the most the file may take. Empty: none kept.
+    std::string history_path;
+    std::uint64_t history_max_bytes    = kDefaultHistoryMaxBytes;
     std::uint32_t max_context          = 8192;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     // --fit-context MIN: --max-context becomes a ceiling the Engine lowers to what fits, never

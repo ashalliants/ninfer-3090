@@ -3,6 +3,7 @@
 #include "product/version/version.h"
 #include "serve/anthropic_messages.h"
 #include "serve/dashboard_page.h"
+#include "serve/history_http.h"
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/props.h"
@@ -175,8 +176,8 @@ bool matches_bearer_credential(std::string_view authorization, std::string_view 
 bool is_admin_request(std::string_view method, std::string_view path) noexcept {
     if (method != "POST") { return false; }
     // By prefix and suffix, so no spelling of the model id in between can miss the check.
-    return path == "/v1/context-store/flush" || path == "/models/load" ||
-           path == "/models/unload" || path == "/models/sleep" ||
+    return path == "/v1/context-store/flush" || path == "/v1/history/clear" ||
+           path == "/models/load" || path == "/models/unload" || path == "/models/sleep" ||
            (path.starts_with("/v1/models/") &&
             (path.ends_with("/suspend") || path.ends_with("/resume")));
 }
@@ -267,7 +268,8 @@ bool reject_untrusted_request(const HostPolicy& policy, const ServeOptions& opti
 
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger,
                        std::shared_ptr<OpenAIResponsesStore> responses_store,
-                       std::shared_ptr<AnthropicReasoningStore> reasoning_store)
+                       std::shared_ptr<AnthropicReasoningStore> reasoning_store,
+                       std::shared_ptr<HistoryStore> history)
     : options_(std::move(options)),
       host_policy_(make_server_host_policy(options_.host, options_.port, options_.allowed_hosts)),
       responses_store_(responses_store ? std::move(responses_store)
@@ -282,7 +284,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
                                                            options_.response_store_max_bytes))),
       operational_log_(logger),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger),
-                     options_.request_log_lossy_detail) {
+                     options_.request_log_lossy_detail),
+      history_(std::move(history)) {
     // cpp-httplib is thread-per-connection: a worker is held for a connection's whole
     // life, including the idle keep-alive window between requests. Sizing the pool to the
     // request-lifetime capacity alone lets idle pooled connections occupy every worker, at
@@ -335,6 +338,7 @@ void HttpServer::record_request_start(const RequestLogContext& context) {
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
     metrics_.rejected();
     request_jsonl_.write_request_rejected(context);
+    if (history_recorder_) { history_recorder_->rejected(context); }
     operational_log_.request_rejected(context);
 }
 
@@ -357,6 +361,7 @@ void HttpServer::record_request_done(const RequestLogContext& context,
                                      const GenerationOutcome& outcome) {
     metrics_.done(outcome);
     request_jsonl_.write_request_done(context, outcome);
+    if (history_recorder_) { history_recorder_->done(context, outcome); }
     operational_log_.request_done(context, outcome);
 }
 
@@ -364,6 +369,7 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
                                         const RequestFailure& failure) {
     metrics_.failed(failure.classification == RequestFailureClass::ClientDisconnected);
     request_jsonl_.write_request_error(context, failure.machine_message);
+    if (history_recorder_) { history_recorder_->failed(context, failure); }
     operational_log_.request_failure(context, failure);
 }
 
@@ -415,6 +421,7 @@ void HttpServer::run_stats_reporter() {
 }
 
 void HttpServer::stop_stats_reporter() {
+    if (history_recorder_) { history_recorder_->stop(); }
     if (!stats_thread_.joinable()) { return; }
     {
         std::lock_guard lock(stats_mutex_);
@@ -541,6 +548,7 @@ void HttpServer::register_routes() {
     server_.Get("/dashboard", [](const httplib::Request&, httplib::Response& res) {
         write_dashboard_page(res);
     });
+    register_history_routes(server_, history_);
     server_.Get("/v1/load", [this](const httplib::Request& req, httplib::Response& res) {
         handle_load(req, res);
     });
@@ -894,6 +902,11 @@ void HttpServer::attach(GenerationService& service) {
                                       service.sampling_defaults(), public_model_id_, load, memory);
     load_capacity_ = make_load_capacity(public_model_id_, service.engine_options(), memory);
     attached_at_   = std::chrono::steady_clock::now();
+    if (history_) {
+        history_recorder_ = std::make_unique<HistoryRecorder>(
+            history_, public_model_id_, [&service] { return service.runtime_stats(); },
+            [this] { return metrics_.gpu_sample(); });
+    }
     // Release: everything above must be visible to a handler that observes ready_ as true. This is
     // the only write, and handlers acquire it in the pre-routing guard before touching service_.
     ready_.store(true, std::memory_order_release);
@@ -909,6 +922,7 @@ bool HttpServer::listen() {
             stats_stopping_ = false;
             stats_thread_   = std::thread([this] { run_stats_reporter(); });
         }
+        if (history_recorder_) { history_recorder_->start(); }
         // When the startup listener is running, the accept loop is already live on its thread and
         // has been since bind(); calling listen_after_bind() again would try to accept on the same
         // socket from two threads. Wait for that loop instead.

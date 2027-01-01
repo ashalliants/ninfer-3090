@@ -103,6 +103,14 @@ ninfer_add_test(ninfer_serving_profile_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_serving_profile.cpp"
   LIBRARIES ninfer_serve_profile ninfer_artifact)
 
+ninfer_add_test(ninfer_history_store_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_history_store.cpp"
+  LIBRARIES ninfer_serve_history ninfer_sqlite ninfer::json)
+
+ninfer_add_test(ninfer_history_routes_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_history_routes.cpp"
+  LIBRARIES ninfer_serve ninfer_product_logging)
+
 ninfer_add_test(ninfer_dashboard_page_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dashboard_page.cpp"
   LIBRARIES ninfer_serve_dashboard)

@@ -242,6 +242,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--host-cache-reserve-mib N] [--host-cache-max-mib N] [--host-cache-percent N]] "
            "[--host-pause-reserve-mib N] "
            "[--request-log-jsonl FILE] [--request-log-lossy-detail] "
+           "[--history FILE [--history-max-mib N]] "
            "[--context-store DIR [--context-store-max-gib N] [--context-store-ttl-hours N] "
            "[--context-store-idle-seconds N] [--context-store-quiet-seconds N] "
            "[--context-store-buffer-mib N] [--context-store-memory-mib N] "
@@ -313,6 +314,13 @@ std::string serve_usage_text(const char* argv0) {
            "       --request-log-jsonl appends full-precision server/request records\n"
            "       --request-log-lossy-detail adds lossy_prefill.kept_runs (the kept offsets of the "
            "filtered part) to request_done records, for the lossy sweep's kept-block overlap\n"
+           "       --history FILE keeps the server's history across restarts for the dashboard's History "
+           "page: tokens, speed and GPU figures over time and one line per request, never any prompt "
+           "or reply text\n"
+           "       --history-max-mib caps that file (default " +
+           std::to_string(kDefaultHistoryMaxBytes >> 20) + ", at least " +
+           std::to_string(kMinimumHistoryMaxBytes >> 20) +
+           "); the oldest requests are dropped to stay under it\n"
            "       --model-id overrides the artifact metadata.name reported by the server\n"
            "       --allowed-host NAME is one more name the Host check of a server without "
            "--api-key accepts, besides localhost, IP addresses and the --host name (with --host "
@@ -777,6 +785,7 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     bool context_store_tuning  = false;
     bool host_reserve_explicit = false;
     bool host_max_explicit     = false;
+    bool history_max_explicit  = false;
     bool host_percent_explicit = false;
     bool cpu_verify_workers_set = false;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
@@ -1145,6 +1154,21 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
             if (options.request_log_jsonl.empty()) {
                 throw std::invalid_argument("--request-log-jsonl must not be empty");
             }
+        } else if (arg == "--history") {
+            options.history_path = require_value("--history");
+            if (options.history_path.empty()) {
+                throw std::invalid_argument("--history must not be empty");
+            }
+        } else if (arg == "--history-max-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--history-max-mib"), "history-max-mib");
+            if (mib < (kMinimumHistoryMaxBytes >> 20) || mib > (1ULL << 20)) {
+                throw std::invalid_argument("--history-max-mib must be in [" +
+                                            std::to_string(kMinimumHistoryMaxBytes >> 20) +
+                                            ",1048576]");
+            }
+            options.history_max_bytes = mib << 20;
+            history_max_explicit      = true;
         } else if (arg == "--response-store-max-records") {
             const int records = parse_nonnegative_int(require_value("--response-store-max-records"),
                                                       "response-store-max-records");
@@ -1650,6 +1674,9 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
         options.context_cache.host_capacity_bytes &&
         options.context_cache.host_pause_reserve_bytes >= *options.context_cache.host_capacity_bytes) {
         throw std::invalid_argument("--host-pause-reserve-mib must be smaller than --host-context-mib");
+    }
+    if (history_max_explicit && options.history_path.empty()) {
+        throw std::invalid_argument("--history-max-mib needs --history FILE");
     }
     if (host_max_explicit && !options.context_cache.auto_host_cache) {
         throw std::invalid_argument("--host-cache-max-mib requires --auto-host-cache");
@@ -2228,6 +2255,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.profile_notice = std::move(notice);
     options.tuned_settings = std::move(tuned);
     options.unused_preferences = std::move(unused);
+    if (!options.history_path.empty() && options.history_path == options.request_log_jsonl) {
+        throw std::invalid_argument("--history and --request-log-jsonl must be different files");
+    }
     if (!options.admin_key.empty() && options.admin_key == options.api_key) {
         throw std::invalid_argument("--admin-key must differ from --api-key: every client holds "
                                     "the API key");

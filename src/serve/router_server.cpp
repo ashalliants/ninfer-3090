@@ -1,6 +1,7 @@
 #include "serve/router_server.h"
 
 #include "serve/dashboard_page.h"
+#include "serve/history_http.h"
 #include "serve/http_server.h"
 #include "serve/http_transport.h"
 #include "product/version/version.h"
@@ -430,11 +431,12 @@ std::optional<std::string> response_id_from_path(std::string_view path) {
 
 RouterServer::RouterServer(ServeOptions options, ModelRegistry& registry,
                            std::shared_ptr<RoutedPorts> ports,
-                           std::shared_ptr<spdlog::logger> logger)
+                           std::shared_ptr<spdlog::logger> logger,
+                           std::shared_ptr<HistoryStore> history)
     : options_(std::move(options)),
       host_policy_(make_server_host_policy(options_.host, options_.port, options_.allowed_hosts)),
       registry_(registry), ports_(std::move(ports)), logger_(std::move(logger)),
-      response_owners_([this](const std::string& model) {
+      history_(std::move(history)), response_owners_([this](const std::string& model) {
           // A model the registry does not know cannot come from a lease; the router-wide option is
           // the safe answer.
           return registry_.response_store_records(model)
@@ -551,6 +553,7 @@ void RouterServer::register_routes() {
     server_.Get("/dashboard", [](const httplib::Request&, httplib::Response& res) {
         write_dashboard_page(res);
     });
+    register_history_routes(server_, history_);
     // Status endpoints read the model that last served without waking a sleeping one.
     for (const char* path : {"/props", "/metrics", "/v1/load", "/slots"}) {
         server_.Get(path, [this](const httplib::Request& req, httplib::Response& res) {

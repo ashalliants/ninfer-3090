@@ -3,6 +3,7 @@
 #include "serve/generation_service.h"
 #include "serve/request.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -33,6 +34,7 @@ struct RequestLogContext {
     ninfer::ResolvedSamplingParameters sampling;
     double acquisition_seconds = 0.0;
     ninfer::PromptPreparationStats preparation;
+    std::chrono::steady_clock::time_point started_at = std::chrono::steady_clock::now();
 };
 
 struct RequestLogMetadata {

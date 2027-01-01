@@ -3,6 +3,7 @@
 #include "serve/anthropic_messages.h"
 #include "serve/anthropic_reasoning_store.h"
 #include "serve/generation_service.h"
+#include "serve/history_recorder.h"
 #include "serve/http_security.h"
 #include "serve/load_report.h"
 #include "serve/metrics.h"
@@ -74,10 +75,12 @@ class HttpServer {
 public:
     // `responses_store` lets the owner keep stored Responses across this server's lifetime (the
     // router reloads a model into a fresh server); by default the server owns a store of its own.
+    // `history` is where --history records to (open_history), shared by a router's models.
     // `reasoning_store` does the same for reasoning hidden by Anthropic thinking.display="omitted".
     HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger,
-               std::shared_ptr<OpenAIResponsesStore> responses_store = nullptr,
-               std::shared_ptr<AnthropicReasoningStore> reasoning_store = nullptr);
+               std::shared_ptr<OpenAIResponsesStore> responses_store    = nullptr,
+               std::shared_ptr<AnthropicReasoningStore> reasoning_store = nullptr,
+               std::shared_ptr<HistoryStore> history                    = nullptr);
     // Stops and joins the startup listener if it is still running. Without this, a failure between
     // start_serving_during_startup() and listen() -- the Engine throwing while loading weights, the
     // most likely failure there is -- would destroy a joinable std::thread and call std::terminate,
@@ -202,6 +205,9 @@ private:
     OperationalLog operational_log_;
     JsonlRequestLog request_jsonl_;
     Metrics metrics_;
+    std::shared_ptr<HistoryStore> history_;
+    // Set by attach() with --history; it reads service_, so it stops before listen() returns.
+    std::unique_ptr<HistoryRecorder> history_recorder_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
     std::mutex stats_mutex_;

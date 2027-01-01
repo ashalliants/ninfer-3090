@@ -365,6 +365,7 @@ void admin_key_handling() {
         {"/v1/models/a/suspend", ""},
         {"/v1/models/a%2Fb/suspend", ""},
         {"/v1/context-store/flush", R"({"model":"a"})"},
+        {"/v1/history/clear", ""},
         {"/models/unload", R"({"model":"a"})"}};
     const httplib::Headers client{{"Authorization", "Bearer secret"}};
     const httplib::Headers admin{{"Authorization", "Bearer boss"}};
@@ -1523,10 +1524,22 @@ void owner_map_keeps_each_models_quota() {
     }
 }
 
+// The router answers the history routes itself: no model is asked, or loaded, for them.
+void history_is_the_routers() {
+    Rig rig(kTwoModels);
+    for (const char* path : {"/v1/history", "/v1/history/requests", "/v1/history/timeline"}) {
+        const Reply reply = get(rig, path);
+        expect(reply.status == 404 && reply.error_code() == "history_disabled",
+               std::string("without --history, ") + path + " says it is off");
+    }
+    expect(rig.up("a").count() == 0 && rig.up("b").count() == 0, "history reaches no model");
+}
+
 } // namespace
 
 int main() {
     try {
+        history_is_the_routers();
         api_key_handling();
         admin_key_handling();
         cors_headers();

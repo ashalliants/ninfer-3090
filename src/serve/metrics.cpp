@@ -123,6 +123,11 @@ void Metrics::set_gpu_sampler(std::function<GpuSample()> sampler) {
     gpu_energy_total_ = 0.0;
 }
 
+GpuSample Metrics::gpu_sample() const {
+    std::lock_guard lock(gpu_mutex_);
+    return gpu_sampler_ ? gpu_sampler_() : GpuSample{};
+}
+
 void Metrics::first_token(const GenerationFirstTokenObservation& observation) {
     std::lock_guard lock(mutex_);
     requests_.ttft.observe(observation.prepare_seconds + observation.elapsed_since_submit_seconds);

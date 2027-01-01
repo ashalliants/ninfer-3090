@@ -12,6 +12,11 @@ add_library(ninfer_serve_profile STATIC serving_profile.cpp)
 ninfer_internal_includes(ninfer_serve_profile)
 target_link_libraries(ninfer_serve_profile PRIVATE ninfer_artifact)
 
+# --history: the SQLite file alone, so its test builds host-only.
+add_library(ninfer_serve_history STATIC history_store.cpp)
+ninfer_internal_includes(ninfer_serve_history)
+target_link_libraries(ninfer_serve_history PRIVATE ninfer_sqlite ninfer::json Threads::Threads)
+
 # The /dashboard page, embedded in the binary; no dependencies, so its test builds host-only.
 include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
 add_library(ninfer_serve_dashboard STATIC dashboard_page.cpp)
@@ -42,6 +47,8 @@ add_library(ninfer_serve STATIC
   request_log.cpp
   metrics.cpp
   http_server.cpp
+  history_http.cpp
+  history_recorder.cpp
   load_report.cpp
   slots_report.cpp
   openai_responses_http.cpp
@@ -54,6 +61,6 @@ add_library(ninfer_serve STATIC
 )
 ninfer_internal_includes(ninfer_serve)
 target_link_libraries(ninfer_serve
-  PUBLIC ninfer_engine ninfer_serve_security Threads::Threads ninfer::json ninfer::httplib
+  PUBLIC ninfer_engine ninfer_serve_security ninfer_serve_history Threads::Threads ninfer::json ninfer::httplib
   PRIVATE ninfer_serve_dashboard ninfer_serve_config_file ninfer_serve_profile ninfer_media_acquire ninfer_s3_object_store ninfer_product_logging ninfer_product_version ninfer_grammar
           ${NINFER_CUDART_TARGET})
