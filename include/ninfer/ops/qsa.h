@@ -189,12 +189,18 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
     std::int32_t max_tokens, DeviceExecutionView execution);
 
 /**
+ * Whether this build's QSA attention reads a cache of this format: Int8Group64 everywhere, and on sm_86
+ * and later RotatedInt8KeyInt4ValueGroup64 (rk8v4) and RotatedLloyd4KeyInt4Value (rk4v4) too.
+ */
+[[nodiscard]] bool qsa_attention_reads(KvCacheStorage storage) noexcept;
+
+/**
  * Op: QSA attention over selected blocks.
  *
  * Registered profiles: D 256 with (Hq, Hkv) = (24, 2) (Qwen3.8-Flash-Next, 12 query heads per KV
  * head), (24, 4) (Qwen4-27B, 6 per KV head) or (16, 2) (Qwen4-35B-A3B, 8 per KV head); the
- * Int8Group64 paged cache (keys in the Hadamard-prepared physical representation written by
- * kv_cache_append), the indexer geometry above (it supplies R and top).
+ * paged caches of qsa_attention_reads (keys in the Hadamard-prepared physical representation written
+ * by kv_cache_append), the indexer geometry above (it supplies R and top).
  *
  * Inputs: q BF16 [256, Hq, T] contiguous (already normalized and rotated), positions I32 [T],
  * selected I32 [top, T] and counts I32 [T] as produced by qsa_select_blocks (the caller guarantees
@@ -229,11 +235,11 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
                    WorkspaceArena& workspace, Tensor& out, DeviceExecutionView execution);
 
 /**
- * Minimum caller-owned scratch for every T in [min_tokens, max_tokens]. Invalid profiles or
- * intervals throw; a legal interval may return zero.
+ * Minimum caller-owned scratch for every T in [min_tokens, max_tokens], whatever the cache's format.
+ * Invalid profiles or intervals throw; a legal interval may return zero.
  */
 [[nodiscard]] std::size_t qsa_attention_workspace_capacity_bytes(
-    AttentionHeadGeometry heads, const QsaIndexerGeometry& geometry, KvCacheStorage storage,
-    std::int32_t min_tokens, std::int32_t max_tokens, DeviceExecutionView execution);
+    AttentionHeadGeometry heads, const QsaIndexerGeometry& geometry, std::int32_t min_tokens,
+    std::int32_t max_tokens, DeviceExecutionView execution);
 
 } // namespace ninfer::ops

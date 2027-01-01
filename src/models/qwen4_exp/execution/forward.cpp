@@ -502,7 +502,7 @@ std::size_t Forward::workspace_bytes(const TextConfig& c, std::int32_t columns, 
         ops::qsa_select_blocks_workspace_capacity_bytes(geometry, {max_visible_keys}, 1, columns, execution) +
         ops::qsa_attention_workspace_capacity_bytes({dim(c.attention.head_dim), dim(c.attention.heads),
                                                      dim(c.attention.kv_heads)},
-                                                    geometry, KvCacheStorage::Int8Group64, 1, columns, execution);
+                                                    geometry, 1, columns, execution);
     const std::size_t ple = c.ple ? std::size_t(c.ple->embed_dim) * t * bf + (w + h) * t * bf * 2 + w * t * bf * 2 : 0;
     const std::size_t moe = moe_workspace_bytes(c, columns, moe_precast_input);
     bytes += std::max({gdn, attention, ple, moe});
@@ -707,8 +707,7 @@ std::size_t Forward::call_workspace_bytes(std::int32_t columns, std::uint32_t ma
             r.scratch(ops::qsa_select_blocks_workspace_capacity_bytes(geometry, {max_visible_keys}, 1, columns, execution));
             r.alloc(D * NH * T * bf);
             r.scratch(ops::qsa_attention_workspace_capacity_bytes({dim(a.head_dim), dim(a.heads), dim(a.kv_heads)},
-                                                                  geometry, KvCacheStorage::Int8Group64, 1, columns,
-                                                                  execution));
+                                                                  geometry, 1, columns, execution));
             r.scratch(linear(p.output));
         }
         r.off = mixer_end; // layer(): the mixer's input and temporaries are released

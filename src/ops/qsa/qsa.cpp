@@ -6,6 +6,7 @@
 #include "ninfer/card_profile.h"
 #include "ninfer/ops/qsa.h"
 
+#include "core/paged_kv_storage.h"
 #include "ops/qsa/launch.h"
 
 #include <algorithm>
@@ -209,15 +210,15 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
     }
 }
 
+bool qsa_attention_reads(KvCacheStorage storage) noexcept { return qsa_kv_storage_registered(storage); }
+
 std::size_t qsa_attention_workspace_capacity_bytes(AttentionHeadGeometry heads,
                                                    const QsaIndexerGeometry& geometry,
-                                                   KvCacheStorage storage,
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens,
                                                    DeviceExecutionView execution) {
     require_heads(heads);
     require_geometry(geometry);
-    require(storage == KvCacheStorage::Int8Group64, "only the Int8Group64 cache is registered");
     require_interval(min_tokens, max_tokens);
     require_execution(execution);
     std::size_t bytes = 0;
@@ -252,21 +253,21 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
             "selected must be contiguous I32 [top, T]");
     require(contiguous(counts, DType::I32) && counts.numel() == tokens,
             "counts must be contiguous I32 [T]");
-    require(cache.storage == KvCacheStorage::Int8Group64 && cache.head_dim == kQsaHeadDim &&
-                cache.num_kv_heads == hkv,
-            "cache must be the Int8Group64 D256 profile with the call's Hkv");
+    require(qsa_kv_storage_registered(cache.storage) && cache.head_dim == kQsaHeadDim && cache.num_kv_heads == hkv,
+            "cache must be a registered D256 format (INT8; on sm_86 and later also rk8v4 or rk4v4) with the call's Hkv");
+    const PagedKVStorageLayout stored = paged_kv_storage_layout(cache.storage, kQsaHeadDim);
     const auto plane = [hkv](const Tensor& t, DType dtype, std::int32_t leading) {
         return contiguous(t, dtype) && t.ne[0] == leading && t.ne[1] == kPagedKVPageSize && t.ne[2] == hkv &&
                t.ne[3] >= 1;
     };
-    require(plane(cache.k_pages, DType::I8, kQsaHeadDim) &&
-                plane(cache.v_pages, DType::I8, kQsaHeadDim) &&
-                plane(cache.k_scale_pages, DType::FP16, kQsaHeadDim / 64) &&
-                plane(cache.v_scale_pages, DType::FP16, kQsaHeadDim / 64) &&
+    require(plane(cache.k_pages, stored.key.data_dtype, stored.key.data_leading_extent) &&
+                plane(cache.v_pages, stored.value.data_dtype, stored.value.data_leading_extent) &&
+                plane(cache.k_scale_pages, stored.key.scale_dtype, stored.key.scale_leading_extent) &&
+                plane(cache.v_scale_pages, stored.value.scale_dtype, stored.value.scale_leading_extent) &&
                 cache.v_pages.ne[3] == cache.k_pages.ne[3] &&
                 cache.k_scale_pages.ne[3] == cache.k_pages.ne[3] &&
                 cache.v_scale_pages.ne[3] == cache.k_pages.ne[3],
-            "cache planes must be I8 [256, 64, Hkv, pages] with FP16 [4, 64, Hkv, pages] scales");
+            "cache planes must be the format's (core/paged_kv_storage.h), [extent, 64, Hkv, pages]");
     require(contiguous(cache.block_table, DType::I32) && cache.block_table.numel() >= 1,
             "cache block_table must be contiguous I32 [pages]");
 

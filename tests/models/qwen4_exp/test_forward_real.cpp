@@ -148,6 +148,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/side_stream_delay.h"
 #include "models/qwen4_exp/execution/forward.h"
+#include "test_kv_cache.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/model.h"
@@ -297,14 +298,13 @@ struct Harness {
         }
         state.ple_slot = Tensor(p, DType::I32, {1}); // in the zeroed slack
 
-        // Int8Group64 K/V [256, 64, Hkv, pages] with FP16 scales [4, 64, Hkv, pages], and the pooled
+        // The layers' K/V planes (NINFER_TEST_QWEN4EXP_KV) and the pooled
         // index keys [Di / R, 64, 1, pages], through one identity block table.
         const std::int32_t pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t D = static_cast<std::int32_t>(c.attention.head_dim), Hkv = static_cast<std::int32_t>(c.attention.kv_heads);
-        const std::size_t codes  = std::size_t(D) * kPagedKVPageSize * Hkv * pages;
-        const std::size_t scales = std::size_t(D / 64) * kPagedKVPageSize * Hkv * pages * 2;
+        const ninfer::test::Qwen4KvPlanes planes = ninfer::test::qwen4_kv_planes(D, Hkv, pages);
         const std::size_t pooled = std::size_t(di / r) * kPagedKVPageSize * pages * 2;
-        const std::size_t layer_bytes = 2 * codes + 2 * scales + pooled;
+        const std::size_t layer_bytes = planes.bytes() + pooled;
         kv_backing = DeviceBuffer(c.attention_layers * layer_bytes + pages * sizeof(std::int32_t) + 4096);
         kv_backing.fill(0);
         std::vector<std::int32_t> table(static_cast<std::size_t>(pages));
@@ -316,19 +316,8 @@ struct Harness {
         kvp += (pages * sizeof(std::int32_t) + 255) / 256 * 256;
         kv.max_visible_keys = static_cast<std::uint32_t>(context);
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
-            PagedKVLayerView view;
-            view.k_pages = Tensor(kvp, DType::I8, {D, kPagedKVPageSize, Hkv, pages});
-            kvp += codes;
-            view.v_pages = Tensor(kvp, DType::I8, {D, kPagedKVPageSize, Hkv, pages});
-            kvp += codes;
-            view.k_scale_pages = Tensor(kvp, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pages});
-            kvp += scales;
-            view.v_scale_pages = Tensor(kvp, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pages});
-            kvp += scales;
-            view.block_table  = kv.block_table;
-            view.head_dim     = D;
-            view.num_kv_heads = Hkv;
-            view.storage      = KvCacheStorage::Int8Group64;
+            PagedKVLayerView view = planes.take(kvp);
+            view.block_table = kv.block_table;
             kv.layers.push_back(view);
             kv.pooled.emplace_back(kvp, DType::BF16, std::initializer_list<std::int32_t>{di / r, kPagedKVPageSize, 1, pages});
             kvp += pooled;
@@ -618,11 +607,10 @@ struct RowsHarness {
 
         const std::int32_t pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize, pool = pages * slots;
         const std::int32_t D = dims(c.attention.head_dim), Hkv = dims(c.attention.kv_heads);
-        const std::size_t codes  = std::size_t(D) * kPagedKVPageSize * Hkv * pool;
-        const std::size_t scales = std::size_t(D / 64) * kPagedKVPageSize * Hkv * pool * 2;
+        const ninfer::test::Qwen4KvPlanes planes = ninfer::test::qwen4_kv_planes(D, Hkv, pool);
         const std::size_t pooled = std::size_t(di / r) * kPagedKVPageSize * pool * 2;
         const std::size_t table_bytes = (std::size_t(pool) * 4 + 255) / 256 * 256;
-        kv_backing = DeviceBuffer(table_bytes + c.attention_layers * (2 * codes + 2 * scales + pooled) + 4096);
+        kv_backing = DeviceBuffer(table_bytes + c.attention_layers * (planes.bytes() + pooled) + 4096);
         kv_backing.fill(0);
         std::vector<std::int32_t> tables(static_cast<std::size_t>(pool));
         std::iota(tables.begin(), tables.end(), 0); // slot s, page i: s * pages + i
@@ -633,18 +621,7 @@ struct RowsHarness {
         kv.max_visible_keys = static_cast<std::uint32_t>(context);
         kvp += table_bytes;
         for (std::uint32_t l = 0; l < c.attention_layers; ++l) {
-            PagedKVLayerView view;
-            view.k_pages = Tensor(kvp, DType::I8, {D, kPagedKVPageSize, Hkv, pool});
-            kvp += codes;
-            view.v_pages = Tensor(kvp, DType::I8, {D, kPagedKVPageSize, Hkv, pool});
-            kvp += codes;
-            view.k_scale_pages = Tensor(kvp, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pool});
-            kvp += scales;
-            view.v_scale_pages = Tensor(kvp, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pool});
-            kvp += scales;
-            view.head_dim     = D;
-            view.num_kv_heads = Hkv;
-            view.storage      = KvCacheStorage::Int8Group64;
+            PagedKVLayerView view = planes.take(kvp);
             kv.layers.push_back(view);
             kv.pooled.emplace_back(kvp, DType::BF16, std::initializer_list<std::int32_t>{di / r, kPagedKVPageSize, 1, pool});
             kvp += pooled;

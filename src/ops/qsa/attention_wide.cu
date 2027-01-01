@@ -1,11 +1,13 @@
-// QSA attention, wide route (launch.h): one CTA per (column, KV head), unsplit, Int8Group64.
+// QSA attention, wide route (launch.h): one CTA per (column, KV head), unsplit, one instance per cache format
+// (kv_codec.cuh).
 // Adapted from Infernix fd2aa93c9f8bc716d7ec1fea3c36abba067ad8de src/ops/qsa/qsa_prompt.cu
 // (Apache-2.0): qsa_prompt_kernel<Int8Group64, Stages> and its launch rule. Modified for NInfer: the
-// INT8-G64 path only, one sequence, no page spaces, and the dense sentinel (count -1) replaced by an
-// explicit selection.
+// INT8-G64 path only, one sequence, no page spaces, the dense sentinel (count -1) replaced by an
+// explicit selection, and packed 4-bit rows, which are staged as stored and expand in registers.
 
 #include "core/device.h"
 #include "ops/common/smem_limit.h"
+#include "ops/qsa/kv_codec.cuh"
 #include "ops/qsa/launch.h"
 
 #include "ops/common/math.cuh"
@@ -34,19 +36,21 @@ constexpr int kQRow    = 2 * kD;
 constexpr int kWarps   = 4;
 constexpr int kThreads = kWarps * 32;
 constexpr int kRatio   = kQsaBlockTokens;
-constexpr int kGroups  = 4;
+constexpr int kGroups  = 4; // key scale groups per row
 constexpr float kMaxScale = 256.0f;
 
 // Stage: [K rows | V rows | K scales | V scales], 16 tokens each; rows keep 16-byte chunks swizzled.
-constexpr int kKeyBytes    = kD;
-constexpr int kValues      = kTile * kKeyBytes;
-constexpr int kKeyScales   = kValues + kTile * kD;
-constexpr int kValueScales = kKeyScales + kTile * 8;
-constexpr int kStageBytes  = kValueScales + kTile * 8;
+template <typename Kv>
+struct Stage {
+    static constexpr int kValues      = kTile * Kv::kKeyBytes;
+    static constexpr int kKeyScales   = kValues + kTile * Kv::kValueBytes;
+    static constexpr int kValueScales = kKeyScales + kTile * 2 * Kv::kKeyGroups;
+    static constexpr int kBytes       = kValueScales + kTile * 2 * Kv::kValueGroups;
+};
 
-template <int Stages>
+template <typename Kv, int Stages>
 __host__ __device__ constexpr int prompt_smem_bytes() {
-    constexpr int stages = kWarps * Stages * kStageBytes;
+    constexpr int stages = kWarps * Stages * Stage<Kv>::kBytes;
     constexpr int merge  = (kRows * kD + kWarps * kRows * 2) * 4;
     return kQRow * kRows + (stages > merge ? stages : merge);
 }
@@ -59,6 +63,12 @@ __device__ __forceinline__ int attended_token(int i, int count, const std::int32
     const int block_tokens = count * kRatio;
     if (i < block_tokens) { return list[i / kRatio] * kRatio + i % kRatio; }
     return (p + 1) / kRatio * kRatio + (i - block_tokens);
+}
+
+// Where the staged query holds dimension d, so that its fragments meet the key fragments ldmatrix returns: a lane's
+// 32-bit word is four consecutive INT8 dimensions, or eight packed ones, which two MMAs take in turn.
+__device__ __forceinline__ int packed_query_position(int d) {
+    return (d & ~31) + ((d & 4) != 0 ? 16 : 0) + ((d & 2) != 0 ? 8 : 0) + 2 * ((d >> 3) & 3) + (d & 1);
 }
 
 __device__ __forceinline__ int int8_query_position(int d) {
@@ -89,7 +99,7 @@ __device__ __forceinline__ void decode_v_pair(unsigned codes, __half2 scales, un
     odd                   = load_vec<unsigned>(&vo);
 }
 
-template <int Stages, int kHeads, int kKvHeads>
+template <typename Kv, int Stages, int kHeads, int kKvHeads>
 __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
     wide_attention_kernel(const bf16* __restrict__ q, const std::int8_t* __restrict__ k_pages,
                      const std::int8_t* __restrict__ v_pages, const __half* __restrict__ k_scales,
@@ -98,6 +108,8 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
                      const std::int32_t* __restrict__ counts, float scale, bf16* __restrict__ out) {
     constexpr int heads = kHeads, kv_heads = kKvHeads, group = kHeads / kKvHeads;
     static_assert(group * kv_heads == heads && group <= kRows, "a KV head's query heads fill at most 16 rows");
+    constexpr int kValues = Stage<Kv>::kValues, kKeyScales = Stage<Kv>::kKeyScales,
+                  kValueScales = Stage<Kv>::kValueScales, kStageBytes = Stage<Kv>::kBytes;
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
     extern __shared__ __align__(16) unsigned char smem[];
@@ -122,7 +134,7 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int d = lane + 32 * k;
-            const int e = int8_query_position(d);
+            const int e = Kv::kPackedKeys ? packed_query_position(d) : int8_query_position(d);
             unsigned char* at = q_s + swizzled(r, kQRow, e >> 3) + 2 * (e & 7);
             *reinterpret_cast<__half*>(at) = __float2half_rn(v[k]);
         }
@@ -142,24 +154,26 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
         const int page     = valid ? table[token >> kPagedKVPageShift] : 0;
         const std::size_t row_at =
             static_cast<std::size_t>(kv_head + kv_heads * page) * kPagedKVPageSize + (token & kPagedKVPageMask);
-        const auto copy_rows = [&](unsigned char* dst_rows, const std::int8_t* own_row) {
-            constexpr int Chunks = kD / 16;
-            const auto own       = reinterpret_cast<unsigned long long>(own_row);
+        const auto copy_rows = [&]<int RowBytes>(unsigned char* dst_rows, const std::int8_t* plane) {
+            constexpr int Chunks = RowBytes / 16;
+            const auto own       = reinterpret_cast<unsigned long long>(plane + row_at * RowBytes);
 #pragma unroll
             for (int j = 0; j < kTile * Chunks / 32; ++j) {
                 const int chunk = lane + 32 * j;
                 const int r = chunk / Chunks, c = chunk % Chunks;
                 const auto* src = reinterpret_cast<const unsigned char*>(__shfl_sync(FullMask, own, r));
                 const bool ok   = __shfl_sync(FullMask, static_cast<int>(valid), r) != 0;
-                cp_async_zfill<16, Cache::cg>(dst_rows + swizzled(r, kD, c), src + 16 * c, ok ? 16 : 0);
+                cp_async_zfill<16, Cache::cg>(dst_rows + swizzled(r, RowBytes, c), src + 16 * c, ok ? 16 : 0);
             }
         };
-        copy_rows(k_s, k_pages + row_at * kD);
-        copy_rows(v_s, v_pages + row_at * kD);
+        copy_rows.template operator()<Kv::kKeyBytes>(k_s, k_pages);
+        copy_rows.template operator()<Kv::kValueBytes>(v_s, v_pages);
         if (lane < 16) {
             cp_async_zfill<8>(k_s + kKeyScales + row * 8, k_scales + row_at * kGroups, valid ? 8 : 0);
         } else {
-            cp_async_zfill<8>(k_s + kValueScales + row * 8, v_scales + row_at * kGroups, valid ? 8 : 0);
+            constexpr int ScaleBytes = 2 * Kv::kValueGroups;
+            cp_async_zfill<ScaleBytes>(k_s + kValueScales + row * ScaleBytes, v_scales + row_at * Kv::kValueGroups,
+                                       valid ? ScaleBytes : 0);
         }
         cp_commit();
     };
@@ -191,7 +205,7 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
 #pragma unroll
             for (int j = 0; j < 4; ++j) { score[nt][j] = 0.0f; }
         }
-        constexpr int Steps = 16 / kGroups;
+        constexpr int Steps = Kv::kKeyBytes / 16 / kGroups; // key chunks per scale group
 #pragma unroll
         for (int g = 0; g < kGroups; ++g) {
             float acc[2][4];
@@ -203,15 +217,23 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
 #pragma unroll
             for (int kk = 0; kk < Steps; ++kk) {
                 const int kb = g * Steps + kk;
-                unsigned a[4];
-                query_fragment(kb, a);
                 unsigned r0, r1;
-                ldmatrix_x2(r0, r1, smem_addr(k_s + swizzled(lane & 15, kKeyBytes, kb)));
-                unsigned lo, hi;
-                widen_codes(r0, lo, hi);
-                mma_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[0], a[1], a[2], a[3], lo, hi);
-                widen_codes(r1, lo, hi);
-                mma_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[0], a[1], a[2], a[3], lo, hi);
+                ldmatrix_x2(r0, r1, smem_addr(k_s + swizzled(lane & 15, Kv::kKeyBytes, kb)));
+                const auto accumulate = [&](int query_chunk, unsigned codes0, unsigned codes1) {
+                    unsigned a[4];
+                    query_fragment(query_chunk, a);
+                    unsigned lo, hi;
+                    widen_codes(codes0, lo, hi);
+                    mma_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[0], a[1], a[2], a[3], lo, hi);
+                    widen_codes(codes1, lo, hi);
+                    mma_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[0], a[1], a[2], a[3], lo, hi);
+                };
+                if constexpr (Kv::kPackedKeys) {
+                    accumulate(2 * kb, kv_cache_lloyd4_expand4(r0 & 0xFFFFU), kv_cache_lloyd4_expand4(r1 & 0xFFFFU));
+                    accumulate(2 * kb + 1, kv_cache_lloyd4_expand4(r0 >> 16), kv_cache_lloyd4_expand4(r1 >> 16));
+                } else {
+                    accumulate(kb, r0, r1);
+                }
             }
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
@@ -265,11 +287,12 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
                 o[b][h][3] *= alpha1;
             }
         }
-        float own;
-        {
+        float own = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kTile * Kv::kValueGroups / 64; ++j) {
             const __half* vs   = reinterpret_cast<const __half*>(k_s + kValueScales);
-            const __half2 pair = load_vec<__half2>(&vs[2 * lane]);
-            own                = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+            const __half2 pair = load_vec<__half2>(&vs[2 * (lane + 32 * j)]);
+            own                = fmaxf(own, fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair))));
         }
         const float vmax = warp_max(own, FullMask);
         int shift        = 0;
@@ -284,25 +307,36 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
         const int v_mat = lane >> 3, v_rin = lane & 7;
         const int v_row = v_rin + ((v_mat & 1) << 3);
         const auto value_scale = [&](int key, int g) {
-            return reinterpret_cast<const __half*>(k_s + kValueScales)[key * kGroups + g];
+            return reinterpret_cast<const __half*>(k_s + kValueScales)[key * Kv::kValueGroups + g];
         };
 #pragma unroll
-        for (int db = 0; db < 16; db += 2) {
+        for (int db = 0; db < Kv::kValueBytes / 16; db += 2) {
             unsigned r[4];
-            ldmatrix_x4_t(r[0], r[1], r[2], r[3], smem_addr(v_s + swizzled(v_row, kD, db + (v_mat >> 1))));
+            ldmatrix_x4_t(r[0], r[1], r[2], r[3], smem_addr(v_s + swizzled(v_row, Kv::kValueBytes, db + (v_mat >> 1))));
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int g       = (db + h) * kGroups / 16;
+                const int g       = (db + h) * Kv::kValueGroups / (Kv::kValueBytes / 16);
                 const int key     = 2 * lid;
                 const __half2 s01 = __hmul2(__halves2half2(value_scale(key, g), value_scale(key + 1, g)), down);
                 const __half2 s89 = __hmul2(__halves2half2(value_scale(key + 8, g), value_scale(key + 9, g)), down);
-                unsigned e0, o0, e1, o1;
-                decode_v_pair(r[2 * h], s01, e0, o0);
-                decode_v_pair(r[2 * h + 1], s89, e1, o1);
-                float* even = o[db + h][0];
-                float* odd  = o[db + h][1];
-                mma_f16(even[0], even[1], even[2], even[3], pa[0], pa[1], pa[2], pa[3], e0, e1);
-                mma_f16(odd[0], odd[1], odd[2], odd[3], pa[0], pa[1], pa[2], pa[3], o0, o1);
+                if constexpr (Kv::kPackedValues) {
+#pragma unroll
+                    for (int n = 0; n < 4; ++n) {
+                        const __half2 b0 = __hmul2(qsa_packed_values(r[2 * h], n), s01);
+                        const __half2 b1 = __hmul2(qsa_packed_values(r[2 * h + 1], n), s89);
+                        float* acc       = o[2 * (db + h) + (n >> 1)][n & 1];
+                        mma_f16(acc[0], acc[1], acc[2], acc[3], pa[0], pa[1], pa[2], pa[3], load_vec<unsigned>(&b0),
+                                load_vec<unsigned>(&b1));
+                    }
+                } else {
+                    unsigned e0, o0, e1, o1;
+                    decode_v_pair(r[2 * h], s01, e0, o0);
+                    decode_v_pair(r[2 * h + 1], s89, e1, o1);
+                    float* even = o[db + h][0];
+                    float* odd  = o[db + h][1];
+                    mma_f16(even[0], even[1], even[2], even[3], pa[0], pa[1], pa[2], pa[3], e0, e1);
+                    mma_f16(odd[0], odd[1], odd[2], odd[3], pa[0], pa[1], pa[2], pa[3], o0, o1);
+                }
             }
         }
     };
@@ -363,7 +397,7 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
                     for (int j = 0; j < 4; ++j) {
                         const int upper = j >> 1;
                         const int row   = gid + 8 * upper;
-                        const int d     = 16 * b + 4 * lid + 2 * (j & 1) + h;
+                        const int d     = Kv::output_dim(2 * b + h, 2 * lid + (j & 1));
                         const bool live = (upper ? m1 : m0) != -CUDART_INF_F;
                         float& a        = rows[row * kD + d];
                         if (w == 0) {
@@ -392,18 +426,18 @@ __global__ void __launch_bounds__(kThreads, Stages == 1 ? 2 : 1)
     }
 }
 
-template <int Stages, int kHeads, int kKvHeads>
+template <typename Kv, int Stages, int kHeads, int kKvHeads>
 void run(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
          const PagedKVLayerView& cache, Tensor& out, cudaStream_t stream) {
-    constexpr int bytes = prompt_smem_bytes<Stages>();
+    constexpr int bytes = prompt_smem_bytes<Kv, Stages>();
     static_assert(bytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool configured = cuda_device_value_once([&] {
-        return cudaFuncSetAttribute(wide_attention_kernel<Stages, kHeads, kKvHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        return cudaFuncSetAttribute(wide_attention_kernel<Kv, Stages, kHeads, kKvHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     bytes) == cudaSuccess;
     });
     if (!configured) { throw std::runtime_error("qsa wide attention: cannot reserve shared memory"); }
     const dim3 grid(static_cast<unsigned>(q.ne[2]), kKvHeads);
-    wide_attention_kernel<Stages, kHeads, kKvHeads><<<grid, kThreads, bytes, stream>>>(
+    wide_attention_kernel<Kv, Stages, kHeads, kKvHeads><<<grid, kThreads, bytes, stream>>>(
         static_cast<const bf16*>(q.data), static_cast<const std::int8_t*>(cache.k_pages.data),
         static_cast<const std::int8_t*>(cache.v_pages.data), static_cast<const __half*>(cache.k_scale_pages.data),
         static_cast<const __half*>(cache.v_scale_pages.data), static_cast<const std::int32_t*>(cache.block_table.data),
@@ -411,14 +445,30 @@ void run(const Tensor& q, const Tensor& positions, const Tensor& selected, const
         static_cast<const std::int32_t*>(counts.data), scale, static_cast<bf16*>(out.data));
 }
 
-template <int kHeads, int kKvHeads>
+template <typename Kv, int kHeads, int kKvHeads>
 void run_heads(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
                const PagedKVLayerView& cache, Tensor& out, std::int32_t sms, cudaStream_t stream) {
-    constexpr bool two_ctas = 2 * (prompt_smem_bytes<1>() + 1024) <= kSharedBytesPerSm;
+    constexpr bool two_ctas = 2 * (prompt_smem_bytes<Kv, 1>() + 1024) <= kSharedBytesPerSm;
     if (two_ctas && q.ne[2] * kKvHeads >= sms) {
-        run<1, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
+        run<Kv, 1, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
     } else {
-        run<2, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
+        run<Kv, 2, kHeads, kKvHeads>(q, positions, selected, counts, scale, cache, out, stream);
+    }
+}
+
+template <KvCacheStorage S>
+void run_format(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
+                const PagedKVLayerView& cache, Tensor& out, std::int32_t sms, cudaStream_t stream) {
+    using Kv              = QsaKvCodec<S>;
+    const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
+    if (query_heads == 24 && kv_heads == 2) {
+        run_heads<Kv, 24, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    } else if (query_heads == 24 && kv_heads == 4) {
+        run_heads<Kv, 24, 4>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    } else if (query_heads == 16 && kv_heads == 2) {
+        run_heads<Kv, 16, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    } else {
+        throw std::invalid_argument("qsa wide attention: no instance for these head counts");
     }
 }
 
@@ -427,15 +477,20 @@ void run_heads(const Tensor& q, const Tensor& positions, const Tensor& selected,
 void qsa_attention_wide_launch(const Tensor& q, const Tensor& positions, const Tensor& selected,
                                const Tensor& counts, float scale, const PagedKVLayerView& cache,
                                Tensor& out, std::int32_t sms, cudaStream_t stream) {
-    const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
-    if (query_heads == 24 && kv_heads == 2) {
-        run_heads<24, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
-    } else if (query_heads == 24 && kv_heads == 4) {
-        run_heads<24, 4>(q, positions, selected, counts, scale, cache, out, sms, stream);
-    } else if (query_heads == 16 && kv_heads == 2) {
-        run_heads<16, 2>(q, positions, selected, counts, scale, cache, out, sms, stream);
-    } else {
-        throw std::invalid_argument("qsa wide attention: no instance for these head counts");
+    const auto launch = [&]<KvCacheStorage S>() {
+        run_format<S>(q, positions, selected, counts, scale, cache, out, sms, stream);
+    };
+    switch (cache.storage) {
+    case KvCacheStorage::Int8Group64: launch.template operator()<KvCacheStorage::Int8Group64>(); break;
+#if !defined(NINFER_SM70)
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        launch.template operator()<KvCacheStorage::RotatedInt8KeyInt4ValueGroup64>();
+        break;
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        launch.template operator()<KvCacheStorage::RotatedLloyd4KeyInt4Value>();
+        break;
+#endif
+    default: throw std::invalid_argument("qsa wide attention: no instance for this cache format");
     }
     const cudaError_t error = cudaGetLastError();
     if (error != cudaSuccess) { throw std::runtime_error(std::string("qsa wide attention: ") + cudaGetErrorString(error)); }

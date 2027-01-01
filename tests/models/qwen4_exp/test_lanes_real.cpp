@@ -16,7 +16,7 @@
 //                 The cached prompt is 8,192 tokens, a prefill call boundary: a resume where the cold
 //                 prefill has no call boundary may differ in greedy ids (test_engine_real.cpp, cache_check).
 //
-//   ninfer_qwen4_exp_lanes_real_test --exact [--mtp K] [--generate N] [--cache] [--max-context N]
+//   ninfer_qwen4_exp_lanes_real_test --exact [--mtp K] [--generate N] [--cache] [--max-context N] [--byte-ids]
 //
 // With --concurrency above 2 the pairs run rounds of fewer rows than the Engine has lanes. On a model
 // with PLE (Qwen4-35B-A3B) that is the case where the rows verify flattens only the round's rows of
@@ -33,6 +33,7 @@
 // deterministic ids, not language), different per length.
 
 #include "models/qwen4_exp/execution/forward.h"
+#include "test_kv_cache.h"
 #include "ninfer/engine.h"
 #include "ninfer/types.h"
 
@@ -81,12 +82,16 @@ void wait_for_ram(double before) {
     std::printf("available RAM %.1f GiB (%.1f before the Engine)\n", now, before);
 }
 
+// --byte-ids: prompts of the 256 byte tokens, the only ordinary ones in a synthetic checkpoint
+// (tests/convert/qwen4_exp_synthetic.py).
+bool g_byte_ids = false;
+
 std::vector<TokenId> synthetic(std::size_t length, std::uint32_t seed) {
     std::vector<TokenId> out;
     std::uint64_t state = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(seed) * 0xBF58476D1CE4E5B9ULL);
     for (std::size_t i = 0; i < length; ++i) {
         state = state * 6364136223846793005ULL + 1442695040888963407ULL;
-        out.push_back(static_cast<TokenId>(2'000 + (state >> 40) % 9'000));
+        out.push_back(static_cast<TokenId>(g_byte_ids ? (state >> 40) % 256 : 2'000 + (state >> 40) % 9'000));
     }
     return out;
 }
@@ -119,7 +124,7 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     options.kv_capacity                  = KvCapacityPolicy::explicit_capacity(max_context);
     options.max_concurrency              = lanes;
     options.prefill_chunk                = 1024;
-    options.kv_cache                     = KvCacheStorage::Int8Group64;
+    options.kv_cache                     = ninfer::test::qwen4_kv_storage();
     options.context_cache.enabled        = cache;
     options.context_cache.host_capacity_bytes = cache ? std::optional<std::size_t>(2ULL << 30) : std::optional<std::size_t>(0);
     options.pending_timeout_ms           = 3'600'000;
@@ -251,6 +256,8 @@ Options parse(const std::vector<std::string>& args) {
             o.lanes = value();
         } else if (args[i] == "--resume-alone") {
             o.resume_alone = true;
+        } else if (args[i] == "--byte-ids") {
+            g_byte_ids = true;
         } else if (args[i] == "--cache") {
             o.cache = true;
         } else {

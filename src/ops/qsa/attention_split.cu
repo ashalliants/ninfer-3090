@@ -1,5 +1,5 @@
 // QSA attention, split route (launch.h): calls too narrow to fill the SMs split each column's key
-// list; Int8Group64 cache, D256, one instance per registered (Hq, Hkv) pair (launch.h).
+// list; D256, one instance per registered (Hq, Hkv) pair and cache format (launch.h, kv_codec.cuh).
 // Adapted from Infernix fd2aa93c9f8bc716d7ec1fea3c36abba067ad8de src/ops/qsa/qsa_prompt.cu and
 // src/ops/qsa/qsa.cu (Apache-2.0): one CTA per (split, KV head, column) computes the KV head's
 // query heads padded to 16 MMA rows, each warp sweeping its own 16-token tiles with its own online
@@ -7,13 +7,15 @@
 // NInfer: sm_86 m16n8k16 FP16 MMA throughout. QK multiplies the FP16 Hadamard-prepared query by
 // the exact FP16 key codes (a dimension order chosen so each thread's fragment is one 32-bit word
 // of codes) and applies the key group scales to the FP32 partials; PV multiplies probabilities
-// pre-scaled by the value group scales by exact FP16 value codes read with ldmatrix.trans.
+// pre-scaled by the value group scales by exact FP16 value codes read with ldmatrix.trans. Packed
+// 4-bit rows are staged as stored and expand in registers.
 
 #include "core/device.h"
 #include "ops/common/math.cuh"
 #include "ops/common/smem_limit.h"
 #include "ops/common/warp.cuh"
 #include "ops/linear/common/sm70_tensor_core.h"
+#include "ops/qsa/kv_codec.cuh"
 #include "ops/qsa/launch.h"
 
 #include "ops/common/memory.cuh"
@@ -42,9 +44,8 @@ constexpr int kWarps    = 4;
 constexpr int kThreads  = 32 * kWarps;
 constexpr int kTile     = 16; // tokens per warp tile
 constexpr int kMaxTiles = (kQsaMaxAttended + kTile - 1) / kTile;
-constexpr int kCodeRow  = kD + 16;   // bytes per staged code row (bank-conflict-free fragments)
 constexpr int kQRow     = kD + 16;   // FP16 elements per staged query row
-constexpr int kGroups   = kD / 64;   // scale groups per row
+constexpr int kGroups   = kD / 64;   // key scale groups per row
 constexpr unsigned kAll = 0xffffffffU;
 constexpr float kLog2e  = 1.4426950408889634F;
 
@@ -55,19 +56,21 @@ void check_launch(const char* what) {
     }
 }
 
+// The 16 spare bytes of a code row keep a warp's fragment loads on distinct banks.
+template <typename Kv>
 struct alignas(16) Stage {
-    std::int8_t k[kTile][kCodeRow];
-    std::int8_t v[kTile][kCodeRow];
-    __half k_scale[kTile][kGroups];
-    __half v_scale[kTile][kGroups];
+    std::int8_t k[kTile][Kv::kKeyBytes + 16];
+    std::int8_t v[kTile][Kv::kValueBytes + 16];
+    __half k_scale[kTile][Kv::kKeyGroups];
+    __half v_scale[kTile][Kv::kValueGroups];
 };
 
 // kGroup: the query heads per KV head (12, 6 or 8), padded to 16 MMA rows.
-template <int Stages, int kGroup>
+template <typename Kv, int Stages, int kGroup>
 struct Shared {
     __half q[16][kQRow];
     union {
-        Stage stage[kWarps][Stages];
+        Stage<Kv> stage[kWarps][Stages];
         float merge[2][kGroup][kD]; // two warps' output rows during the merge rounds
     };
     float row_max[kWarps][16];
@@ -115,8 +118,8 @@ struct Planes {
 };
 
 // Stage tile `tile` of the list into `st` (zero-filled past the list).
-template <int kHkv>
-__device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int kv_head,
+template <typename Kv, int kHkv>
+__device__ __forceinline__ void stage_tile(Stage<Kv>& st, const Planes& planes, int kv_head,
                                            const std::int32_t* __restrict__ ids, int count,
                                            int tail_begin, int length, int tile, int lane) {
     // Lanes 0..15 resolve the tile's tokens to cache rows.
@@ -161,32 +164,44 @@ __device__ __forceinline__ void stage_tile(Stage& st, const Planes& planes, int 
     }
     return;
 #endif
-    // Codes: 16 tokens x 256 B per plane = 256 chunks of 16 B per plane.
+    // Codes: 16 tokens x 256 B per INT8 plane (128 B packed) = 256 (128) chunks of 16 B. Planes with
+    // rows of one size share the row lookups.
+    const auto copy_codes = [&]<int RowBytes, bool Keys, bool Values>() {
+        constexpr int kParts = RowBytes / 16;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int chunk = lane + 32 * j;
-        const int token = chunk >> 4, part = chunk & 15;
-        const int r     = __shfl_sync(kAll, row, token);
-        const int ok    = __shfl_sync(kAll, live, token);
-        const std::int64_t offset = static_cast<std::int64_t>(r) * kD + part * 16;
-        cp_async_zfill<16>(&st.k[token][part * 16], planes.k + offset, ok ? 16 : 0);
-        cp_async_zfill<16>(&st.v[token][part * 16], planes.v + offset, ok ? 16 : 0);
+        for (int j = 0; j < kTile * kParts / 32; ++j) {
+            const int chunk = lane + 32 * j;
+            const int token = chunk / kParts, part = chunk % kParts;
+            const int r     = __shfl_sync(kAll, row, token);
+            const int ok    = __shfl_sync(kAll, live, token);
+            const std::int64_t offset = static_cast<std::int64_t>(r) * RowBytes + part * 16;
+            if constexpr (Keys) { cp_async_zfill<16>(&st.k[token][part * 16], planes.k + offset, ok ? 16 : 0); }
+            if constexpr (Values) { cp_async_zfill<16>(&st.v[token][part * 16], planes.v + offset, ok ? 16 : 0); }
+        }
+    };
+    if constexpr (Kv::kKeyBytes == Kv::kValueBytes) {
+        copy_codes.template operator()<Kv::kKeyBytes, true, true>();
+    } else {
+        copy_codes.template operator()<Kv::kKeyBytes, true, false>();
+        copy_codes.template operator()<Kv::kValueBytes, false, true>();
     }
-    // Scales: 8 B per token and plane.
+    // Scales: 2 B per token and group.
     {
         const int token = lane & 15;
         const int r     = __shfl_sync(kAll, row, token);
         const int ok    = __shfl_sync(kAll, live, token);
-        const std::int64_t offset = static_cast<std::int64_t>(r) * kGroups;
         if (lane < 16) {
-            cp_async_zfill<8>(&st.k_scale[token][0], planes.k_scale + offset, ok ? 8 : 0);
+            cp_async_zfill<8>(&st.k_scale[token][0], planes.k_scale + static_cast<std::int64_t>(r) * Kv::kKeyGroups,
+                              ok ? 8 : 0);
         } else {
-            cp_async_zfill<8>(&st.v_scale[token][0], planes.v_scale + offset, ok ? 8 : 0);
+            constexpr int kBytes = 2 * Kv::kValueGroups;
+            cp_async_zfill<kBytes>(&st.v_scale[token][0],
+                                   planes.v_scale + static_cast<std::int64_t>(r) * Kv::kValueGroups, ok ? kBytes : 0);
         }
     }
 }
 
-template <int Stages, int kHq, int kHkv>
+template <typename Kv, int Stages, int kHq, int kHkv>
 __global__ void __launch_bounds__(kThreads)
     attention_kernel(const bf16* __restrict__ q, const std::int32_t* __restrict__ positions,
                      const std::int32_t* __restrict__ selected,
@@ -195,7 +210,7 @@ __global__ void __launch_bounds__(kThreads)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     constexpr int kGroup = kHq / kHkv;
     static_assert(kGroup * kHkv == kHq && kGroup <= 16, "a KV head's query heads fill at most 16 MMA rows");
-    auto& sh            = *reinterpret_cast<Shared<Stages, kGroup>*>(smem_raw);
+    auto& sh            = *reinterpret_cast<Shared<Kv, Stages, kGroup>*>(smem_raw);
     const int split     = blockIdx.x;
     const int kv_head   = blockIdx.y;
     const int column    = blockIdx.z;
@@ -281,12 +296,12 @@ __global__ void __launch_bounds__(kThreads)
     float m_lo = -CUDART_INF_F, m_hi = -CUDART_INF_F; // running max of rows g and g + 8 (log2 units)
     float l_lo = 0.0F, l_hi = 0.0F;           // this thread's partial row sums
 
-    Stage* stages = sh.stage[warp];
+    Stage<Kv>* stages = sh.stage[warp];
     int issued    = tile_begin + warp;
 #pragma unroll
     for (int s = 0; s < Stages - 1; ++s) {
         if (issued + s * kWarps < tile_end) {
-            stage_tile<kHkv>(stages[s], planes, kv_head, ids, count, tail_begin, length,
+            stage_tile<Kv, kHkv>(stages[s], planes, kv_head, ids, count, tail_begin, length,
                        issued + s * kWarps, lane);
         }
         cp_commit();
@@ -296,18 +311,18 @@ __global__ void __launch_bounds__(kThreads)
         if constexpr (Stages > 1) {
             const int ahead = tile + (Stages - 1) * kWarps;
             if (ahead < tile_end) {
-                stage_tile<kHkv>(stages[(slot + Stages - 1) % Stages], planes, kv_head, ids, count,
+                stage_tile<Kv, kHkv>(stages[(slot + Stages - 1) % Stages], planes, kv_head, ids, count,
                            tail_begin, length, ahead, lane);
             }
             cp_commit();
             cp_wait<Stages - 1>();
         } else {
-            stage_tile<kHkv>(stages[0], planes, kv_head, ids, count, tail_begin, length, tile, lane);
+            stage_tile<Kv, kHkv>(stages[0], planes, kv_head, ids, count, tail_begin, length, tile, lane);
             cp_commit();
             cp_wait<0>();
         }
         __syncwarp();
-        const Stage& st = stages[slot];
+        const Stage<Kv>& st = stages[slot];
 
         // S = Q K^T over 16 tokens, group by group.
         float s_acc[2][4] = {{0.0F, 0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F, 0.0F}};
@@ -374,8 +389,14 @@ __global__ void __launch_bounds__(kThreads)
                 const uint2 hi = *reinterpret_cast<const uint2*>(&sh.q[g + 8][d]);
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    const unsigned word =
-                        *reinterpret_cast<const unsigned*>(&st.k[8 * nt + g][d]) ^ 0x80808080U;
+                    unsigned word;
+                    if constexpr (Kv::kPackedKeys) {
+                        word = kv_cache_lloyd4_expand4(
+                            *reinterpret_cast<const std::uint16_t*>(&st.k[8 * nt + g][d / 2]));
+                    } else {
+                        word = *reinterpret_cast<const unsigned*>(&st.k[8 * nt + g][d]);
+                    }
+                    word ^= 0x80808080U;
                     const unsigned b0 = codes_to_half2(word, 0x4140U);
                     const unsigned b1 = codes_to_half2(word, 0x4342U);
                     mma_f16(c[nt][0], c[nt][1], c[nt][2], c[nt][3], lo.x, hi.x, lo.y, hi.y, b0, b1);
@@ -437,8 +458,12 @@ __global__ void __launch_bounds__(kThreads)
         }
 
         // O += (P x value scale) V: tokens 2q, 2q+1 (n-tile 0) and 2q+8, 2q+9 (n-tile 1).
+        // ldmatrix.trans reads four 8x8 b16 matrices: tokens 0-7 and 8-15 by two 16-byte chunks.
+        const int mat   = lane >> 3;
+        const int token = (lane & 7) + 8 * (mat & 1);
+        [[maybe_unused]] unsigned packed[4];
 #pragma unroll
-        for (int group = 0; group < kGroups; ++group) {
+        for (int group = 0; group < Kv::kValueGroups; ++group) {
             const float v0 = __half2float(st.v_scale[2 * quad][group]);
             const float v1 = __half2float(st.v_scale[2 * quad + 1][group]);
             const float v2 = __half2float(st.v_scale[8 + 2 * quad][group]);
@@ -482,27 +507,41 @@ __global__ void __launch_bounds__(kThreads)
                 }
             }
 #else
+            if constexpr (Kv::kPackedValues) {
+                // A 16-byte chunk holds one 32-dimension group, four dimensions to a b16 element: each
+                // ldmatrix reads the chunks of this group and the next.
+                if ((group & 1) == 0) {
+                    ldmatrix_x4_t(packed[0], packed[1], packed[2], packed[3],
+                                  smem_addr(&st.v[token][16 * (group + (mat >> 1))]));
+                }
+                const unsigned w0 = packed[2 * (group & 1)], w1 = packed[2 * (group & 1) + 1];
 #pragma unroll
-            for (int chunk = 0; chunk < 2; ++chunk) {
-                // ldmatrix.trans of four 8x8 b16 matrices: tokens 0-7 / 8-15 by dims
-                // [base, base + 16) and [base + 16, base + 32).
-                const int base  = 64 * group + 32 * chunk;
-                const int mat   = lane >> 3;
-                const int token = (lane & 7) + 8 * (mat & 1);
-                const int dim   = base + 16 * (mat >> 1);
-                unsigned r0, r1, r2, r3;
-                ldmatrix_x4_t(r0, r1, r2, r3, smem_addr(&st.v[token][dim]));
-                const unsigned w[4] = {r0 ^ 0x80808080U, r1 ^ 0x80808080U, r2 ^ 0x80808080U,
-                                       r3 ^ 0x80808080U};
+                for (int n = 0; n < 4; ++n) {
+                    const __half2 b0 = qsa_packed_values(w0, n), b1 = qsa_packed_values(w1, n);
+                    float* acc       = o[group * 4 + n];
+                    mma_f16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, load_vec<unsigned>(&b0),
+                            load_vec<unsigned>(&b1));
+                }
+            } else {
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    // Dims [base, base + 16) and [base + 16, base + 32).
+                    const int base = 64 * group + 32 * chunk;
+                    const int dim  = base + 16 * (mat >> 1);
+                    unsigned r0, r1, r2, r3;
+                    ldmatrix_x4_t(r0, r1, r2, r3, smem_addr(&st.v[token][dim]));
+                    const unsigned w[4] = {r0 ^ 0x80808080U, r1 ^ 0x80808080U, r2 ^ 0x80808080U,
+                                           r3 ^ 0x80808080U};
 #pragma unroll
-                    for (int parity = 0; parity < 2; ++parity) {
-                        const unsigned selector = parity == 0 ? 0x4240U : 0x4341U;
-                        const unsigned b0       = codes_to_half2(w[2 * sub], selector);
-                        const unsigned b1       = codes_to_half2(w[2 * sub + 1], selector);
-                        float* acc = o[((group * 2 + chunk) * 2 + sub) * 2 + parity];
-                        mma_f16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+                    for (int sub = 0; sub < 2; ++sub) {
+#pragma unroll
+                        for (int parity = 0; parity < 2; ++parity) {
+                            const unsigned selector = parity == 0 ? 0x4240U : 0x4341U;
+                            const unsigned b0       = codes_to_half2(w[2 * sub], selector);
+                            const unsigned b1       = codes_to_half2(w[2 * sub + 1], selector);
+                            float* acc = o[((group * 2 + chunk) * 2 + sub) * 2 + parity];
+                            mma_f16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+                        }
                     }
                 }
             }
@@ -552,11 +591,8 @@ __global__ void __launch_bounds__(kThreads)
         }
     }
 
-    // Output element (row, tile i, entry e): dims base + 2 (2 quad + e % 2) + parity.
-    const auto dim_of = [&](int i, int e) {
-        const int parity = i & 1, sub = (i >> 1) & 1, chunk = (i >> 2) & 1, group = i >> 3;
-        return 64 * group + 32 * chunk + 16 * sub + 2 * (2 * quad + (e & 1)) + parity;
-    };
+    // Output element (row, accumulator i, entry e) is at MMA output column 2 quad + e % 2.
+    const auto dim_of = [&](int i, int e) { return Kv::output_dim(i, 2 * quad + (e & 1)); };
     // Two merge rounds: warps 2, 3 deposit, warps 0, 1 add; warp 1 deposits, warp 0 adds.
 #pragma unroll
     for (int round = 0; round < 2; ++round) {
@@ -1090,26 +1126,26 @@ void launch_attention_hmma8(const dim3& grid, const bf16* q, const std::int32_t*
 }
 #endif
 
-template <int Stages, int kHq, int kHkv>
+template <typename Kv, int Stages, int kHq, int kHkv>
 void launch_attention(const dim3& grid, const bf16* q, const std::int32_t* positions,
                       const std::int32_t* selected, const std::int32_t* counts,
                       const Planes& planes, float scale_log2, int tiles_per_split, float* partial,
                       bf16* out, cudaStream_t stream) {
-    constexpr int kBytes = static_cast<int>(sizeof(Shared<Stages, kHq / kHkv>));
+    constexpr int kBytes = static_cast<int>(sizeof(Shared<Kv, Stages, kHq / kHkv>));
     static_assert(kBytes <= kMaxDynamicSharedBytes, "exceeds the target's per-block shared memory");
     const bool reserved = cuda_device_value_once([] {
-        return cudaFuncSetAttribute(attention_kernel<Stages, kHq, kHkv>,
+        return cudaFuncSetAttribute(attention_kernel<Kv, Stages, kHq, kHkv>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     kBytes) == cudaSuccess;
     });
     if (!reserved) { throw std::runtime_error("qsa attention: cannot reserve shared memory"); }
-    attention_kernel<Stages, kHq, kHkv><<<grid, kThreads, kBytes, stream>>>(
+    attention_kernel<Kv, Stages, kHq, kHkv><<<grid, kThreads, kBytes, stream>>>(
         q, positions, selected, counts, planes, scale_log2, tiles_per_split, partial, out);
 }
 
 constexpr int kStages = 2;
 
-template <int kHq, int kHkv>
+template <typename Kv, int kHq, int kHkv>
 void launch_split(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts,
                   float scale, const Planes& planes, const QsaAttentionPlan& plan, float* partial, Tensor& out,
                   cudaStream_t stream) {
@@ -1134,7 +1170,7 @@ void launch_split(const Tensor& q, const Tensor& positions, const Tensor& select
         }
     }
 #endif
-    launch_attention<kStages, kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
+    launch_attention<Kv, kStages, kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
                                          static_cast<const std::int32_t*>(positions.data),
                                          static_cast<const std::int32_t*>(selected.data),
                                          static_cast<const std::int32_t*>(counts.data), planes,
@@ -1145,6 +1181,23 @@ void launch_split(const Tensor& q, const Tensor& positions, const Tensor& select
         merge_kernel<kHq><<<dim3(kHq, tokens), kD, 0, stream>>>(partial, plan.splits, tokens,
                                                                static_cast<bf16*>(out.data));
         check_launch("attention merge");
+    }
+}
+
+template <KvCacheStorage S>
+void launch_heads(const Tensor& q, const Tensor& positions, const Tensor& selected, const Tensor& counts, float scale,
+                  const Planes& planes, std::int32_t kv_heads, const QsaAttentionPlan& plan, float* partial,
+                  Tensor& out, cudaStream_t stream) {
+    using Kv              = QsaKvCodec<S>;
+    const int query_heads = q.ne[1];
+    if (query_heads == 24 && kv_heads == 2) {
+        launch_split<Kv, 24, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else if (query_heads == 24 && kv_heads == 4) {
+        launch_split<Kv, 24, 4>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else if (query_heads == 16 && kv_heads == 2) {
+        launch_split<Kv, 16, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
+    } else {
+        throw std::invalid_argument("qsa attention: no split instance for these head counts");
     }
 }
 
@@ -1193,15 +1246,20 @@ void qsa_attention_split_launch(const Tensor& q, const Tensor& positions, const 
                         static_cast<const __half*>(cache.k_scale_pages.data),
                         static_cast<const __half*>(cache.v_scale_pages.data),
                         static_cast<const std::int32_t*>(cache.block_table.data)};
-    const int query_heads = q.ne[1], kv_heads = cache.num_kv_heads;
-    if (query_heads == 24 && kv_heads == 2) {
-        launch_split<24, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
-    } else if (query_heads == 24 && kv_heads == 4) {
-        launch_split<24, 4>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
-    } else if (query_heads == 16 && kv_heads == 2) {
-        launch_split<16, 2>(q, positions, selected, counts, scale, planes, plan, partial, out, stream);
-    } else {
-        throw std::invalid_argument("qsa attention: no split instance for these head counts");
+    const auto launch = [&]<KvCacheStorage S>() {
+        launch_heads<S>(q, positions, selected, counts, scale, planes, cache.num_kv_heads, plan, partial, out, stream);
+    };
+    switch (cache.storage) {
+    case KvCacheStorage::Int8Group64: launch.template operator()<KvCacheStorage::Int8Group64>(); return;
+#if !defined(NINFER_SM70)
+    case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
+        launch.template operator()<KvCacheStorage::RotatedInt8KeyInt4ValueGroup64>();
+        return;
+    case KvCacheStorage::RotatedLloyd4KeyInt4Value:
+        launch.template operator()<KvCacheStorage::RotatedLloyd4KeyInt4Value>();
+        return;
+#endif
+    default: throw std::invalid_argument("qsa attention: no split instance for this cache format");
     }
 }
 

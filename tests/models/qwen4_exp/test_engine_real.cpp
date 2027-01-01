@@ -174,6 +174,7 @@
 // TOKENS is @FILE (ids separated by commas or whitespace) or a comma-separated id list.
 
 #include "core/side_stream_delay.h"
+#include "test_kv_cache.h"
 #include "core/vram_budget.h"
 #include "models/qwen4_exp/execution/expert_stream.h"
 #include "models/qwen4_exp/program/expert_residency.h"
@@ -265,7 +266,7 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     options.kv_capacity           = KvCapacityPolicy::explicit_capacity(max_context);
     options.max_concurrency       = 1;
     options.prefill_chunk         = 1024;
-    options.kv_cache              = KvCacheStorage::Int8Group64;
+    options.kv_cache              = ninfer::test::qwen4_kv_storage();
     options.context_cache.enabled = false;
     options.pending_timeout_ms    = 3'600'000;
     // Some hosts (confirmed: a Vast.ai container, 2026-11-10) cap RLIMIT_MEMLOCK far below any

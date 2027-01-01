@@ -82,6 +82,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/offloaded_sparse_moe.h"
 #include "ninfer/ops/ple.h"
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
@@ -464,16 +465,15 @@ ops::SamplingConfig translate(const ResolvedSamplingParameters& s) {
     return out;
 }
 
-constexpr KvCacheStorage kKvStorage = KvCacheStorage::Int8Group64;
-
-// The paged INT8-G64 KV of every attention layer and the block table, each plane page-major so
-// pages [0, n) are a prefix of every plane: K and V codes, their FP16 group scales and the pooled
+// The paged KV of every attention layer and the block table, each plane page-major so pages [0, n)
+// are a prefix of every plane: K and V codes, their FP16 group scales and the pooled
 // index keys. Planes start on chunk boundaries, so the elastic pool maps each plane's prefix.
 struct KvLayout {
     struct Plane {
         std::size_t offset     = 0;
         std::size_t page_bytes = 0;
     };
+    PagedKVStorageLayout stored; // the format's planes, the same for every layer
     std::uint32_t pages = 0; // the pool's pages (every lane's extent comes out of them)
     std::vector<std::array<Plane, 5>> layers; // k, v, k scales, v scales, pooled keys
     std::size_t table       = 0;
@@ -482,10 +482,12 @@ struct KvLayout {
 
     // `layers` attention layers: the text model's, plus the MTP drafter's when it runs. The block
     // tables take `table_words` entries (the lanes' tables, each as long as a lane's context).
-    static KvLayout plan(const TextConfig& c, std::uint32_t pages, std::uint32_t layers, std::size_t table_words) {
+    static KvLayout plan(const TextConfig& c, KvCacheStorage storage, std::uint32_t pages, std::uint32_t layers,
+                         std::size_t table_words) {
         KvLayout out;
-        out.pages = pages;
-        const PagedKVStorageLayout stored = paged_kv_storage_layout(kKvStorage, dim(c.attention.head_dim));
+        out.pages  = pages;
+        out.stored = paged_kv_storage_layout(storage, dim(c.attention.head_dim));
+        const PagedKVStorageLayout& stored = out.stored;
         const std::size_t head_page = std::size_t(kPagedKVPageSize) * c.attention.kv_heads; // one page's vectors
         const std::size_t pooled = c.qsa.index_head_dim / c.qsa.compress_ratio;
         const std::size_t keys   = pooled * kPagedKVPageSize * 2;
@@ -831,6 +833,9 @@ void refuse_absent_parts(const ProgramOptions& o, const TextConfig& c) {
         if (o.hc_fused_read && c.hidden_size != 2048) { refuse("--hc-fused-read" + width); }
         if (o.hc_int8 && c.hidden_size != 2048) { refuse("--hc-int8" + width); }
     }
+    if (!ops::qsa_attention_reads(o.kv_cache)) {
+        refuse(std::string("its attention does not read a ") + kv_format_name(o.kv_cache) + " KV cache on this build: use --kv-dtype int8");
+    }
     if (!c.ple) {
         const std::string none = " reads the PLE n-gram volume, and this model has no PLE layer: remove it";
         if (!o.ngram_volume.empty()) { refuse("an n-gram volume was given (--ngram-volume), but this model has no PLE layer"); }
@@ -952,7 +957,7 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     // slot pool on demand).
     if ((o.partial_ram_residency && !partial_elastic_kv_enabled()) || !c.moe) { d.base_pages = d.pool_pages; }
     // The drafter's KV is one more attention layer through the same block table.
-    d.kv         = KvLayout::plan(c, d.pool_pages, c.attention_layers + (d.drafts > 0 ? 1U : 0U),
+    d.kv         = KvLayout::plan(c, o.kv_cache, d.pool_pages, c.attention_layers + (d.drafts > 0 ? 1U : 0U),
                                   static_cast<std::size_t>(d.pages) * d.lanes);
     // stage_rows_verify_inputs writes B * W columns of ids/positions/rope/ngram (B <= lanes, W <=
     // max_width) into the same io.ids/io.positions/io.rope/io.ngram regions IoLayout::plan sizes
@@ -1551,7 +1556,7 @@ public:
         // Lane s's block table is column s: its logical pages' pool pages, written at its binding.
         kv.block_tables     = Tensor(kv_base_ + plan_.kv.table, DType::I32, {dim(plan_.pages), slots});
         kv.max_visible_keys = plan_.pages * kPagedKVPageSize;
-        const PagedKVStorageLayout stored = paged_kv_storage_layout(kKvStorage, D);
+        const PagedKVStorageLayout& stored = plan_.kv.stored;
         const auto plane = [&](std::size_t offset, DType dtype, std::int32_t extent) {
             return Tensor(kv_base_ + offset, dtype, {extent, kPagedKVPageSize, Hkv, P});
         };
@@ -1564,7 +1569,7 @@ public:
             view.v_scale_pages = plane(planes[3].offset, stored.value.scale_dtype, stored.value.scale_leading_extent);
             view.head_dim      = D;
             view.num_kv_heads  = Hkv;
-            view.storage       = kKvStorage;
+            view.storage       = stored.storage;
             const Tensor pooled(kv_base_ + planes[4].offset, DType::BF16, {di / r, kPagedKVPageSize, 1, P});
             if (kv.layers.size() < c_.attention_layers) {
                 kv.layers.push_back(view);
@@ -3755,7 +3760,7 @@ public:
         out.kv_capacity                  = plan_.pool_pages * kPagedKVPageSize;
         out.kv_capacity_page_groups      = plan_.pool_pages;
         out.kv_capacity_max_page_groups  = plan_.pool_pages;
-        out.kv_cache                     = kKvStorage;
+        out.kv_cache                     = plan_.kv.stored.storage;
         out.kv_payload_bytes             = kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes;
         out.workspace_logical_peak_bytes = plan_.work + plan_.bytes.shared_expert_workspace;
         out.cuda_graph_allowance_bytes   = kGraphExecutableBytes * plan_.bytes.graph_bound;
@@ -8427,17 +8432,18 @@ private:
         const double gib = 1ULL << 30;
         char line[400];
         if (!c_.moe) {
-            std::snprintf(line, sizeof(line), "dense model: no expert cache; KV %u tokens INT8, %.0f MiB backed",
-                          plan_.pool_pages * kPagedKVPageSize,
+            std::snprintf(line, sizeof(line), "dense model: no expert cache; KV %u tokens %s, %.0f MiB backed",
+                          plan_.pool_pages * kPagedKVPageSize, kv_format_name(plan_.kv.stored.storage),
                           static_cast<double>(kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes) / (1 << 20));
             diagnostic(line);
         } else {
         std::snprintf(line, sizeof(line),
-                      "expert cache: %u frames (%.2f GiB, %.1f%% of the %u routed experts); KV %u tokens INT8, %.0f MiB "
+                      "expert cache: %u frames (%.2f GiB, %.1f%% of the %u routed experts); KV %u tokens %s, %.0f MiB "
                       "backed (grows to %.0f MiB from the frames)",
                       residency_->frames(), static_cast<double>(residency_->frames()) * plan_.frame_stride / gib,
                       100.0 * residency_->frames() / (c_.num_hidden_layers * c_.moe->experts),
                       c_.num_hidden_layers * c_.moe->experts, plan_.pool_pages * kPagedKVPageSize,
+                      kv_format_name(plan_.kv.stored.storage),
                       static_cast<double>(kv_vmm_ ? kv_vmm_->mapped_bytes() : kv_backing_.bytes) / (1 << 20),
                       static_cast<double>(plan_.kv.mapped_bytes(plan_.pool_pages)) / (1 << 20));
         diagnostic(line);
