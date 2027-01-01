@@ -100,8 +100,8 @@ int main() {
                 buffer->fill(0xff); // a NaN sentinel, so an unwritten element fails
             }
             if (tokens <= 32) {
-                ninfer::ops::detail::q4_q5_attn_input_small_t_mma_launch(
-                    x, qk_weight, gv_weight, tq, tg, tk, tv, nullptr);
+                ninfer::ops::detail::q4_q5_attn_input_small_t_mma_launch(x, qk_weight, gv_weight,
+                                                                         tq, tg, tk, tv, nullptr);
             } else if (ninfer::kVoltaBuild) {
                 continue; // sm_70 routes no small-T passes
             } else {

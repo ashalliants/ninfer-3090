@@ -83,6 +83,21 @@ plan_state_image_device_pool(std::span<LayoutBuilder* const> builders,
 struct HostStateImageView {
     std::byte* data                    = nullptr;
     const StateImageHostLayout* layout = nullptr;
+
+    // Where one Linear Attention layer's states (global layer index) and the continuation hidden
+    // go.
+    [[nodiscard]] std::byte* linear_conv(std::uint32_t layer) const noexcept {
+        return data + layout->linear_conv.offset + layer * layout->linear_conv_layer_bytes;
+    }
+
+    [[nodiscard]] std::byte* linear_recurrent(std::uint32_t layer) const noexcept {
+        return data + layout->linear_recurrent.offset +
+               layer * layout->linear_recurrent_layer_bytes;
+    }
+
+    [[nodiscard]] std::byte* continuation_hidden() const noexcept {
+        return data + layout->continuation_hidden.offset;
+    }
 };
 
 struct HostStateImageConstView {

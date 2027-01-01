@@ -56,7 +56,8 @@ void sweep_for_k(std::int32_t hidden, const ninfer::bench::SweepOptions& base) {
          make([](const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
              detail::for_each_small_t_pass(x.ne[1], [&](std::int32_t offset, std::int32_t count) {
                  Tensor out_pass = out.slice(1, offset, count);
-                 detail::q5_linear_add_small_t_mma_launch(x.slice(1, offset, count), w, out_pass, stream);
+                 detail::q5_linear_add_small_t_mma_launch(x.slice(1, offset, count), w, out_pass,
+                                                          stream);
              });
          }),
          0},

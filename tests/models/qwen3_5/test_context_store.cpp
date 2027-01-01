@@ -258,6 +258,76 @@ void test_state_store(ninfer::DeviceContext& device) {
            "State Host/Device replica ownership closes without leaked slots");
 }
 
+// A checkpoint that a prefill call writes straight into Host memory (the merged capture split).
+void test_state_store_host_destination(ninfer::DeviceContext& device) {
+    q36::StateImageSpec spec{
+        .linear =
+            {
+                .layers         = 2,
+                .conv_channels  = 8,
+                .conv_width     = 3,
+                .value_heads    = 2,
+                .value_head_dim = 4,
+                .key_head_dim   = 4,
+                .slot_count     = 1,
+                .conv_dtype     = ninfer::DType::BF16,
+            },
+        .hidden = 8,
+    };
+    ninfer::LayoutBuilder builder;
+    const q36::StateImageDeviceLayout layout = q36::plan_state_image_device_pool(builder, spec);
+    ninfer::DeviceArena arena(builder.finish(256));
+    q36::StateImageDevicePool physical({arena.base(), arena.capacity()}, layout);
+    ninfer::HostContextArena host_backing(layout.host.image_bytes, layout.host.image_bytes);
+    q36::HostStatePool host(host_backing, layout.host);
+    store::StateImageStore images(physical, &host, 1 + host.capacity());
+
+    const auto dropped = images.reserve_host_destination();
+    expect(dropped && images.host_occupied() == 1 && images.device_occupied() == 0,
+           "a Host destination takes a Host slot and no Device slot");
+    const auto occupied = images.occupied();
+    expect(!images.reserve_host_destination() && images.occupied() == occupied,
+           "a full Host tier refuses a second destination and leaks no descriptor");
+    expect(images.release(*dropped) && images.host_occupied() == 0 &&
+               host_backing.reserved_bytes() == 0,
+           "an unwritten Host destination gives its memory back");
+
+    const auto written                  = images.reserve_host_destination();
+    const q36::HostStateImageView image = images.host_destination_view(*written);
+    std::memset(image.data, 0, layout.host.image_bytes);
+    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+        std::memset(image.linear_conv(layer), 0x11 + static_cast<int>(layer),
+                    layout.host.linear_conv_layer_bytes);
+        std::memset(image.linear_recurrent(layer), 0x21 + static_cast<int>(layer),
+                    layout.host.linear_recurrent_layer_bytes);
+    }
+    std::memset(image.continuation_hidden(), 0x31, 8 * sizeof(std::uint16_t));
+    images.freeze_written_destination(*written);
+    expect(images.role(*written) == store::StateImageRole::CheckpointImmutable &&
+               images.residency(*written) == store::StateReplicaResidency::HostOnly,
+           "a written Host destination becomes a Host-only checkpoint");
+    bool refused = false;
+    try {
+        (void)images.host_destination_view(*written);
+    } catch (const std::logic_error&) { refused = true; }
+    expect(refused, "a published checkpoint is no longer writable");
+
+    physical.copy_from_host({.data = image.data, .layout = image.layout}, 0, device.stream);
+    device.synchronize();
+    const auto holds = [](const ninfer::Tensor& tensor, int value) {
+        std::vector<unsigned char> bytes(tensor.bytes());
+        CUDA_CHECK(cudaMemcpy(bytes.data(), tensor.data, bytes.size(), cudaMemcpyDeviceToHost));
+        return std::all_of(bytes.begin(), bytes.end(),
+                           [&](unsigned char byte) { return byte == value; });
+    };
+    expect(holds(physical.linear().conv_slot(0, 0), 0x11) &&
+               holds(physical.linear().conv_slot(1, 0), 0x12) &&
+               holds(physical.linear().recurrent_slot(0, 0), 0x21) &&
+               holds(physical.linear().recurrent_slot(1, 0), 0x22) &&
+               holds(physical.continuation_hidden_slot(0), 0x31),
+           "each layer of a written Host image restores to its own Device state");
+}
+
 void test_kv_store(ninfer::DeviceContext& device) {
     ninfer::LayoutBuilder builder;
     ninfer::DeviceKVPagePoolSpec page_spec{
@@ -1452,6 +1522,7 @@ int main() {
     try {
         ninfer::DeviceContext device(0);
         test_state_store(device);
+    test_state_store_host_destination(device);
         test_kv_store(device);
         test_cancel_alias_during_prefix_fork(device);
         test_shared_kv_directory(device);

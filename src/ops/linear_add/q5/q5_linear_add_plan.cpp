@@ -184,7 +184,8 @@ static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes
               "Q5 LinearAdd routes must be exact, contiguous, and closed");
 
 // Past one small-T tile, two to four small-T passes beat one pass of the wide tiles, although each
-// streams the weights again. q5_linear_add_schedule_bench, RTX 3090, 2027-01-01, cold, median of 15 (us):
+// streams the weights again. q5_linear_add_schedule_bench, RTX 3090, 2027-01-01, cold, median of 15
+// (us):
 //
 //   T                     33     48     64     65     96     97    127    128
 //   k=6144   passes       83     88    108    138    159    191    212    214

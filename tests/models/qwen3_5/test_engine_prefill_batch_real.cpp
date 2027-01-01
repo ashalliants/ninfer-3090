@@ -1,16 +1,20 @@
-// Batched prefill (PrefillScheduleOptions::batch_tokens) on a real model (GPU). NINFER_TEST_ARTIFACT
-// is a Qwen3.5/3.6 artifact (the 35B-A3B MoE is the model it is for); skipped (77) without it.
+// Batched prefill (PrefillScheduleOptions::batch_tokens) on a real model (GPU).
+// NINFER_TEST_ARTIFACT is a Qwen3.5/3.6 artifact (the 35B-A3B MoE is the model it is for); skipped
+// (77) without it.
 //
 // Eight chat prompts go to an Engine with batching on and to one with it off, ordinary and under
-// MTP, as three turns (see run()). Batching must actually happen, cold and past cached context.
+// MTP, as three turns (see run()). Batching must actually happen, cold and past cached context. The
+// MTP comparison runs twice: with spare Device state slots for the checkpoints a batched step
+// writes on its way, and with none, so those checkpoints go straight to Host memory and turn 3
+// resumes from them.
 //
 // What it may not be is bit-identical. A batched step runs each layer's projections and FFN once
 // over every member's columns, and the sm_70 GEMM, MoE and shared-expert kernels pick their routes
 // by the call's width, so a member's hidden state rounds as it would in a solo step of that width.
 // Solo prefill already varies the same way whenever its step widths change, for instance between a
-// cold request and one that reuses a cached prefix. So the test measures that spread itself: a third
-// Engine runs every turn solo with prefix reuse off, and each prompt's turn-3 log-probability may
-// move under batching by at most twice its own reuse-on/off spread plus kLogprobMargin. On the
+// cold request and one that reuses a cached prefix. So the test measures that spread itself: a
+// third Engine runs every turn solo with prefix reuse off, and each prompt's turn-3 log-probability
+// may move under batching by at most twice its own reuse-on/off spread plus kLogprobMargin. On the
 // 35B-A3B (V100, 2026-12-01) one prompt whose first token sits at log-probability -1.31 moved 0.43
 // solo between reuse on and off, and 0.25-0.50 batched; the rest stay within hundredths both ways.
 // The test also asks that every burst request's first token, and turn 3's, match solo exactly. A
@@ -33,7 +37,9 @@ namespace {
 // Added to twice a prompt's solo reuse-on/off spread (see above).
 constexpr float kLogprobMargin = 0.1F;
 
-ninfer::EngineOptions options(const char* artifact, std::uint32_t batch_tokens, bool mtp) {
+enum class Mode { Ordinary, Mtp, MtpHostCheckpoints };
+
+ninfer::EngineOptions options(const char* artifact, std::uint32_t batch_tokens, Mode mode) {
     ninfer::EngineOptions o;
     o.artifact_path                    = artifact;
     o.max_context                      = 4096;
@@ -42,9 +48,9 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t batch_tokens, 
     o.enable_vision                    = false;
     o.max_concurrency                  = 8;
     o.max_pending_requests             = 16;
-    o.context_cache.device_state_slots = 16;
+    o.context_cache.device_state_slots = mode == Mode::MtpHostCheckpoints ? 0 : 16;
     o.prefill_schedule.batch_tokens    = batch_tokens;
-    if (mtp) {
+    if (mode != Mode::Ordinary) {
         o.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
         o.speculative.draft_tokens  = 3;
         o.speculative.proposal_head = ninfer::ProposalHead::Optimized;
@@ -124,8 +130,8 @@ ninfer::TokenId first_token(const ninfer::GenerationResult& result) {
 // on) run as batched steps; each generates one token, which comes from its prefill alone. Turn 3
 // runs one request at a time: it reuses the KV and recurrent state the batched steps wrote, and it
 // asks for logprobs (which a batched step does not take), so its own prefill is solo in both Engines.
-Outcome run(const char* artifact, std::uint32_t batch_tokens, bool mtp, bool reuse = true) {
-    ninfer::Engine engine(options(artifact, batch_tokens, mtp));
+Outcome run(const char* artifact, std::uint32_t batch_tokens, Mode mode, bool reuse = true) {
+    ninfer::Engine engine(options(artifact, batch_tokens, mode));
     Outcome out;
     for (int depth = 1; depth <= 2; ++depth) {
         std::vector<ninfer::GenerationHandle> handles;
@@ -149,11 +155,13 @@ Outcome run(const char* artifact, std::uint32_t batch_tokens, bool mtp, bool reu
     return out;
 }
 
-int compare(const char* artifact, bool mtp) {
-    const char* mode   = mtp ? "mtp" : "ordinary";
-    const auto solo    = run(artifact, 0, mtp);
-    const auto batched = run(artifact, 2048, mtp);
-    const auto cold    = run(artifact, 0, mtp, false); // the solo spread: prefix reuse off
+int compare(const char* artifact, Mode checkpoint_mode) {
+    const char* mode   = checkpoint_mode == Mode::Ordinary ? "ordinary"
+                         : checkpoint_mode == Mode::Mtp    ? "mtp"
+                                                           : "mtp, Host checkpoints";
+    const auto solo    = run(artifact, 0, checkpoint_mode);
+    const auto batched = run(artifact, 2048, checkpoint_mode);
+    const auto cold = run(artifact, 0, checkpoint_mode, false); // the solo spread: prefix reuse off
     int failures       = 0;
     const auto fail    = [&](const std::string& message) {
         std::cerr << "FAIL: " << mode << ": " << message << '\n';
@@ -197,6 +205,41 @@ int compare(const char* artifact, bool mtp) {
     return failures;
 }
 
+// One lane, one request at a time: with batching on, each prompt's last call runs past its
+// checkpoint and writes it on the way. Where it is written may not change a bit of it, so turns 2
+// and 3, which resume from it, must report the same log-probabilities from Host memory as from a
+// Device slot.
+int compare_checkpoint_memory(const char* artifact) {
+    const auto logprobs = [&](std::uint32_t device_slots) {
+        auto one_lane            = options(artifact, 2048, Mode::Mtp);
+        one_lane.max_concurrency = 1;
+        one_lane.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+        one_lane.context_cache.device_state_slots = device_slots;
+        ninfer::Engine engine(one_lane);
+        std::vector<float> out;
+        for (std::size_t i = 0; i < kQuestions.size(); ++i) {
+            for (int depth = 1; depth <= 3; ++depth) {
+                auto request                     = greedy(1);
+                request.execution.logprobs_top_k = 0;
+                const auto result =
+                    engine.submit(engine.prepare(chat(conversation(i, depth))), request).wait();
+                if (result.token_logprobs.empty() ||
+                    (depth > 1 && result.reused_prompt_tokens == 0)) {
+                    throw std::runtime_error("a resumed turn reused nothing or has no logprobs");
+                }
+                out.push_back(result.token_logprobs.front().sampled.logprob);
+            }
+        }
+        return out;
+    };
+    if (logprobs(8) != logprobs(0)) {
+        std::cerr << "FAIL: a checkpoint written to Host memory differs from a Device one\n";
+        return 1;
+    }
+    std::cout << "checkpoints written to Host memory and to the Device resume identically\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -206,7 +249,9 @@ int main() {
         return 77;
     }
     try {
-        const int failures = compare(artifact, false) + compare(artifact, true);
+        const int failures = compare(artifact, Mode::Ordinary) + compare(artifact, Mode::Mtp) +
+                             compare(artifact, Mode::MtpHostCheckpoints) +
+                             compare_checkpoint_memory(artifact);
         if (failures != 0) { return 1; }
         std::cout << "ok\n";
         return 0;

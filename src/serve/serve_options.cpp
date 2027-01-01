@@ -363,8 +363,9 @@ std::string serve_usage_text(const char* argv0) {
            "prompt, the FFN once over all of them, so a burst of short prompts on the MoE model "
            "prefills faster. A prompt joins with its whole remaining text only (no media, lossy "
            "prefill, logprobs, grammar, LoRA, control vector or DFlash); results match solo "
-           "prefill to rounding, not bit for bit. Not with a stall budget, a decode share or "
-           "layer slices. Off (0) by default\n"
+           "prefill to rounding, not bit for bit. Beside a decoding lane with --prefill-layer-slices "
+           "a batch holds at most the chunk divided by the slices. Not with a stall budget or a "
+           "decode share. Off (0) by default\n"
            "       --prefill-order rotate|shortest picks which resident prefill runs next. rotate "
            "(the default) takes turns, so two long prompts both finish late; shortest runs the "
            "earliest deadline first, a request's deadline being when it arrived plus its own "
@@ -1831,11 +1832,9 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
     }
     if (options.prefill_schedule.batch_tokens != 0 &&
         (options.prefill_schedule.stall_budget_ms != 0 ||
-         options.prefill_schedule.decode_share_percent != 0 ||
-         options.prefill_schedule.layer_slices > 1)) {
+         options.prefill_schedule.decode_share_percent != 0)) {
         throw std::invalid_argument("--prefill-batch-tokens cannot be combined with "
-                                    "--prefill-stall-budget-ms, --prefill-decode-share or "
-                                    "--prefill-layer-slices");
+                                    "--prefill-stall-budget-ms or --prefill-decode-share");
     }
     models::qwen3_5::validate_lossy_prefill_options(options.lossy_prefill);
     if (options.speed_fast) {

@@ -59,10 +59,10 @@ int main(int argc, char** argv) {
         return run_guarded("rk4v4 long windows", run_softmax_attention_rk4v4_long_tests);
     }
     if (argc != 1) {
-        std::cerr
-            << "usage: ninfer_softmax_attention_test "
-               "[--rk4v4-long-only|--sm70-wave-cap-only|--dflash2-only|--int8-prompt-only|--nvfp4-only|--k8v4-only|--packed-only|"
-               "--long-split-pages-only]\n";
+        std::cerr << "usage: ninfer_softmax_attention_test "
+                     "[--rk4v4-long-only|--sm70-wave-cap-only|--dflash2-only|--int8-prompt-only|--"
+                     "nvfp4-only|--k8v4-only|--packed-only|"
+                     "--long-split-pages-only]\n";
         return 2;
     }
     const int causal = run_guarded("causal cache", run_softmax_attention_causal_cache_tests);

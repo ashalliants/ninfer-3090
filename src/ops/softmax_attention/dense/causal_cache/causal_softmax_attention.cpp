@@ -355,8 +355,8 @@ constexpr std::uint32_t kThreeChunkPromptVisibleKeys = 1024;
 // A single-row INT8-family verify-width launch (W 6-16) takes the FA2 prompt kernel while its
 // visible-key maximum is at most this, and small-T above it. Indexed by W - 6; rk4v4 has its own
 // row, INT8-G64 and rk8v4 share one. Measured on the RTX 3090 (2026-10-10, ninfer_causal_softmax_
-// attention_bench, eager, cold, fragmented, three passes, cell pass-to-pass median 1.3 %) by forcing
-// the prompt route, small-T and every chunk width at W 6-32 over 0-4K cached keys, both
+// attention_bench, eager, cold, fragmented, three passes, cell pass-to-pass median 1.3 %) by
+// forcing the prompt route, small-T and every chunk width at W 6-32 over 0-4K cached keys, both
 // geometries and all three codings: each limit is the last key count from which the prompt kernel
 // stays at least as fast as the fastest small-T alternative. rk4v4's Lloyd-Max key expansion makes
 // its prompt launch dearer, so it hands over sooner. On the 35B, 13-16 columns win on the prompt
@@ -403,11 +403,12 @@ std::uint32_t int8_family_prompt_keys(std::int32_t q_heads, std::int32_t width,
     return limits[static_cast<std::size_t>(width - 6)];
 }
 
-// The widest single-row rk4v4 launch that runs as eight-column small-T chunks rather than one prompt
-// launch, by visible keys; kMaximumVerifyTokens where none past the verify widths does. A prompt launch
-// of 17-64 columns costs what its keys do, and the long-window partial kernel (small_t_rk4.cuh) reads
-// them four to nine times as fast, so a follow-up turn of a few dozen tokens is cheaper in chunks.
-// ninfer_causal_softmax_attention_bench, RTX 3090, 2027-01-01, 24 query heads, cold, median of 15 (us):
+// The widest single-row rk4v4 launch that runs as eight-column small-T chunks rather than one
+// prompt launch, by visible keys; kMaximumVerifyTokens where none past the verify widths does. A
+// prompt launch of 17-64 columns costs what its keys do, and the long-window partial kernel
+// (small_t_rk4.cuh) reads them four to nine times as fast, so a follow-up turn of a few dozen
+// tokens is cheaper in chunks. ninfer_causal_softmax_attention_bench, RTX 3090, 2027-01-01, 24
+// query heads, cold, median of 15 (us):
 //
 //   keys                    8K    16K    24K    41K    82K   123K
 //   one 8-column chunk      57     78     92    125    205    284
@@ -417,8 +418,13 @@ struct Rk4v4ChunkedWidth {
     std::uint32_t above_keys;
     std::int32_t width;
 };
+
 constexpr std::array<Rk4v4ChunkedWidth, 5> kRk4v4ChunkedWidths{{
-    {81920, 56}, {40960, 48}, {24576, 40}, {16384, 32}, {8198, 24},
+    {81920, 56},
+    {40960, 48},
+    {24576, 40},
+    {16384, 32},
+    {8198, 24},
 }};
 constexpr std::int32_t kMaximumChunkedWidth = kRk4v4ChunkedWidths.front().width;
 constexpr std::int32_t kRk4v4ChunkTokens    = 8;
@@ -773,7 +779,8 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::i
         return width <= 8 ? CausalAttentionRoute::SmallT : CausalAttentionRoute::ChunkedSmallT;
     }
     if (width > kMaximumVerifyTokens &&
-        width <= rk4v4_chunked_prompt_width(q_heads, batch_size, storage, envelope.max_visible_keys)) {
+        width <=
+            rk4v4_chunked_prompt_width(q_heads, batch_size, storage, envelope.max_visible_keys)) {
         return CausalAttentionRoute::ChunkedSmallT;
     }
     if (width <= 6) return CausalAttentionRoute::SmallT;
@@ -898,17 +905,17 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
 
     std::size_t maximum = 0;
     if (min_width <= kMaximumChunkedWidth) {
-        const std::int32_t last = std::min(
-            max_width, rk4v4_chunked_prompt_width(q_heads, batch_size, cache_storage,
-                                                  envelope.max_visible_keys));
+        const std::int32_t last =
+            std::min(max_width, rk4v4_chunked_prompt_width(q_heads, batch_size, cache_storage,
+                                                           envelope.max_visible_keys));
         for (std::int32_t width = min_width; width <= last; ++width) {
             maximum = std::max(maximum, exact_capacity(width));
         }
     }
-    // Wider calls are single-row prompt launches, at the smaller key counts inside the envelope if not at
-    // its maximum; only an INT8-family split needs scratch, and a
-    // split needs at least two runs of kCausalPromptFa2MinPagesPerSplit pages. The flash
-    // route's staging needs scratch at every key count.
+    // Wider calls are single-row prompt launches, at the smaller key counts inside the envelope if
+    // not at its maximum; only an INT8-family split needs scratch, and a split needs at least two
+    // runs of kCausalPromptFa2MinPagesPerSplit pages. The flash route's staging needs scratch at
+    // every key count.
     if (max_width > kMaximumVerifyTokens && int8_family &&
         (kCardProfile.causal_attention_fp16_flash ||
          detail::causal_prompt_fa2_pages(envelope.max_visible_keys) >=

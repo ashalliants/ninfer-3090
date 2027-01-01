@@ -1,3 +1,4 @@
+#include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "core/device.h"
@@ -150,8 +151,36 @@ bool ProgramImpl::merge_capture_split(const SequenceState& sequence, RequestCont
     // its tail page; the copy also holds the columns the call wrote past the frontier, which the
     // view never reads and a request resuming from it overwrites.
     if (!reserve_capture_destination(sequence.lane, frontier)) { return false; }
-    // A Host destination is written by a copy of the frozen state after the frontier call.
-    return !request.capture_reservation->host.has_value();
+    auto& ticket = *request.capture_reservation;
+    if (ticket.host) {
+        // No Device slot is free. A call that ended at the frontier would freeze the lane's own
+        // state and copy it out; this one runs past it, so each layer writes its checkpoint state
+        // into the Host image itself. The reservation's Host bytes become that image's.
+        ticket.host.reset();
+        const auto destination = state_store->reserve_host_destination();
+        if (!destination) {
+            request.capture_reservation.reset();
+            return false;
+        }
+        (void)state_store->release(ticket.state);
+        ticket.state = *destination;
+    }
+    return true;
+}
+
+void ProgramImpl::bind_merged_capture(const RequestControl& request, std::uint32_t frontier,
+                                      execution::PrefillContext& context, Tensor& hidden) {
+    const StateImageHandle state = request.capture_reservation->state;
+    context.state_split_frontier = frontier;
+    if (state_store->device_resident(state)) {
+        context.state_split_slot = state_store->physical_slot(state);
+        hidden                   = state_images->continuation_hidden_slot(context.state_split_slot);
+    } else {
+        context.state_split_host = state_store->host_destination_view(state);
+        hidden      = state_images->continuation_hidden_slot(context.state_destination_slot);
+        hidden.data = context.state_split_host.continuation_hidden();
+    }
+    context.rewrite_checkpoint_hidden = &hidden;
 }
 
 std::optional<std::uint32_t> ProgramImpl::add_shared_capture(RequestBasePlan& base,

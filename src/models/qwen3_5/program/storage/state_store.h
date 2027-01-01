@@ -157,6 +157,30 @@ public:
         return allocate(StateImageRole::ReservedDestination, false);
     }
 
+    // A destination whose image a prefill call writes straight into Host memory (the Program's
+    // merged capture split), for a full Device pool. freeze_written_destination publishes it.
+    [[nodiscard]] std::optional<StateImageHandle> reserve_host_destination() noexcept {
+        if (host_ == nullptr) { return std::nullopt; }
+        std::optional<StateImageHandle> handle = reserve_logical_destination();
+        if (!handle) { return std::nullopt; }
+        std::optional<qwen3_5::HostStateSlotHandle> slot = host_->allocate();
+        if (!slot) {
+            (void)release(*handle);
+            return std::nullopt;
+        }
+        objects_[handle->index_].host_slot = *slot;
+        return handle;
+    }
+
+    // Where the call writes a reserve_host_destination image.
+    [[nodiscard]] qwen3_5::HostStateImageView host_destination_view(StateImageHandle handle) {
+        const Object& object = require(handle);
+        if (object.role != StateImageRole::ReservedDestination || !object.host_slot) {
+            throw std::logic_error("StateImage is not a reserved Host destination");
+        }
+        return host_->writable_view(*object.host_slot);
+    }
+
     [[nodiscard]] std::optional<StateImageHandle> reserve_reset(RankStreams stream = {}) {
         std::optional<StateImageHandle> handle = allocate(StateImageRole::ActiveMutable, true);
         if (!handle) { return std::nullopt; }
@@ -379,13 +403,14 @@ public:
         object.role          = StateImageRole::CheckpointImmutable;
     }
 
-    // A reserved destination that a prefill call wrote whole (the Program's merged capture split)
-    // becomes a checkpoint image as it stands.
+    // A reserved destination that a prefill call wrote whole (the Program's merged capture split),
+    // on the Device or in Host memory, becomes a checkpoint image as it stands.
     void freeze_written_destination(StateImageHandle handle) {
         Object& object = require(handle);
-        if (object.role != StateImageRole::ReservedDestination || !object.device_slot ||
-            object.host_slot || object.source_pins != 0 || object.destination_pinned ||
-            has_pending_replica(object)) {
+        if (object.role != StateImageRole::ReservedDestination ||
+            object.device_slot.has_value() == object.host_slot.has_value() ||
+            object.source_pins != 0 || object.destination_pinned || has_pending_replica(object) ||
+            (object.host_slot && !host_->publish(*object.host_slot))) {
             throw std::logic_error("StateImage written destination is not freezable");
         }
         object.content_epoch = next_epoch();

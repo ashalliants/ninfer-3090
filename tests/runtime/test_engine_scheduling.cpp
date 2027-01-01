@@ -4148,17 +4148,39 @@ void test_prefill_batch_off_never_batches() {
     }
 }
 
-void test_prefill_batch_refuses_pacing_and_slices() {
-    for (const Settings settings : {Settings{.chunk = 1024, .lanes = 2, .stall_budget = 80, .batch_tokens = 512},
-                                    Settings{.chunk = 1024, .lanes = 2, .decode_share = 50, .batch_tokens = 512},
-                                    Settings{.chunk = 1024, .lanes = 2, .layer_slices = 4, .batch_tokens = 512}}) {
+void test_prefill_batch_beside_a_stream_fits_one_slice() {
+    // Chunk 1,024 in four slices: beside a decoding lane a batch holds at most 256 tokens, so two
+    // 100-token prompts run together, never three.
+    Rig rig({.chunk         = 1024,
+             .lanes         = 4,
+             .prefill_sleep = std::chrono::milliseconds(20),
+             .layer_slices  = 4,
+             .batch_tokens  = 1024});
+    auto stream = rig.run(1, 32, kLongOutput);
+    require(decoding(rig, 3), "the stream never decoded\n" + rig.dump());
+    std::vector<Result> results;
+    for (std::uint64_t id = 2; id <= 4; ++id) { results.push_back(rig.run(id, 100, 4)); }
+    for (const Result& result : results) {
+        require(finished(result), "a prompt did not finish\n" + rig.dump());
+    }
+    const auto stats = rig.core().runtime_stats();
+    require(stats.batched_prefill_steps >= 1, "no batched step ran\n" + rig.dump());
+    require(stats.batched_prefill_members == 2 * stats.batched_prefill_steps,
+            "a batch beside a stream exceeded one slice's tokens\n" + rig.dump());
+    (void)stream.wait_for(std::chrono::seconds(30));
+}
+
+void test_prefill_batch_refuses_pacing() {
+    for (const Settings settings :
+         {Settings{.chunk = 1024, .lanes = 2, .stall_budget = 80, .batch_tokens = 512},
+          Settings{.chunk = 1024, .lanes = 2, .decode_share = 50, .batch_tokens = 512}}) {
         bool refused = false;
         try {
             Rig rig(settings);
         } catch (const std::invalid_argument&) {
             refused = true;
         }
-        require(refused, "batched prefill was combined with pacing or layer slices");
+        require(refused, "batched prefill was combined with pacing");
     }
 }
 
@@ -4285,7 +4307,9 @@ int main(int argc, char** argv) {
     run("a long prompt joins a batch only for its last chunk",
         test_a_long_prompt_joins_a_batch_only_for_its_last_chunk);
     run("prefill batch off never batches", test_prefill_batch_off_never_batches);
-    run("prefill batch refuses pacing and slices", test_prefill_batch_refuses_pacing_and_slices);
+    run("prefill batch beside a stream fits one slice",
+        test_prefill_batch_beside_a_stream_fits_one_slice);
+    run("prefill batch refuses pacing", test_prefill_batch_refuses_pacing);
     run("token logprobs reach the result", test_token_logprobs_reach_the_result);
     run("stall budget caps steps next to a decoding lane",
         test_stall_budget_caps_steps_next_to_a_decoding_lane);

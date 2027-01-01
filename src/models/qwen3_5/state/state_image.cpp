@@ -518,25 +518,19 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
     for (std::size_t index = 0; index < linear_.size(); ++index) {
         const cudaStream_t shard_stream = streams[shards_[index].rank];
         for (std::uint32_t local = 0; local < linear_[index]->layer_count(); ++local) {
-            const std::size_t layer = shards_[index].first_layer + local;
-            const Tensor conv       = linear_[index]->conv_slot(local, source);
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data, host_layout_.linear_conv.offset +
-                                                  layer * host_layout_.linear_conv_layer_bytes),
-                conv.data, conv.bytes(), cudaMemcpyDeviceToHost, shard_stream));
+            const std::uint32_t layer = shards_[index].first_layer + local;
+            const Tensor conv         = linear_[index]->conv_slot(local, source);
+            CUDA_CHECK(cudaMemcpyAsync(destination.linear_conv(layer), conv.data, conv.bytes(),
+                                       cudaMemcpyDeviceToHost, shard_stream));
             const Tensor recurrent = linear_[index]->recurrent_slot(local, source);
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data,
-                            host_layout_.linear_recurrent.offset +
-                                layer * host_layout_.linear_recurrent_layer_bytes),
-                recurrent.data, recurrent.bytes(), cudaMemcpyDeviceToHost, shard_stream));
+            CUDA_CHECK(cudaMemcpyAsync(destination.linear_recurrent(layer), recurrent.data,
+                                       recurrent.bytes(), cudaMemcpyDeviceToHost, shard_stream));
         }
     }
     const cudaStream_t stream = streams[0];
     const Tensor hidden       = continuation_hidden_slot(source);
-    CUDA_CHECK(
-        cudaMemcpyAsync(byte_offset(destination.data, host_layout_.continuation_hidden.offset),
-                        hidden.data, hidden.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(destination.continuation_hidden(), hidden.data, hidden.bytes(),
+                               cudaMemcpyDeviceToHost, stream));
     if (dflash_local_) {
         for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);

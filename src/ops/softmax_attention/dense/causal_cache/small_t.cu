@@ -212,16 +212,16 @@ bool causal_rk4_long_window(std::int32_t q_heads, KvCacheStorage storage,
     (void)q_heads, (void)storage, (void)keys;
     return false;
 #else
-    return q_heads == CausalD256H24Kv4::QHeads && storage == KvCacheStorage::RotatedLloyd4KeyInt4Value &&
-           keys > kCausalRk4LongWindowKeys;
+    return q_heads == CausalD256H24Kv4::QHeads &&
+           storage == KvCacheStorage::RotatedLloyd4KeyInt4Value && keys > kCausalRk4LongWindowKeys;
 #endif
 }
 
 namespace {
 // The rk4v4 long-window grid: as many splits as fill whole waves of the device, one wave unless the
 // page table of a split (kCausalSmallTSplitKeys) needs more.
-std::int32_t causal_rk4_split_count(std::int32_t window, std::int32_t tokens, std::int32_t batch_size,
-                                    std::int32_t multiprocessor_count) {
+std::int32_t causal_rk4_split_count(std::int32_t window, std::int32_t tokens,
+                                    std::int32_t batch_size, std::int32_t multiprocessor_count) {
     constexpr std::int32_t kFallbackSms = 80;
     const std::int32_t sms   = multiprocessor_count > 0 ? multiprocessor_count : kFallbackSms;
     const std::int32_t slots = causal_rk4_ctas_per_sm(tokens) * sms;
@@ -231,9 +231,9 @@ std::int32_t causal_rk4_split_count(std::int32_t window, std::int32_t tokens, st
     while (waves * slots / rows < pages) { ++waves; }
     const std::int32_t splits = waves * slots / rows;
     if (pages > 256) {
-        throw std::invalid_argument("causal_softmax_attention split capacity: " +
-                                    std::to_string(window) +
-                                    " visible keys need more than 256 small-T splits");
+        throw std::invalid_argument(
+            "causal_softmax_attention split capacity: " + std::to_string(window) +
+            " visible keys need more than 256 small-T splits");
     }
     return std::min(splits, 256);
 }
@@ -416,18 +416,18 @@ void causal_attention_small_t_launch_for(const Tensor& q, bool append_input, con
 
     constexpr int kReduceBlock = 256;
     constexpr int kDChunk      = Geometry::QHeads == 24 ? 256 : 64;
-    const bool rk4_splits = causal_rk4_long_window(Geometry::QHeads, cache.storage,
-                                                   envelope.max_visible_keys);
+    const bool rk4_splits =
+        causal_rk4_long_window(Geometry::QHeads, cache.storage, envelope.max_visible_keys);
     const auto launch_reduce   = [&]<bool Int8, bool MultiBatch, bool Masked, bool Offset>() {
         const dim3 grid(Geometry::QHeads, div_up(kCausalHeadDim, kDChunk),
                           invocation.width * invocation.batch_size);
         causal_attention_small_t_reduce_output_kernel<Geometry, kDChunk, Int8, MultiBatch, Masked,
-                                                        Offset><<<grid, kReduceBlock, 0, stream>>>(
+                                                      Offset><<<grid, kReduceBlock, 0, stream>>>(
             static_cast<const float*>(partial_acc.data), static_cast<const float*>(partial_m.data),
             static_cast<const float*>(partial_l.data), static_cast<const std::int32_t*>(pos.data),
             invocation.valid_columns
-                  ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
-                  : nullptr,
+                ? static_cast<const std::int32_t*>(invocation.valid_columns->data)
+                : nullptr,
             invocation.width, invocation.full_width, invocation.column_begin, invocation.batch_size,
             splits, rk4_splits, static_cast<__nv_bfloat16*>(out.data));
     };

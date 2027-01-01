@@ -168,11 +168,10 @@ public:
             throw std::invalid_argument("Engine core bounds are invalid");
         }
         scheduler_.set_prefill_order(options.prefill_schedule.order);
-        if (prefill_batch_tokens_ != 0 &&
-            (!kPrefillBatchCapable || pacing_.options().active() || layer_slices_ > 1)) {
+        if (prefill_batch_tokens_ != 0 && (!kPrefillBatchCapable || pacing_.options().active())) {
             throw std::invalid_argument(
                 kPrefillBatchCapable
-                    ? "--prefill-batch-tokens cannot be combined with prefill pacing or layer slices"
+                    ? "--prefill-batch-tokens cannot be combined with prefill pacing"
                     : "--prefill-batch-tokens is not supported for this model");
         }
         if constexpr (kPrefillBatchCapable) {
@@ -2182,11 +2181,13 @@ private:
         return true;
     }
 
-    // The lanes a batched prefill step runs with `primary` (Program::advance_prefill_batch), primary
-    // first and then in the scheduler's own order: lanes whose next step can join a batch, while
-    // the batch's tokens fit --prefill-batch-tokens (which is at most one prefill chunk). `slots`
-    // holds the lanes that may join (a copy the selection consumes). Empty when fewer than two
-    // would run, so the primary runs its ordinary step.
+    // The lanes a batched prefill step runs with `primary` (Program::advance_prefill_batch),
+    // primary first and then in the scheduler's own order: lanes whose next step can join a batch,
+    // while the batch's tokens fit --prefill-batch-tokens (which is at most one prefill chunk).
+    // `slots` holds the lanes that may join (a copy the selection consumes). Empty when fewer than
+    // two would run, so the primary runs its ordinary step. A batch runs whole, so with
+    // --prefill-layer-slices, while another lane decodes, it holds at most what one slice's time
+    // allows: as many tokens as a step that would not be sliced.
     template <class Slots>
     [[nodiscard]] std::vector<std::uint32_t> prefill_batch_members(std::uint32_t primary,
                                                                    Slots slots) const {
@@ -2203,8 +2204,12 @@ private:
                 }
                 return instance_.program->batchable_prefill_tokens(*request->sequence);
             };
+            const std::uint32_t budget =
+                layer_slices_ > 1 && other_lane_streaming(primary)
+                    ? std::min(prefill_batch_tokens_, prefill_chunk_ / layer_slices_)
+                    : prefill_batch_tokens_;
             std::uint32_t total = tokens(primary);
-            if (total == 0 || total > prefill_batch_tokens_) { return members; }
+            if (total == 0 || total > budget) { return members; }
             members.push_back(primary);
             slots[primary].reset();
             while (members.size() < max_concurrency_) {
@@ -2212,7 +2217,7 @@ private:
                 if (!next) { break; }
                 const std::uint32_t lane_tokens = tokens(*next);
                 slots[*next].reset();
-                if (lane_tokens == 0 || lane_tokens > prefill_batch_tokens_ - total) { continue; }
+                if (lane_tokens == 0 || lane_tokens > budget - total) { continue; }
                 members.push_back(*next);
                 total += lane_tokens;
             }

@@ -159,10 +159,10 @@ constexpr ReductionCriterion kAttentionRk8v4Criterion{
 // oracle consumes those decoded keys, so every remaining error term is rk8v4's.
 constexpr ReductionCriterion kAttentionRk4v4Criterion = kAttentionRk8v4Criterion;
 
-// Peaked attention (AttentionCase::q_amplitude above its default). The INT8 queries' rounding, which
-// the oracle doesn't have, moves scores in proportion to their size, and a handful of keys no longer
-// average it out. Measured for both rk4v4 kernels (small_t_i8.cuh, small_t_rk4.cuh) at amplitudes 16
-// and 64: relative L2 up to 1.8e-2 and single errors up to 4.3e-2 of outputs near 1.
+// Peaked attention (AttentionCase::q_amplitude above its default). The INT8 queries' rounding,
+// which the oracle doesn't have, moves scores in proportion to their size, and a handful of keys no
+// longer average it out. Measured for both rk4v4 kernels (small_t_i8.cuh, small_t_rk4.cuh) at
+// amplitudes 16 and 64: relative L2 up to 1.8e-2 and single errors up to 4.3e-2 of outputs near 1.
 constexpr ReductionCriterion kAttentionPeakedCriterion{
     /*relative_l2*/ 2.5e-2,
     /*gross_absolute*/ 1.0e-2,
@@ -2452,8 +2452,8 @@ int run_a1_case(const Geometry& geometry, const CachePlan& plan, const Attention
     const std::size_t kv_elements = static_cast<std::size_t>(kHeadDim) *
                                     static_cast<std::size_t>(geometry.kv_heads) *
                                     static_cast<std::size_t>(test_case.tokens);
-    std::vector<float> q = make_bf16_values(q_elements, test_case.seed, -test_case.q_amplitude,
-                                            test_case.q_amplitude);
+    std::vector<float> q =
+        make_bf16_values(q_elements, test_case.seed, -test_case.q_amplitude, test_case.q_amplitude);
     if (test_case.zero_q) std::fill(q.begin(), q.end(), 0.0f);
     std::vector<float> k = make_bf16_values(kv_elements, test_case.seed + 1u, -0.25f, 0.25f);
     std::vector<float> v = make_bf16_values(kv_elements, test_case.seed + 2u, -1.0f, 1.0f);
@@ -3477,7 +3477,7 @@ int run_rk4v4_long_window_cases() {
     int failures             = 0;
     const Geometry& geometry = kGeometries[0];
     for (std::int32_t tokens = 1; tokens <= 8; ++tokens) {
-        const auto seed = 1300u + 10u * static_cast<std::uint32_t>(tokens);
+        const auto seed         = 1300u + 10u * static_cast<std::uint32_t>(tokens);
         const std::int32_t base = 8300 + 29 * tokens;
         for (const float q_amplitude : {0.25f, 16.0f, 64.0f}) {
             AttentionCase test_case{tokens, base, static_cast<std::uint32_t>(base + tokens), seed};
@@ -3492,26 +3492,35 @@ int run_rk4v4_long_window_cases() {
     AttentionCase peaked{4, 40955, 65536, 1401u, false, true};
     peaked.q_amplitude = 64.0f;
     failures += run_a1_case(geometry, kPlanRk4v4, peaked, MappingPattern::Fragmented);
-    failures += run_a1_case(geometry, kPlanRk4v4, {4, 40, 20000, 1402u}, MappingPattern::Fragmented);
+    failures +=
+        run_a1_case(geometry, kPlanRk4v4, {4, 40, 20000, 1402u}, MappingPattern::Fragmented);
     failures += run_a1_case(geometry, kPlanRk4v4, {1, 12288, 12289, 1403u}, MappingPattern::Offset);
-    failures += run_a1_case(geometry, kPlanRk4v4, {8, 120000, 131072, 1404u},
-                            MappingPattern::Fragmented);
+    failures +=
+        run_a1_case(geometry, kPlanRk4v4, {8, 120000, 131072, 1404u}, MappingPattern::Fragmented);
     failures += run_batch_case(geometry, kPlanRk4v4,
-                               {4, {79872, 30000, 81000, 9000}, {4, 4, 3, 4}, {2, 0, 3, 1},
-                                MappingPattern::Fragmented, 1405u});
-    failures += run_batch_case(geometry, kPlanRk4v4,
-                               {8, {20011, 300, 12000}, {8, 5, 0}, {2, 0, 1},
-                                MappingPattern::Fragmented, 1406u});
+                               {4,
+                                {79872, 30000, 81000, 9000},
+                                {4, 4, 3, 4},
+                                {2, 0, 3, 1},
+                                MappingPattern::Fragmented,
+                                1405u});
+    failures += run_batch_case(
+        geometry, kPlanRk4v4,
+        {8, {20011, 300, 12000}, {8, 5, 0}, {2, 0, 1}, MappingPattern::Fragmented, 1406u});
     // Short prompts past the verify widths, each side of where eight-column chunks hand over to the
     // prompt kernel, with a replayed graph, the cached entry and a partly live row.
     failures += run_a1_case(geometry, kPlanRk4v4, {17, 8181, 8198, 1411u}, MappingPattern::Offset);
     failures += run_a1_case(geometry, kPlanRk4v4, {17, 8182, 8199, 1412u}, MappingPattern::Offset);
-    failures += run_a1_case(geometry, kPlanRk4v4, {24, 9000, 9024, 1413u}, MappingPattern::Fragmented);
-    failures += run_a1_case(geometry, kPlanRk4v4, {25, 9000, 9025, 1414u}, MappingPattern::Fragmented);
+    failures +=
+        run_a1_case(geometry, kPlanRk4v4, {24, 9000, 9024, 1413u}, MappingPattern::Fragmented);
+    failures +=
+        run_a1_case(geometry, kPlanRk4v4, {25, 9000, 9025, 1414u}, MappingPattern::Fragmented);
     failures += run_a1_case(geometry, kPlanRk4v4, {33, 24600, 24633, 1415u, false, true},
                             MappingPattern::Fragmented);
-    failures += run_a3_case(geometry, kPlanRk4v4, {48, 41000, 41048, 1416u}, MappingPattern::Fragmented);
-    failures += run_a1_case(geometry, kPlanRk4v4, {56, 82000, 82056, 1417u}, MappingPattern::Fragmented);
+    failures +=
+        run_a3_case(geometry, kPlanRk4v4, {48, 41000, 41048, 1416u}, MappingPattern::Fragmented);
+    failures +=
+        run_a1_case(geometry, kPlanRk4v4, {56, 82000, 82056, 1417u}, MappingPattern::Fragmented);
     failures += run_batch_case(geometry, KvCacheStorage::RotatedLloyd4KeyInt4Value,
                                {40, {25000}, {19}, {0}, MappingPattern::Fragmented, 1418u}, 40000);
     return failures;
@@ -4462,7 +4471,8 @@ int run_softmax_attention_rk4v4_long_tests() {
         return 77;
     }
     const int failures = run_rk4v4_long_window_cases();
-    std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention rk4v4 long windows\n";
+    std::cout << (failures == 0 ? "PASS" : "FAIL")
+              << " causal_softmax_attention rk4v4 long windows\n";
     return failures == 0 ? 0 : 1;
 }
 

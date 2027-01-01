@@ -48,20 +48,20 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
     const std::int32_t* table_rows, std::int32_t table_stride, std::int32_t full_width,
     std::int32_t column_begin, std::int32_t logical_capacity, float scale, float* partial_acc,
     float* partial_m, float* partial_l) {
-    constexpr int Warps         = 4;
-    constexpr int Threads       = Warps * 32;
-    constexpr int Bc            = 32;
-    constexpr int D             = kCausalHeadDim;
-    constexpr int DB16          = D / 2;
-    constexpr int Groups        = kKVCacheInt8Groups;
-    constexpr int RowCount      = TokenTile * Geometry::GroupSize;
-    constexpr int RowTiles      = (RowCount + 15) / 16;
-    constexpr int Br            = RowTiles * 16;
-    constexpr int PVBlocks      = D / Warps / 8;
-    constexpr int PackedRow     = D / 2;
-    constexpr float Log2E       = 1.4426950408889634074f;
-    constexpr float Ln2         = 0.6931471805599453094f;
-    constexpr float kSlackLog2  = 8.0f;
+    constexpr int Warps          = 4;
+    constexpr int Threads        = Warps * 32;
+    constexpr int Bc             = 32;
+    constexpr int D              = kCausalHeadDim;
+    constexpr int DB16           = D / 2;
+    constexpr int Groups         = kKVCacheInt8Groups;
+    constexpr int RowCount       = TokenTile * Geometry::GroupSize;
+    constexpr int RowTiles       = (RowCount + 15) / 16;
+    constexpr int Br             = RowTiles * 16;
+    constexpr int PVBlocks       = D / Warps / 8;
+    constexpr int PackedRow      = D / 2;
+    constexpr float Log2E        = 1.4426950408889634074f;
+    constexpr float Ln2          = 0.6931471805599453094f;
+    constexpr float kSlackLog2   = 8.0f;
     constexpr float kNoReference = -1.0e30f;
     static_assert(RowTiles >= 1 && RowTiles <= 3);
 
@@ -181,10 +181,9 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                     __bfloat162float(input.v[kv_cache_int8_new_index<Geometry>(kv_head, d, token)]);
                 const float v1 = __bfloat162float(
                     input.v[kv_cache_int8_new_index<Geometry>(kv_head, d + 32, token)]);
-                kv_cache_i8_family_store_key_group<Geometry, true>(cache_k, cache_k_scale, page,
-                                                                   kv_head, g, offset, lane,
-                                                                   k_values[2 * g],
-                                                                   k_values[2 * g + 1]);
+                kv_cache_i8_family_store_key_group<Geometry, true>(
+                    cache_k, cache_k_scale, page, kv_head, g, offset, lane, k_values[2 * g],
+                    k_values[2 * g + 1]);
                 kv_cache_i8_family_store_value_group<Geometry, true>(
                     cache_v, cache_v_scale, page, kv_head, g, offset, lane, v0, v1);
             }
@@ -216,7 +215,7 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                     q_s, row, column, DB16, kv_cache_int8_quant_code(values[2 * g + half], inv));
             }
             if (lane == 0) { // in log2 units of the scaled score
-                float2& pair = q_scale_s[row >> 4][g][row & 7];
+                float2& pair                       = q_scale_s[row >> 4][g][row & 7];
                 ((row & 8) != 0 ? pair.y : pair.x) = qs * scale * Log2E;
             }
         }
@@ -255,12 +254,11 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                             (warp * 8 + gid) * PackedRow + lid * 8;
 #pragma unroll
         for (int g = 0; g < Groups; ++g) { k_codes[g] = load_vec<uint2>(codes + 32 * g); }
-        const __half* scales =
-            cache_k_scale +
-            kv_cache_int8_quant_scale_index<Geometry>(page, kv_head, 0, offset) +
-            (warp * 8 + 2 * lid) * Groups;
-        k_scales[0] = load_vec<uint2>(scales);
-        k_scales[1] = load_vec<uint2>(scales + Groups);
+        const __half* scales = cache_k_scale +
+                               kv_cache_int8_quant_scale_index<Geometry>(page, kv_head, 0, offset) +
+                               (warp * 8 + 2 * lid) * Groups;
+        k_scales[0]          = load_vec<uint2>(scales);
+        k_scales[1]          = load_vec<uint2>(scales + Groups);
     };
     const auto load_values = [&](int k0) {
         const int page    = physical_pages_s[(k0 >> kPagedKVPageShift) - first_page];
@@ -273,7 +271,8 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
             v_codes[i] = load_vec<unsigned>(codes + ((i >> 1) * 8 + (i & 1)) * PackedRow);
         }
         v_scales = load_vec<unsigned>(
-            cache_v_scale + kv_cache_int4_value_scale_index<Geometry>(page, kv_head, 2 * warp, offset) +
+            cache_v_scale +
+            kv_cache_int4_value_scale_index<Geometry>(page, kv_head, 2 * warp, offset) +
             lane * kKVCacheInt4ValueGroups);
     };
     load_keys(split_start);
@@ -319,9 +318,9 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                 const float2 qs = q_scale_s[r][g][gid];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    score[r][i] = fmaf(static_cast<float>(c[i]),
-                                       (i < 2 ? qs.x : qs.y) * ((i & 1) != 0 ? ks1 : ks0),
-                                       score[r][i]);
+                    score[r][i] =
+                        fmaf(static_cast<float>(c[i]),
+                             (i < 2 ? qs.x : qs.y) * ((i & 1) != 0 ? ks1 : ks0), score[r][i]);
                 }
             }
         }
@@ -349,7 +348,7 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
             }
         }
 
-        const auto store_weights = [&](float(&sums)[RowTiles][2]) {
+        const auto store_weights = [&](float (&sums)[RowTiles][2]) {
             float top = -CUDART_INF_F;
 #pragma unroll
             for (int r = 0; r < RowTiles; ++r) {
@@ -362,9 +361,9 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                     const float p1 = exp2_approx_ftz(e1);
                     sums[r][h]     = p0 + p1;
                     const int row  = r * 16 + gid + 8 * h;
-                    store_vec(&p_s[buffer][row * Bc + causal_small_t_p_swz<Bc>(
-                                                          row, warp * 8 + 2 * lid)],
-                              pack_f16x2(p0, p1));
+                    store_vec(
+                        &p_s[buffer][row * Bc + causal_small_t_p_swz<Bc>(row, warp * 8 + 2 * lid)],
+                        pack_f16x2(p0, p1));
                 }
             }
             return top;
@@ -420,9 +419,9 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
         // regrouped through shared memory so that one load returns a key pair's; a key outside the
         // split gets a zero scale, since its row may never have been written.
         {
-            const bool live       = k0 + lane < split_end;
-            const unsigned scales = live ? v_scales : 0u;
-            const __half2 pair    = load_vec<__half2>(&scales);
+            const bool live          = k0 + lane < split_end;
+            const unsigned scales    = live ? v_scales : 0u;
+            const __half2 pair       = load_vec<__half2>(&scales);
             v_scale_s[warp][0][lane] = __low2half(pair);
             v_scale_s[warp][1][lane] = __high2half(pair);
             __syncwarp();
@@ -433,9 +432,10 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
 #pragma unroll
             for (int r = 0; r < RowTiles; ++r) {
                 const int row = r * 16 + a_row;
-                ldmatrix_x4(p[r][0], p[r][1], p[r][2], p[r][3],
-                            smem_addr(&p_s[buffer][row * Bc + causal_small_t_p_swz<Bc>(
-                                                                  row, k * 16 + a_column)]));
+                ldmatrix_x4(
+                    p[r][0], p[r][1], p[r][2], p[r][3],
+                    smem_addr(
+                        &p_s[buffer][row * Bc + causal_small_t_p_swz<Bc>(row, k * 16 + a_column)]));
             }
             unsigned low[2], high[2];
             __half2 step[2];
@@ -445,8 +445,8 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                 const unsigned second = v_codes[4 * k + 2 * half + 1];
                 low[half]             = __byte_perm(first, second, 0x5410);
                 high[half]            = __byte_perm(first, second, 0x7632);
-                step[half]            = load_vec<__half2>(
-                    &v_scale_s[warp][gid >> 2][k * 16 + half * 8 + 2 * lid]);
+                step[half] =
+                    load_vec<__half2>(&v_scale_s[warp][gid >> 2][k * 16 + half * 8 + 2 * lid]);
             }
 #pragma unroll
             for (int n = 0; n < PVBlocks; ++n) {
@@ -464,12 +464,12 @@ __launch_bounds__(128, MinBlocksPerSm) __global__ void causal_attention_small_t_
                     const __half2 code =
                         __hadd2(causal_rk4_offset_codes(moved), __float2half2_rn(-24.0f));
                     const __half2 value = __hmul2(code, step[half]);
-                    v[half] = load_vec<unsigned>(&value);
+                    v[half]             = load_vec<unsigned>(&value);
                 }
 #pragma unroll
                 for (int r = 0; r < RowTiles; ++r) {
-                    mma_f16(acc[r][n][0], acc[r][n][1], acc[r][n][2], acc[r][n][3], p[r][0], p[r][1],
-                            p[r][2], p[r][3], v[0], v[1]);
+                    mma_f16(acc[r][n][0], acc[r][n][1], acc[r][n][2], acc[r][n][3], p[r][0],
+                            p[r][1], p[r][2], p[r][3], v[0], v[1]);
                 }
             }
         }

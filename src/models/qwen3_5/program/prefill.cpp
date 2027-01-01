@@ -90,7 +90,7 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
     card.set_prefill_state_split(state.state_split_frontier, state.state_split_slot,
-                                 state.state_split_boundaries);
+                                 state.state_split_host, state.state_split_boundaries);
     card.set_layer_ready(state.layer_ready);
     card.set_prefill_slice(slice);
     const std::span<const int> prompt(ids.data(), ids.size());
@@ -129,7 +129,7 @@ runtime::ExecutionTiming prefill_text_batch(std::span<PrefillBatchRequest> membe
         card->set_prefill_split_frontier(
             member.split_frontier ? static_cast<std::int64_t>(*member.split_frontier) : -1);
         card->set_prefill_state_split(state.state_split_frontier, state.state_split_slot,
-                                      state.state_split_boundaries);
+                                      state.state_split_host, state.state_split_boundaries);
         card->set_layer_ready(state.layer_ready);
         batch.push_back({.card            = card.get(),
                          .prompt_ids      = std::span<const int>(member.ids.data(), member.ids.size()),
@@ -681,33 +681,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             complete_landing(sequence.lane);
         }
 
-        if (staged.mtp_bridge == MtpBridgeMode::BeforeSuffix) {
-            if (staged.cursor != staged.base || staged.base == 0 ||
-                staged.cursor >= staged.prompt_tokens) {
-                throw std::logic_error("staged MTP bridge is outside the reusable suffix");
-            }
-            mark_workspace_usage(workspace_plan.mtp_prefill);
-            const Tensor& previous_hidden = sequence.tail_hidden;
-            const execution::MtpBridgeInput bridge{
-                .previous_hidden = &previous_hidden,
-                .position        = checked_i32(staged.base - 1, "MTP bridge position"),
-                .rope_position   = prompt_rope_position(staged.prompt, staged.base - 1),
-            };
-            if (staged.vision) {
-                execution::mtp_bridge_multimodal(schedule_state, staged.prompt, *staged.vision,
-                                                 bridge);
-            } else {
-                Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
-                const TokenId token = staged.prompt.token_ids[staged.base];
-                CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),
-                                           cudaMemcpyHostToDevice, device.stream));
-                execution::mtp_bridge_and_propose(schedule_state, bridge_token, previous_hidden,
-                                                  bridge.position, bridge.rope_position, false);
-            }
-            sequence.mtp_kv_valid = staged.base;
-            commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
-            staged.mtp_bridge = MtpBridgeMode::None;
-        }
+        bridge_mtp_suffix(sequence, staged, schedule_state);
 
         if (staged.cursor < staged.prompt_tokens) {
             std::uint32_t nominal = std::min(prefill_chunk, staged.prompt_tokens - staged.cursor);
@@ -807,6 +781,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // (merge_capture_split): one pass over the weights instead of one per piece.
                 schedule_state.state_split_frontier   = -1;
                 schedule_state.state_split_boundaries = {};
+                schedule_state.state_split_host       = {};
                 bool merged_capture                   = false;
                 if (final_candidate && capture_frontier && !staged.vision && !sliced_call &&
                     merge_capture_split(sequence, request, *capture_frontier,
@@ -818,12 +793,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     // request and a cold one still decompose the recurrent state alike.
                     schedule_state.state_split_boundaries = std::span<const std::uint32_t>(
                         rewrite_split, staged.prompt.identity.rewrite_execution_frontiers.end());
-                    const std::int32_t slot =
-                        state_store->physical_slot(request.capture_reservation->state);
-                    schedule_state.state_split_frontier = *capture_frontier;
-                    schedule_state.state_split_slot     = slot;
-                    rewrite_capture_hidden = state_images->continuation_hidden_slot(slot);
-                    schedule_state.rewrite_checkpoint_hidden = &rewrite_capture_hidden;
+                    bind_merged_capture(request, *capture_frontier, schedule_state,
+                                        rewrite_capture_hidden);
                 }
                 execution::PrefillChunkResult result;
                 timing.pause();
@@ -1097,6 +1068,37 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill(
     };
 }
 
+// A prompt resuming from a cached base has no MTP row for the base's last token: this writes it, in
+// the one column that token needs, before the first call over the suffix.
+void ProgramImpl::bridge_mtp_suffix(SequenceState& sequence, RequestControl::Prefill& staged,
+                                    execution::PrefillContext& context) {
+    if (staged.mtp_bridge != MtpBridgeMode::BeforeSuffix) { return; }
+    if (staged.cursor != staged.base || staged.base == 0 || staged.cursor >= staged.prompt_tokens) {
+        throw std::logic_error("staged MTP bridge is outside the reusable suffix");
+    }
+    mark_workspace_usage(workspace_plan.mtp_prefill);
+    // Every sequence's MTP pass shares this selector, and a batch bridges one member after another.
+    set_device_i32(io.backend_kv_table_row, backend_kv_addresses->bound_row(*sequence.kv->backend));
+    const Tensor& previous_hidden = sequence.tail_hidden;
+    const execution::MtpBridgeInput bridge{
+        .previous_hidden = &previous_hidden,
+        .position        = checked_i32(staged.base - 1, "MTP bridge position"),
+        .rope_position   = prompt_rope_position(staged.prompt, staged.base - 1),
+    };
+    if (staged.vision) {
+        execution::mtp_bridge_multimodal(context, staged.prompt, *staged.vision, bridge);
+    } else {
+        Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
+        const TokenId token = staged.prompt.token_ids[staged.base];
+        CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token), cudaMemcpyHostToDevice,
+                                   device.stream));
+        execution::mtp_bridge_and_propose(context, bridge_token, previous_hidden, bridge.position,
+                                          bridge.rope_position, false);
+    }
+    sequence.mtp_kv_valid = staged.base;
+    commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
+    staged.mtp_bridge = MtpBridgeMode::None;
+}
 
 std::uint32_t ProgramImpl::batchable_prefill_tokens(SequenceHandle handle) const noexcept {
     if (!valid_sequence(handle)) { return 0; }
@@ -1111,7 +1113,7 @@ std::uint32_t ProgramImpl::batchable_prefill_tokens(SequenceHandle handle) const
     }
     const RequestControl::Prefill& staged = *request.prefill;
     if (staged.vision || !staged.regular_text_positions ||
-        staged.mtp_bridge != MtpBridgeMode::None || staged.slice.index != 0 ||
+        staged.mtp_bridge == MtpBridgeMode::AfterExactHit || staged.slice.index != 0 ||
         staged.cursor >= staged.prompt_tokens) {
         return 0;
     }
@@ -1195,6 +1197,7 @@ PrefillBatchProgress ProgramImpl::advance_prefill_batch(std::span<const Sequence
             execution::PrefillContext& context = *member.context;
             context.prefill_gpu_timer          = nullptr;
             context.layer_ready                = take_restore_layers(lane);
+            bridge_mtp_suffix(sequence, staged, context);
 
             // The step's stopping point, as the solo step's call picks it.
             member.split_frontier = member.capture_frontier;
@@ -1211,12 +1214,8 @@ PrefillBatchProgress ProgramImpl::advance_prefill_batch(std::span<const Sequence
                 member.split_frontier.reset();
                 context.state_split_boundaries =
                     std::span<const std::uint32_t>(rewrite, rewrites.end());
-                const std::int32_t slot =
-                    state_store->physical_slot(request.capture_reservation->state);
-                context.state_split_frontier = *member.capture_frontier;
-                context.state_split_slot     = slot;
-                member.rewrite_hidden        = state_images->continuation_hidden_slot(slot);
-                context.rewrite_checkpoint_hidden = &member.rewrite_hidden;
+                bind_merged_capture(request, *member.capture_frontier, context,
+                                    member.rewrite_hidden);
             }
             std::uint32_t end = staged.prompt_tokens;
             if (member.split_frontier && *member.split_frontier > staged.cursor) {

@@ -124,7 +124,7 @@ void qwen27b() {
     const std::string mtp_pool = kQwen +
                                  "--kv-dtype rk4v4 --hot-embedding-rows 8192 --max-context 131072 "
                                  "--kv-capacity auto --device-state-slots 0 --draft-tokens 3 "
-                                 "--prefill-layer-slices 8 "
+                                 "--prefill-layer-slices 8 --prefill-batch-tokens 2048 "
                                  "--lm-head-draft --prefill-chunk 2048 ";
     expect("27B", model, kLinux, "", dflash2 + "--max-context 262144");
     expect("27B on Windows", model, kWindows, "", dflash2 + "--max-context 188416");
@@ -142,8 +142,11 @@ void qwen27b() {
            mtp_pool);
     expect_part("27B, two MTP lanes keep one pool", model, kLinux, "--spec mtp --max-concurrency 2",
                 "!--kv-capacity auto");
-    expect_part("27B, batched prompt steps run without slices", model, kLinux,
-                "--max-concurrency 4 --prefill-batch-tokens 2048", "!--prefill-layer-slices 8");
+    expect_part("27B, pacing keeps prompt steps unbatched", model, kLinux,
+                "--max-concurrency 4 --prefill-stall-budget-ms 300",
+                "!--prefill-batch-tokens 2048");
+    expect_part("27B, two lanes read prompts one at a time", model, kLinux, "--max-concurrency 2",
+                "!--prefill-batch-tokens 2048");
     // DFlash2 drafts for one or two lanes, MTP from three.
     expect("27B, three lanes", model, kLinux, "--max-concurrency 3", mtp_pool + "--spec mtp");
     expect("27B on Windows, four lanes", model, kWindows, "--max-concurrency 4",

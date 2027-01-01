@@ -46,18 +46,18 @@ struct Schedule {
 
 // The six distinct kernels behind the seven schedule ids. GroupedHomogeneousPairMmaR32C64S4 and
 // PairR32C64S4 both dispatch to grouped_mma_r32_c64_s4, so it appears once.
-void small_t_passes_launch(const Tensor& x, const Weight& query_key, const Weight& gate_value, Tensor& q,
-                           Tensor& gate, Tensor& k, Tensor& v, cudaStream_t stream) {
-    ninfer::ops::detail::for_each_small_t_pass(
-        x.ne[1], [&](std::int32_t offset, std::int32_t count) {
-            Tensor q_pass    = q.slice(1, offset, count);
-            Tensor gate_pass = gate.slice(1, offset, count);
-            Tensor k_pass    = k.slice(1, offset, count);
-            Tensor v_pass    = v.slice(1, offset, count);
-            ninfer::ops::detail::q4_q5_attn_input_small_t_mma_launch(
-                x.slice(1, offset, count), query_key, gate_value, q_pass, gate_pass, k_pass, v_pass,
-                stream);
-        });
+void small_t_passes_launch(const Tensor& x, const Weight& query_key, const Weight& gate_value,
+                           Tensor& q, Tensor& gate, Tensor& k, Tensor& v, cudaStream_t stream) {
+    ninfer::ops::detail::for_each_small_t_pass(x.ne[1], [&](std::int32_t offset,
+                                                            std::int32_t count) {
+        Tensor q_pass    = q.slice(1, offset, count);
+        Tensor gate_pass = gate.slice(1, offset, count);
+        Tensor k_pass    = k.slice(1, offset, count);
+        Tensor v_pass    = v.slice(1, offset, count);
+        ninfer::ops::detail::q4_q5_attn_input_small_t_mma_launch(x.slice(1, offset, count),
+                                                                 query_key, gate_value, q_pass,
+                                                                 gate_pass, k_pass, v_pass, stream);
+    });
 }
 
 const Schedule kSchedules[] = {

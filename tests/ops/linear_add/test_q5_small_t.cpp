@@ -122,7 +122,8 @@ int run_k(std::int32_t k) {
     ninfer::WorkspaceArena workspace(256); // these routes take none
     std::vector<std::uint16_t> out(residual.size());
     std::vector<std::uint16_t> first_run;
-    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32, 33, 64, 65}) {
+    for (const std::int32_t tokens :
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32, 33, 64, 65}) {
         if (ninfer::kVoltaBuild && tokens > 32) { continue; } // sm_70 routes no small-T passes
         const std::size_t elements = static_cast<std::size_t>(kRows) * tokens;
         Tensor x(device_x.data(), DType::BF16, {k, tokens});
