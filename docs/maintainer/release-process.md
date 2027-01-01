@@ -447,3 +447,12 @@ Built entirely locally with a warm ccache: Windows and both WSL trees finished i
   `~/.bash_logout` on `exit`, which can fail without a console. Set `PATH` to CUDA 12.8 inside the script instead.
 - **For a Linux host-memory change, read `/proc/PID/maps` in the smoke test.** Adding up the `rw-s /dev/zero` mappings of
   the packaged server checked the notes' main figure (78 MiB) on the binary that ships.
+
+## Traps hit in v0.29.0
+
+Built entirely locally: Windows about 5 minutes, WSL sm_86 about 10 (an 86% ccache hit rate), then sm_70.
+
+- **`ninja | tail` shows nothing until the build ends.** To see whether a WSL build is moving, run
+  `ninja -C <tree> -n <targets> | tail -1`, which counts what is left, or look at the end of `<tree>/.ninja_log`.
+- **Package and smoke-test the sm_86 tarball while sm_70 compiles.** Both only need the sm_86 tree, so nothing waits.
+- **Set `NINFER_OPEN_CHAT=off` in the Windows smoke test**, or each start opens a tab in the maintainer's browser.
