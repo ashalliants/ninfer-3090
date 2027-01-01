@@ -331,7 +331,10 @@ tests["a preview that never stops talking is stopped"] = async () => {
   p.run("previewSaid(e)");
   assert.match(p.$("preview-note").textContent, /was stopped/);
   await p.$("preview-again").click();
-  assert.equal(p.$("preview-hold").childNodes.length, 1);
+  let sent = 0;
+  p.$("preview-hold").childNodes[0].contentWindow = { postMessage() { sent++; } };
+  p.run("e = { source: preview.frame.contentWindow, data: { preview: 'ready' } }; for (let i = 0; i < 50 && $('preview-hold').childNodes.length; i++) previewSaid(e)");
+  assert.equal(sent, 10);
 };
 tests["a previewed page finds the storage it expects"] = () => {
   const window = { addEventListener() {} }, ctx = vm.createContext({ window, parent: { postMessage() {} } });

@@ -890,7 +890,8 @@ function previewNote(text, ask) {
 function previewSaid(e) {
   if (!preview || !e.source || e.source !== preview.frame.contentWindow || !e.data) return;
   if (Date.now() - preview.since > 1000) { preview.since = Date.now(); preview.heard = 0; }
-  if (++preview.heard > PREVIEW_TALK) {
+  preview.heard += e.data.preview === 'ready' ? 10 : 1;   // that one is answered with the whole page
+  if (preview.heard > PREVIEW_TALK) {
     preview.frame.remove();
     previewNote('The page was stopped because it kept showing messages or restarting.', 'The page you wrote shows messages or reloads itself without end. Please fix it and send the whole file again.');
     return;
