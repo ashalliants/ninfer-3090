@@ -21,6 +21,92 @@ performance page, supersede earlier ones, and comparisons with other engines are
 > characterise `sm_86` kernel behaviour — where upstream's inherited route boundaries were wrong by
 > 12–41%.
 
+## Qwen3.8-27B: four long conversations (RTX 3090, 2027-01-01)
+
+Four people, or four agents, each about 80K tokens into their own conversation, are now served **37% faster**, and the gap between
+sending a follow-up and its first token is a quarter to a third shorter. The output rules haven't changed: same weights, same cache format, same drafter.
+
+One RTX 3090 at 315 W, native Windows 11, `--profile tuned --max-concurrency 4 --host-context-mib 2048`. Four users with a
+different document each (68-82K tokens), six follow-up questions sent at the same moment, exactly 300 tokens per answer. Total is every
+answer's tokens over the time from sending to the last token. Runs in the order before, now, now, before:
+
+| 4 × ~80K tokens | Before | Now | |
+|---|---:|---:|---:|
+| Total, greedy | 162.4 / 166.5 tok/s | **224.8 / 226.2** | +37% |
+| Each user, greedy | 49 / 50 tok/s | **67 / 67** | +35% |
+| Mean first token of a follow-up, greedy | 0.69 / 0.68 s | **0.52 / 0.49 s** | -26% |
+| Total, sampled at 0.6 with thinking | 127.3 / 125.0 tok/s | **175.5 / 171.8** | +38% |
+| Mean first token, thinking | 1.56 / 1.54 s | **1.09 / 1.09 s** | -30% |
+| One round of four users | 56.1-57.0 ms | 42.5-43.2 ms | -24% |
+
+What changed:
+
+- **Attention over a long rk4v4 cache has its own kernel.** Keys and values go from the cache to the tensor cores without passing
+  through shared memory. Four users at 82K, four tokens each: 1,244 to 524 µs a layer. Under 2K keys the old kernel stays.
+- **The weight kernels for 9 to 32 columns** fetch scales and high bits for several blocks at once. This is most of the gain on short prompts.
+- **A follow-up turn is read in one pass.** With four lanes there was no spare device slot for its checkpoint, so each turn took
+  several narrow passes. Each layer's checkpoint state now goes straight to system memory, and turns that arrive together share a pass.
+  On short turns (27K tokens each, 150-token answers) this alone took the mean first token from 0.46-0.50 to 0.33 s and the total from
+  247.4-252.3 to 253.9-256.8 tok/s.
+- **Prompts of 17 to about 112 new tokens** use the narrow kernels in passes: 64 tokens took 121 ms, now 85 (no context).
+
+**The published workloads**, before and now, two runs each in the order before, now, now, before:
+
+| | Before | Now |
+|---|---:|---:|
+| Chat, eight prompts, one request | 137.1 / 136.9 | **145.5 / 145.4** |
+| Code, six prompts, one request | 184.6 / 184.8 | **191.9 / 192.1** |
+| Eight questions after 102K tokens, one request | 95.7 / 95.7 | **107.1 / 107.2** |
+| Four requests (MTP3, INT8 KV), total | 336.7 / 334.8 | **355.5 / 354.1** |
+| Eight requests (MTP3, INT8 KV), total | 435.9 / 439.2 | **492.5 / 494.3** |
+
+The code figure on this page was 194.6 in November, and master measured 185 today on the same kind of run. That drop is older than this
+change and hasn't been explained. The 103.4 tok/s at 120K published on 2026-12-30 came from two questions. On those same two, an earlier
+build of this change gave 95.5 tok/s against 102.1, because its drafts happened to be accepted less often; each round was 4% shorter.
+Eight questions are less sensitive to that.
+
+**Against open-jet** 0.5.6 on the same card, with the settings of the [comparison below](#qwen38-27b-against-open-jet-on-the-same-rtx-3090-2026-12-31):
+
+| | NInfer | open-jet | Ours / theirs |
+|---|---:|---:|---:|
+| Short prompts, greedy, mean of 4 | **170.4 / 169.9** | 155.7 / 155.7 | 1.09x |
+| Short prompts, sampled with thinking, mean of 8 | **149.1 / 148.7** | 137.8 / 137.9 | 1.08x |
+| Eight questions after 11K tokens | 116.1 / 115.8 | **122.0** (one run) | 0.95x |
+| Eight questions after 38K tokens | 117.9 / 118.0 | **120.4** (one run) | 0.98x |
+| Eight questions after 102K tokens | **107.1 / 107.2** | 100.9 (one run) | 1.06x |
+| Reading an 11.6K-token prompt | **4.1 s** | 6.7 s | 1.6x |
+| Reading a 38K-token prompt | **15.4 s** | 24.1 s | 1.6x |
+| Four short coding prompts, total | **359-379**, mean 370 | 363-371, mean 365 | 1.01x |
+| Four at 23K tokens of context each, total | **335-349** | 301-302 | 1.13x |
+| Four users at 21-28K tokens, four follow-up turns, total | **270.0 / 272.6** | 211.5 / 211.2 | 1.28x |
+| The same, mean first token | **0.26 / 0.27 s** | 0.83 / 0.83 s | |
+
+- **Four users at 80K don't fit in open-jet on this card:** four slots of 90,000 tokens with its q8_0 cache ask for 14.2 GB with 7.0 GB free, and
+  four of 60,000 ask for 9.8 GB.
+- **The models still differ.** open-jet runs Unsloth's UD-Q4_K_XL (16.4 GiB, KLD 0.0156 to the full model), which is more precise than ours
+  (14.7 GiB, 0.0288). Its q8_0 cache is more precise than our rk4v4 too.
+- **While a long prompt arrives**, the other request still gets more updates from open-jet (11.0-12.2 a second against 8.3). The long prompt's first
+  token comes sooner from ours (10.1 against 15.2 s).
+
+**Is MTP3 still the right drafter for four users?** Yes. Four users, greedy, total tok/s, on a build with the new attention kernel:
+
+| Drafter | 4 × 80K | 4 × 40K |
+|---|---:|---:|
+| MTP, 2 drafts | 184.3 | — |
+| **MTP, 3 drafts** (the default) | **201.6** | **219.6** |
+| MTP, 4 drafts | 187.6 | — |
+| MTP, 5 drafts | 173.1 | — |
+| DFlash2, 4 drafts | doesn't fit | 205.9 |
+| DFlash2, 7 drafts | doesn't fit | 195.4 |
+
+DFlash2's own state leaves room for 184K cached tokens at four lanes, where MTP has 328K.
+
+- **Cost.** With batched prompt steps on, a greedy answer at three or more lanes may differ between a first run and a repeat that starts from cache,
+  because a token's rounding depends on the width of the step it was read in. Lane count already had that effect. `--prefill-batch-tokens 0` turns batching off.
+- **Throttling.** Sampled every second. No sample showed a thermal slowdown during a run of the new build quoted here. Two one-second samples did, both while a server of
+  the old build was loading. The document questions and the open-jet comparison weren't sampled.
+- **Not run:** a Tesla V100. Its kernels and tables are unchanged, but batched prompt steps are now on for the 27B from three lanes there too.
+
 ## Qwen3.8-27B against open-jet on the same RTX 3090 (2026-12-31)
 
 open-jet's megakernel engine publishes figures above ours, so we ran both on one card with open-jet's own test client.

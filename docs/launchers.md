@@ -144,7 +144,7 @@ off. Measurements are in [performance](performance/measurement-log.md#qwen38-27b
 | **`tuned`** (default, DFlash2), Windows | 1 | 188,416 | rk4v4 | starts with 1.48-1.61 GiB spare (2026-11-26, desktop holding 1.5 GiB); without the hot embedding rows it fitted to 182,272 that day; 196,608 started once in two tries |
 | `tuned` (default, DFlash2), Linux | 1 | 262,144 | rk4v4 | headless extrapolation; fitted to the free memory if it does not fit |
 | `NINFER_SPEC=mtp` | 2 | 262,144 | rk4v4 | starts with 1.90 GiB free on Windows (1.17 GiB without the hot embedding rows, 2026-11-26) |
-| `NINFER_CONCURRENCY=4` (MTP3 from three lanes) | 4 | 131,072 each, pool sized to the card | rk4v4 | pool 330,240 tokens on Windows, 932 MiB free (2026-11-26): four 75-84K-token agent sessions all run at once, 119.9 tok/s aggregate against 98.7 with the old one-context pool |
+| `NINFER_CONCURRENCY=4` (MTP3 from three lanes) | 4 | 131,072 each, pool sized to the card | rk4v4 | pool 330,240 tokens on Windows, 932 MiB free (2026-11-26): four conversations of about 80K tokens all run at once and write 226 tok/s together ([2027-01-01](performance/measurement-log.md#qwen38-27b-four-long-conversations-rtx-3090-2027-01-01)) |
 | `int8` | 1 | 65,536 | int8 | 2.85 GiB left unused |
 
 **Accuracy vs context: the profiles keep plain `rk4v4` on purpose.** It is the smallest KV format,
