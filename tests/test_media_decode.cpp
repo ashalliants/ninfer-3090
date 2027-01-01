@@ -1,5 +1,6 @@
 #include "media/decode/decode.h"
 #include "media_decode_fixtures.h"
+#include "media_jpeg_references.h"
 
 #include <array>
 #include <cctype>
@@ -478,9 +479,33 @@ void test_header_corrupt_payload_is_refused_by_decode() {
 
 } // namespace
 
+// JPEG colours follow Pillow's. The inverse DCT may round a sample differently, never by more than 3
+// levels; nearest-neighbour chroma, which this replaced, was out by over 50 at these colour edges.
+void test_jpeg_matches_pillow() {
+    for (const JpegReference& item : jpeg_references) {
+        const auto encoded  = decode_base64(item.jpeg);
+        const auto expected = decode_base64(item.rgb);
+        const auto image    = ninfer::media::decode::decode_image(encoded, {});
+        const std::string name(item.name);
+        if (image.width != item.width || image.height != item.height ||
+            image.rgb.size() != expected.size()) {
+            throw std::runtime_error("JPEG " + name + ": wrong size");
+        }
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            const int difference = int(image.rgb[i]) - int(expected[i]);
+            if (difference > 3 || difference < -3) {
+                throw std::runtime_error("JPEG " + name + ": byte " + std::to_string(i) + " is " +
+                                         std::to_string(image.rgb[i]) + ", Pillow gives " +
+                                         std::to_string(expected[i]));
+            }
+        }
+    }
+}
+
 int main() {
     try {
         test_issue_20_unaligned_jpeg();
+        test_jpeg_matches_pillow();
         test_header_extents_match_ffmpeg();
         test_header_jpeg_orientations();
         test_header_truncated_files();

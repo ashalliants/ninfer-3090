@@ -1,4 +1,5 @@
 #include "media/decode/decode.h"
+#include "media/decode/jpeg_colour.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -339,6 +340,12 @@ public:
         Image out;
         out.width  = width;
         out.height = height;
+        if (codec_->codec_id == AV_CODEC_ID_MJPEG) {
+            out.rgb.resize(static_cast<std::size_t>(width) * height * 3);
+            if (jpeg_to_rgb(*frame, out.rgb.data())) {
+                return oriented(std::move(out), orientation);
+            }
+        }
         const AVPixFmtDescriptor* descriptor =
             av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
         const bool alpha = composite_alpha && descriptor != nullptr &&
@@ -377,7 +384,14 @@ public:
                 }
             }
         }
+        return oriented(std::move(out), orientation);
+    }
+
+private:
+    static Image oriented(Image out, int orientation) {
         if (orientation == 1) { return out; }
+        const int width  = out.width;
+        const int height = out.height;
         Image rotated;
         const bool swap = orientation >= 5;
         rotated.width   = swap ? height : width;
@@ -442,7 +456,11 @@ private:
         av_packet_free(&packet_);
         avcodec_free_context(&codec_);
         if (format_ != nullptr) { avformat_close_input(&format_); }
-        if (io_ != nullptr) { avio_context_free(&io_); }
+        if (io_ != nullptr) {
+            // The context does not own its buffer, which FFmpeg may have replaced since.
+            av_freep(&io_->buffer);
+            avio_context_free(&io_);
+        }
     }
 
     AVFormatContext* format_ = nullptr;
