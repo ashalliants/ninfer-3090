@@ -2,10 +2,30 @@
 
 #include "ninfer/types.h"
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace ninfer::runtime {
+
+// The text of every context_length_exceeded refusal. It carries both numbers in the wordings
+// clients look for: Anthropic's "prompt is too long: N tokens > M maximum" (agents read it to
+// compact the conversation) and OpenAI's "maximum context length is M tokens". `exact` is false
+// when `tokens` is only how far counting got; the prompt is then at least that long.
+[[nodiscard]] inline std::string
+context_length_message(std::uint64_t tokens, std::uint64_t max_context, bool exact = true) {
+    return "prompt is too long: " + std::to_string(tokens) + " tokens > " +
+           std::to_string(max_context) + " maximum (this model's maximum context length is " +
+           std::to_string(max_context) + " tokens" +
+           (exact ? "" : "; the prompt is at least this long") + ")";
+}
+
+// How far to count a prompt already known to exceed `max_context`, so its refusal can say how long
+// it is. Preparation stops counting just past the context; this is a second, bounded count.
+[[nodiscard]] inline std::size_t context_length_count_limit(std::size_t max_context) {
+    return max_context > (std::size_t{1} << 40) ? max_context : max_context * 4U + 1U;
+}
 
 // Engine has already selected the model/mode preset, applied every explicit override,
 // and validated these values before constructing the runtime request.

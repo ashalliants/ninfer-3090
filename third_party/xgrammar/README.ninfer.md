@@ -40,6 +40,10 @@ the raw-string automaton that excludes the closing delimiter, and the reasoning-
 by colour refinement over twice the group size, so equal hashes still mean equal languages. Upstream
 hashed only simple cycles, so each copy of such a group, one per strict tool, built its own masks.
 
+Two later upstream fixes are backported through Neroued/ninfer `8e4648129`: mlc-ai/xgrammar#1003 (a
+token that finishes a literal and runs into an `ExcludeToken` region is accepted whole) and
+mlc-ai/xgrammar#942 (an evicted cache entry frees its value at once, not when its slot is reused).
+
 The CPU dependency closure includes Lark and all format converters referenced by the shared
 factories. `cpp/testing.cc` also supplies token-formatting diagnostics used by the matcher and
 compiled grammar; it is part of this library, not a test executable.

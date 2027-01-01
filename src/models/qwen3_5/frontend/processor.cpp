@@ -3,6 +3,7 @@
 #include "media/decode/decode.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "runtime/contract/request.h"
 
 #include <algorithm>
 #include <array>
@@ -486,11 +487,13 @@ void validate_media_item_count(std::span<ChatPart* const> parts, const Processor
     const std::uint64_t maximum_items_from_extents =
         std::min(options.max_raw_patches / kMinimumRawPatchesPerItem, options.max_vision_tokens);
     if (std::cmp_greater(parts.size(), maximum_items_from_extents)) {
-        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                             "prepared prompt exceeds Engine max_context " +
-                                 std::to_string(options.max_vision_tokens) + ": its " +
-                                 std::to_string(parts.size()) +
-                                 " media items need at least one Vision token each");
+        throw ProcessorError(
+            ProcessorErrorKind::ContextLengthExceeded,
+            runtime::context_length_message(
+                std::max<std::uint64_t>(parts.size(), options.max_vision_tokens + 1U),
+                options.max_vision_tokens, /*exact=*/false) +
+                ": its " + std::to_string(parts.size()) +
+                " media items need at least one Vision token each");
     }
 }
 
@@ -675,9 +678,10 @@ void check_media_fits_context(const MediaDemand& demand, std::size_t prompt_cont
                  (demand.videos_scanned ? "" : "at least ") + std::to_string(demand.video_tokens);
     }
     throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                         "prepared prompt exceeds Engine max_context " +
-                             std::to_string(prompt_context) + ": its " + media + " beside " +
-                             std::to_string(text) +
+                         runtime::context_length_message(
+                             text + demand.image_tokens + demand.video_tokens, prompt_context,
+                             /*exact=*/false) +
+                             ": its " + media + " beside " + std::to_string(text) +
                              " tokens of text. Images and videos are never shrunk or dropped to "
                              "fit; compact the conversation or send less media");
 }
@@ -859,9 +863,10 @@ void enforce_media_resource_limits(const PreprocessStats& stats, const Processor
     if (stats.raw_patches > options.max_raw_patches ||
         stats.vision_tokens > options.max_vision_tokens) {
         throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                             "prepared prompt exceeds Engine max_context " +
-                                 std::to_string(options.max_vision_tokens) + ": its media takes " +
-                                 std::to_string(stats.vision_tokens) +
+                             runtime::context_length_message(
+                                 std::max(stats.vision_tokens, options.max_vision_tokens + 1U),
+                                 options.max_vision_tokens, /*exact=*/false) +
+                                 ": its media takes " + std::to_string(stats.vision_tokens) +
                                  " Vision tokens. Media is never shrunk or dropped to fit; "
                                  "compact the conversation or send less media");
     }
@@ -1107,6 +1112,26 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
     return encoded;
 }
 
+namespace {
+
+// Refuses a prompt past the context, saying how long it is. The caller's own count stopped one
+// token past the limit, so this counts on. `complete` is false while media placeholders are
+// unexpanded.
+[[noreturn]] void throw_prompt_too_long(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                        std::size_t max_context, bool complete) {
+    const std::size_t limit = runtime::context_length_count_limit(max_context);
+    const std::size_t count =
+        tokenizer
+            .encode_with_boundaries(rendered.text, {}, EncodeOptions{.max_tokens = limit},
+                                    rendered.literal_spans)
+            .input_ids.size();
+    throw ProcessorError(
+        ProcessorErrorKind::ContextLengthExceeded,
+        runtime::context_length_message(count, max_context, complete && count < limit));
+}
+
+} // namespace
+
 Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& chat_template,
                      ProcessorOptions options, std::shared_ptr<MediaPreprocessCache> media_cache)
     : tokenizer_(tokenizer), chat_template_(chat_template), options_(std::move(options)),
@@ -1234,9 +1259,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             std::chrono::duration<double>(Clock::now() - preliminary_started).count();
         check_preparation_control(control, "tokenization");
         if (preliminary_tokens > maximum_prompt_tokens) {
-            throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                                 "prepared prompt exceeds Engine max_context " +
-                                     std::to_string(maximum_prompt_tokens));
+            throw_prompt_too_long(tokenizer_, rendered, maximum_prompt_tokens, parts.empty());
         }
     }
     // Measure the media before decoding any of it: refuse a prompt past the context, or one whose
@@ -1390,9 +1413,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
     if (encoded.input_ids.size() > maximum_prompt_tokens) {
-        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
-                             "prepared prompt exceeds Engine max_context " +
-                                 std::to_string(maximum_prompt_tokens));
+        throw_prompt_too_long(tokenizer_, rendered, maximum_prompt_tokens, /*complete=*/true);
     }
     output.starts_in_reasoning         = rendered.starts_in_reasoning;
     output.thinking_off_unsupported    = rendered.thinking_off_unsupported;

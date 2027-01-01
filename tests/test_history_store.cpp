@@ -237,6 +237,32 @@ void limit(const TempDir& dir) {
     check(all["totals"]["requests"] == kAdded, "limit: the totals still count every request");
 }
 
+void run(const std::string& path, const char* sql) {
+    sqlite3* db = nullptr;
+    sqlite3_open(path.c_str(), &db);
+    check(sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK, "test setup");
+    sqlite3_close(db);
+}
+
+void lower_limit(const TempDir& dir) {
+    const std::string path = dir.file("lower.db");
+    { HistoryStore store(path, 128ULL << 20, no_warning); }
+    run(path,
+        "INSERT INTO models VALUES(1,'alpha');"
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<700000) "
+        "INSERT INTO requests(at,model,protocol,outcome,error,prompt,cached,output,thinking,"
+        "queue_s,first_s,total_s,speed,drafted,accepted,media,tools) SELECT i,1,'p','stop',"
+        "'a longer piece of text that stands in for an error',1,1,1,1,1,1,1,1,1,1,1,1 FROM n");
+    const auto before = fs::file_size(path);
+    HistoryStore store(path, kMinimumHistoryMaxBytes, no_warning);
+    check(before > 64ULL << 20 && fs::file_size(path) <= kMinimumHistoryMaxBytes,
+          "lower limit: " + std::to_string(before) + " bytes became " +
+              std::to_string(fs::file_size(path)) + " on opening");
+    const Json left = Json::parse(store.requests({0, 1 << 30, ""}, HistorySort::Newest, 1, 0));
+    check(left["total"] > 1000 && left["requests"][0]["at"] == 700000,
+          "lower limit: the newest requests are kept");
+}
+
 void files(const TempDir& dir) {
     const auto refused = [](const std::string& path) {
         try {
@@ -251,12 +277,6 @@ void files(const TempDir& dir) {
     std::ifstream in(text, std::ios::binary);
     check(std::string(std::istreambuf_iterator<char>(in), {}) == body, "files: and left alone");
 
-    const auto run = [](const std::string& path, const char* sql) {
-        sqlite3* db = nullptr;
-        sqlite3_open(path.c_str(), &db);
-        check(sqlite3_exec(db, sql, nullptr, nullptr, nullptr) == SQLITE_OK, "files: test setup");
-        sqlite3_close(db);
-    };
     run(dir.file("other.db"), "CREATE TABLE theirs(x)");
     check(refused(dir.file("other.db")), "files: another program's database is refused");
     { HistoryStore store(dir.file("newer.db"), kDefaultHistoryMaxBytes, no_warning); }
@@ -305,6 +325,7 @@ int main() {
         clock_changes(dir);
         requests(dir);
         limit(dir);
+        lower_limit(dir);
         files(dir);
         sharing(dir);
     } catch (const std::exception& error) {
