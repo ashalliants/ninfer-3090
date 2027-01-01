@@ -71,6 +71,11 @@ struct ModelDescription {
     std::uint32_t max_model_len = 0; // --max-context, each sequence's ceiling
     bool vision                 = false;
     bool video                  = true; // with vision: video input too
+    // What a request may name in `lora` and `graft`, and what applies when it names none.
+    std::vector<std::string> loras{};
+    std::string default_lora{};
+    std::vector<std::string> grafts{};
+    std::string default_graft{};
 };
 
 std::string make_models_list(const ModelDescription& model, std::int64_t created);

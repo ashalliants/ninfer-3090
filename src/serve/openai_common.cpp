@@ -263,16 +263,26 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
         input.push_back("image");
         if (model.video) { input.push_back("video"); }
     }
-    return Json{{"id", model.id},
-                {"object", "model"},
-                {"created", created},
-                {"owned_by", "ninfer"},
-                {"max_model_len", model.max_model_len},
-                {"context_window", model.max_model_len},
-                {"context_length", model.max_model_len},
-                {"architecture",
-                 Json{{"input_modalities", std::move(input)},
-                      {"output_modalities", Json::array({"text"})}}}};
+    Json out{{"id", model.id},
+             {"object", "model"},
+             {"created", created},
+             {"owned_by", "ninfer"},
+             {"max_model_len", model.max_model_len},
+             {"context_window", model.max_model_len},
+             {"context_length", model.max_model_len},
+             {"architecture",
+              Json{{"input_modalities", std::move(input)},
+                   {"output_modalities", Json::array({"text"})}}}};
+    // Names only: a client has no use for the server's file paths.
+    if (!model.loras.empty()) {
+        out["loras"]        = model.loras;
+        out["default_lora"] = model.default_lora;
+    }
+    if (!model.grafts.empty()) {
+        out["grafts"]        = model.grafts;
+        out["default_graft"] = model.default_graft;
+    }
+    return out;
 }
 
 } // namespace

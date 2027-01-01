@@ -407,6 +407,8 @@ test("LoRA and graft: read from the router's arguments, sent by the test message
   try {
     await ctx.refreshModels();
     await settle();
+    assert.deepEqual({ ...ctx.variantsOf({ loras: ["a", "b"], default_lora: "b", grafts: ["g"], default_graft: "" }) },
+      { lora: ["a", "b"], graft: ["g"], defaultLora: "b", defaultGraft: "" }, "a single-model server names them itself");
     const v = ctx.variantsOf(withVariants.data[1]);
     assert.deepEqual([[...v.lora], [...v.graft], v.defaultLora, v.defaultGraft], [["heretic", "pi"], ["uncensored"], "pi", ""]);
     assert.deepEqual(Object.keys(ctx.variantFields(withVariants.data[1])), [], "the server default adds no field");

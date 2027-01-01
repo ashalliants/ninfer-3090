@@ -1419,24 +1419,6 @@ function actionButtons(m) {
   return box;
 }
 
-// The LoRA adapters and grafts a router model was started with, read from its command line in
-// /v1/models (--lora NAME=PATH, --graft NAME=PATH, --default-lora NAME, --default-graft NAME). A
-// request picks one of each by name. A single-model server does not list its arguments, so its
-// model shows none here.
-function variantsOf(m) {
-  const out = { lora: [], graft: [], defaultLora: '', defaultGraft: '' };
-  const args = m && m.status && Array.isArray(m.status.args) ? m.status.args.map(String) : [];
-  for (let i = 0; i + 1 < args.length; i++) {
-    const flag = args[i], value = args[i + 1];
-    if (flag === '--lora' || flag === '--graft') {
-      const name = value.split('=')[0], list = out[flag.slice(2)];
-      if (name && !list.includes(name)) list.push(name);
-    } else if (flag === '--default-lora') out.defaultLora = value;
-    else if (flag === '--default-graft') out.defaultGraft = value;
-  }
-  return out;
-}
-
 // The fields a request adds to pick the chosen LoRA and graft. Nothing when the choice is the
 // server's default, so the snippets stay as short as they can be.
 function variantFields(m) {

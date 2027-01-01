@@ -360,6 +360,39 @@ tests["pictures of deleted chats do not outlive the next visit"] = async () => {
   await p.run("sweepPictures()");
   assert.deepEqual([...await p.run('db.keys("pictures")')], [old + "kept", fresh + "sending"]);
 };
+tests["a LoRA can be picked for each reply, and the pick is kept for each model"] = async () => {
+  const plain = { ...ALPHA, id: "plain" }, one = { ...ALPHA, id: "one", loras: ["uncensored", "pirate"], default_lora: "uncensored" };
+  const routed = { ...ALPHA, id: "routed", aliases: ["routed-heretic"], alias_fields: { "routed-heretic": { lora: "heretic" } }, status: { value: "unloaded", args: ["--lora", "heretic=/l"] } };
+  const p = await open(undefined, "", [one, plain, routed]), lora = p.$("lora"), last = () => p.asked.at(-1);
+  const pick = async (id, v) => { p.$(id).value = v; await p.$(id).fire("change"); };
+  assert.deepEqual(lora.childNodes.map((o) => o.textContent), ["No LoRA", "LoRA: uncensored", "LoRA: pirate"]);
+  assert.deepEqual([lora.hidden, lora.value], [false, "uncensored"], "starts on the server's own default");
+  await p.say("hi");
+  assert.equal("lora" in last(), false, "the default needs no field");
+  assert.match(p.$("column").textContent, /LoRA uncensored/);
+  await pick("lora", ""); await p.say("without");
+  assert.equal(last().lora, "");
+  assert.match(p.$("column").textContent, /no LoRA/);
+  await pick("lora", "pirate"); await p.say("arr");
+  assert.equal(last().lora, "pirate");
+  await pick("model", "plain");
+  assert.equal(lora.hidden, true);
+  await p.say("plain");
+  assert.equal("lora" in last(), false, "a model without any gets no pick of another");
+  await pick("model", "routed");
+  assert.deepEqual([lora.hidden, lora.value], [false, ""]);
+  await pick("model", "routed-heretic");
+  assert.equal(lora.value, "heretic", "an alias that stands for a LoRA shows it");
+  await p.say("x");
+  assert.equal("lora" in last(), false);
+  await pick("lora", ""); await p.say("y");
+  assert.equal(last().lora, "");
+  await pick("model", "one");
+  assert.equal(lora.value, "pirate", "the earlier pick is back");
+  p.ctx.fetch = async () => ({ status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ data: [{ ...one, loras: ["uncensored"] }] }) });
+  await p.run("refreshModels()");
+  assert.equal(lora.value, "uncensored", "a pick the server no longer has gives way to its default");
+};
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {
   try { await fn(); console.log("PASS " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n  " + String(e.stack).split("\n").slice(0, 30).join("\n  ")); }

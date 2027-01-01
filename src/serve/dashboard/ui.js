@@ -48,6 +48,24 @@ function errorText(r) {
   return msg ? String(msg) : 'HTTP ' + r.status;
 }
 
+// The LoRA adapters and grafts a model was started with, of which a request picks one of each by name.
+// A single-model server lists them in its model object; a router's model has them in the command line
+// it starts with (--lora NAME=PATH, --graft NAME=PATH, --default-lora NAME, --default-graft NAME).
+function variantsOf(m) {
+  const names = (list) => (Array.isArray(list) ? list.map(String) : []);
+  const out = { lora: names(m && m.loras), graft: names(m && m.grafts), defaultLora: String((m && m.default_lora) || ''), defaultGraft: String((m && m.default_graft) || '') };
+  const args = m && m.status && Array.isArray(m.status.args) ? m.status.args.map(String) : [];
+  for (let i = 0; i + 1 < args.length; i++) {
+    const flag = args[i], value = args[i + 1];
+    if (flag === '--lora' || flag === '--graft') {
+      const name = value.split('=')[0], list = out[flag.slice(2)];
+      if (name && !list.includes(name)) list.push(name);
+    } else if (flag === '--default-lora') out.defaultLora = value;
+    else if (flag === '--default-graft') out.defaultGraft = value;
+  }
+  return out;
+}
+
 const orDash = (v, fmt) => (v === null || v === undefined || !isFinite(v) ? '-' : fmt(v));
 const gib = (b) => nf1.format(b / 1073741824) + ' GiB';
 function fmtDuration(ms) {
