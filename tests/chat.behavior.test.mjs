@@ -293,6 +293,14 @@ tests["a faster reply than any before says so, the first one does not"] = async 
   const speeds = [80, 90, 85], p = await open((_, n) => at(speeds[n - 1]));
   for (const want of [0, 1, 1]) { await p.say("go"); assert.equal(byClass(p.$("column"), "best").length, want); }
 };
+tests["pictures of deleted chats do not outlive the next visit"] = async () => {
+  const p = await open(), old = (Date.now() - 3600000).toString(36), fresh = Date.now().toString(36);
+  p.ctx.ids = [old + "kept", old + "left", fresh + "sending"];
+  p.run('chats.set("a", { id: "a", title: "", messages: { m: { id: "m", role: "user", pictures: [ids[0]] } } })');
+  await p.run('Promise.all(ids.map((id) => db.put("pictures", { id, url: "x" })))');
+  await p.run("sweepPictures()");
+  assert.deepEqual([...await p.run('db.keys("pictures")')], [old + "kept", fresh + "sending"]);
+};
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {
   try { await fn(); console.log("PASS " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n  " + String(e.stack).split("\n").slice(0, 30).join("\n  ")); }

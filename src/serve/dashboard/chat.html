@@ -290,6 +290,7 @@ const db = (() => {
   };
   return {
     all: (name) => run(name, 'readonly', (s) => s.getAll(), (m) => [...m.values()]),
+    keys: (name) => run(name, 'readonly', (s) => s.getAllKeys(), (m) => [...m.keys()]),
     get: (name, id) => run(name, 'readonly', (s) => s.get(id), (m) => m.get(id)),
     put: (name, v) => run(name, 'readwrite', (s) => s.put(v), (m) => { m.set(v.id, v); }),
     del: (name, id) => run(name, 'readwrite', (s) => s.delete(id), (m) => { m.delete(id); }),
@@ -348,7 +349,7 @@ async function removeChat(c) {
   if (chat.id === c.id) openChat(null); else renderList();
   let kept = false;
   toast('Deleted "' + (c.title || 'New chat') + '"', 'Undo', () => { kept = true; chats.set(c.id, c); save(c); openChat(c.id); });
-  // Its pictures go once Undo has.
+  // Its pictures go once Undo has, or with sweepPictures if the page is closed before that.
   setTimeout(() => { if (!kept) for (const m of Object.values(c.messages)) for (const p of m.pictures || []) db.del('pictures', p); }, 9000);
 }
 
@@ -920,6 +921,13 @@ $('new').addEventListener('click', () => openChat(null));
 $('find').addEventListener('input', renderList);
 window.addEventListener('beforeunload', () => { for (const id of running.keys()) save(chats.get(id)); });
 
+// Deletes pictures no chat has, left when the page was closed right after deleting one. One from the
+// last minute may belong to a message another tab is just sending.
+async function sweepPictures() {
+  const kept = new Set([...chats.values()].flatMap((c) => Object.values(c.messages).flatMap((m) => m.pictures || [])));
+  for (const id of await db.keys('pictures')) if (!kept.has(id) && parseInt(id.slice(0, 8), 36) < Date.now() - 60000) await db.del('pictures', id);
+}
+
 async function start() {
   const hash = new URLSearchParams(location.hash.slice(1));
   takeKey(hash);
@@ -933,6 +941,7 @@ async function start() {
       for (const m of Object.values(c.messages)) if (m.role === 'assistant' && !m.end && !m.problem) { if (m.text) m.end = 'stopped'; else m.problem = { text: 'The page was closed before this reply was finished.' }; }
       chats.set(c.id, c);
     }
+    sweepPictures().catch(() => {});   // tried again next time
   } catch (e) { toast('This browser could not open your saved chats.'); }
   openChat(hash.get('c'));
 }
