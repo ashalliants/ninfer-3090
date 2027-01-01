@@ -257,7 +257,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
 /*@include markdown.js*/
 const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort', LORA_STORE = 'ninfer-chat-loras';
 const BEST_STORE = 'ninfer-chat-best';
-const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
+const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, THOUGHT_MS = 2500, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
 
 const IDEAS = [
   ['🎮', 'Write me a tiny game', 'Then play it right here', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
@@ -589,7 +589,9 @@ function drawState(v, m, now) {
     mode = 'think';
     // The thought before the one being written: whole, so it can be read.
     const thought = m.thinking.slice(-600).split(/\n+|(?<=[.?!]) +/).map((x) => x.replace(/^[\s#>*-]+|[*`]/g, '').trim()).filter((x) => x.length > 12).slice(-2)[0];
-    if (thought && !v.think.open) { const peek = el('span', 'peek', thought); peek.setAttribute('aria-hidden', 'true'); out.push(peek); }
+    // A fast model has nine of them a second, so each stays up long enough to read and most are skipped.
+    if (thought && Date.now() - now.peekAt >= THOUGHT_MS) { now.peek = thought; now.peekAt = Date.now(); }
+    if (now.peek && !v.think.open) { const peek = el('span', 'peek', now.peek); peek.setAttribute('aria-hidden', 'true'); out.push(peek); }
   } else if (p && p.total > 2000 && p.processed < p.total) {
     mode = 'read';
     const bar = el('span', 'bar'), fill = el('i');
@@ -684,7 +686,7 @@ async function ask(question) {
   const model = $('model').value, effort = $('effort').value, known = models.find((m) => m.id === model);
   const lora = known && known.loras.length ? $('lora').value : undefined;
   const reply = { role: 'assistant', text: '', thinking: '', model, lora };
-  const now = { abort: new AbortController(), from: Date.now(), reply: null, progress: null, opened: false, speed: 0, thoughtFrom: 0, shown: 0, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: known && known.state && known.state !== 'loaded' };
+  const now = { abort: new AbortController(), from: Date.now(), reply: null, progress: null, opened: false, speed: 0, newSpeed: 0, peek: '', peekAt: 0, thoughtFrom: 0, shown: 0, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: known && known.state && known.state !== 'loaded' };
   const placed = now.reply = addMessage(c, question.id, reply);
   running.set(c.id, now);
   sent = question.id;
@@ -704,6 +706,7 @@ async function ask(question) {
   };
   const keepPace = () => {
     const at = Date.now();
+    now.speed = now.newSpeed;   // twice a second: a figure that changes with every word can't be read
     if (!placed.text || !now.tokens) return;
     if (now.paceAt && now.tokens >= now.paceFrom) now.paces = [...now.paces, Math.round((now.tokens - now.paceFrom) * 1000 / (at - now.paceAt))].slice(-24);
     now.paceAt = at; now.paceFrom = now.tokens;
@@ -732,7 +735,7 @@ async function ask(question) {
       if (thought) { if (!now.thoughtFrom) now.thoughtFrom = Date.now(); placed.thinking += thought; placed.thinkMs = Date.now() - now.thoughtFrom; }
       if (text) placed.text += text;
       if (choice && choice.finish_reason) finish = choice.finish_reason;
-      if (d.timings) { now.speed = d.timings.predicted_per_second; now.tokens = d.timings.predicted_n; placed.stats = { speed: d.timings.predicted_per_second, written: d.timings.predicted_n, read: d.timings.prompt_n, reused: d.timings.cache_n }; }
+      if (d.timings) { now.newSpeed = d.timings.predicted_per_second; now.speed = now.speed || now.newSpeed; now.tokens = d.timings.predicted_n; placed.stats = { speed: d.timings.predicted_per_second, written: d.timings.predicted_n, read: d.timings.prompt_n, reused: d.timings.cache_n }; }
       if (d.usage) placed.used = d.usage.prompt_tokens + d.usage.completion_tokens;
       changed();
     });

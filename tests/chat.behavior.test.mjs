@@ -393,6 +393,26 @@ tests["a LoRA can be picked for each reply, and the pick is kept for each model"
   await p.run("refreshModels()");
   assert.equal(lora.value, "uncensored", "a pick the server no longer has gives way to its default");
 };
+tests["a fast model's thoughts stay up long enough to read, and its speed changes twice a second"] = async () => {
+  const p = await open();
+  p.run("clock = 1e6; Date.now = () => clock; m = { id: 'm', role: 'assistant', text: '', thinking: '' }");
+  p.run("now = { from: clock, thoughtFrom: clock, progress: null, opened: true, speed: 0, peek: '', peekAt: 0, paces: [] }; replyNode(m); v = views.get('m')");
+  const seen = [];
+  for (let i = 0; i < 100; i++) {   // ten a second, for ten seconds
+    p.run("clock += 100; m.thinking += 'This is thought number " + i + ". '; drawState(v, m, now)");
+    const text = p.run("v.words.textContent");
+    if (text && text !== seen.at(-1)) seen.push(text);
+  }
+  assert.equal(seen.length, 4);
+  assert.ok(seen.every((t) => /^This is thought number \d+\.$/.test(t)), "whole thoughts");
+  const timed = (speed) => ({ choices: [{ delta: { content: "word " } }], timings: { predicted_per_second: speed, predicted_n: 5 } });
+  const q = await open(() => ({ text: sse(timed(100), timed(120), timed(140)), hang: true }));
+  q.ctx.setInterval = (fn) => { q.ctx.beat = fn; return 0; };
+  await q.say("hi");
+  assert.equal(q.run("[...running.values()][0].speed"), 100);
+  q.run("beat()");
+  assert.equal(q.run("[...running.values()][0].speed"), 140);
+};
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {
   try { await fn(); console.log("PASS " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n  " + String(e.stack).split("\n").slice(0, 30).join("\n  ")); }
