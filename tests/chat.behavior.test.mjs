@@ -316,6 +316,22 @@ tests["a finished page can be previewed, and only its own frame is heard"] = asy
   assert.equal(p.$("preview").hidden, true);
   assert.equal(p.asked.length, 0);
 };
+tests["a previewed page finds the storage it expects"] = () => {
+  const window = { addEventListener() {} }, ctx = vm.createContext({ window, parent: { postMessage() {} } });
+  vm.runInContext(file("preview.html").match(/<script>\n([^]*?)<\/script>/)[1], ctx);
+  const s = window.localStorage;
+  s.setItem("best", 7); s.level = 2; s.setItem("clear", "x");
+  assert.deepEqual([s.getItem("best"), s.best, s.level, s.length, s.key(1), s.getItem("none"), s.none, s.getItem("toString")], ["7", "7", "2", 3, "level", null, undefined, null]);
+  assert.deepEqual(Object.keys(s), ["best", "level", "clear"]);
+  const seen = []; for (const k in s) seen.push(k);
+  assert.deepEqual(seen, ["best", "level", "clear"]);
+  assert.equal(s.getItem("clear"), "x");   // the method keeps its name, as in a browser
+  s.removeItem("best"); delete s.level;
+  assert.equal("best" in s || "level" in s, false);
+  s.clear();
+  assert.equal(s.length, 0);
+  assert.equal(window.sessionStorage.length, 0);
+};
 tests["pictures of deleted chats do not outlive the next visit"] = async () => {
   const p = await open(), old = (Date.now() - 3600000).toString(36), fresh = Date.now().toString(36);
   p.ctx.ids = [old + "kept", old + "left", fresh + "sending"];
