@@ -528,7 +528,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 - The same key with a different body or path is refused with `422 idempotency_key_reused`. Keys are 1 to 255 printable
   ASCII characters.
 
-Replies are kept **in memory only**, never on disk. `--reply-replay-mib` bounds the finished ones together (64 MiB by
+Replies are kept **in memory only**, never on disk. `--reply-replay-mib` bounds the memory of the finished ones together (64 MiB by
 default, oldest dropped first; `0` turns the feature off and ignores the header). A streamed reply takes a few hundred
 bytes per event, far more than its text. Replies still being written come on top of that limit. A restart forgets them all.
 

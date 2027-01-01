@@ -47,6 +47,7 @@ struct Rig {
         };
         keyed("/stream", [this](const httplib::Request& req, httplib::Response& res) {
             ++runs;
+            res.set_header("Cache-Control", "no-cache"); // as the SSE endpoints do
             res.set_header("X-Run", std::to_string(runs.load()));
             res.set_chunked_content_provider(
                 "text/event-stream",
@@ -175,6 +176,12 @@ void a_dropped_reply_can_be_collected() {
     later.join();
     check(rig.runs == 1 && rig.cancelled == 0, "a dropped connection stopped the reply");
     check(is(rig.collect("other"), 404, "reply_not_found"), "an unknown key found a reply");
+    for (const char* key : {"k", "other"}) {
+        const auto result = rig.collect(key);
+        check(result && result->get_header_value_count("Cache-Control") == 1 &&
+                  result->get_header_value("Cache-Control") == "no-store",
+              "a cache could hand this answer to another key");
+    }
 }
 
 void keys_do_not_mix() {
@@ -220,13 +227,16 @@ void failures_and_old_replies_are_not_kept() {
               "a failed request was not tried again");
     }
     {
-        Rig rig(limits(20));
+        Rig rig(limits(2000)); // one fits: even a tiny reply counts the memory its record takes
         rig.go = true;
-        (void)rig.post("/plain", "1", "aaaaaa"); // 12 bytes each
+        (void)rig.post("/plain", "1", "aaaaaa");
         (void)rig.post("/plain", "2", "bbbbbb");
         check(is(rig.collect("1"), 404, "reply_not_found") &&
                   is(rig.collect("2"), 200, "plain bbbbbb"),
               "the oldest reply was not the one dropped");
+        (void)rig.post("/v1/replies/cancel", "2", "");
+        (void)rig.post("/plain", "3", "c");
+        check(is(rig.collect("3"), 200, "plain c"), "a forgotten reply still took up room");
     }
     {
         Rig rig({.max_bytes = 1 << 20, .keep_finished = 50ms});

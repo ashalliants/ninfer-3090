@@ -931,7 +931,7 @@ $('text').addEventListener('keydown', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.defaultPrevented) return;
-  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if (!$('preview').hidden) closePreview(); else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) running.get(chat.id).abort.abort();
+  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if (!$('preview').hidden) closePreview(); else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) stopReply(running.get(chat.id));
 });
 
 // ---- Preview: runs a page the model wrote. ----------------------------------------------------

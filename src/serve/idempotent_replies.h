@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -35,7 +36,7 @@ public:
                                       const std::string& code, const std::string& message)>;
 
     struct Limits {
-        // Finished replies held together, the oldest dropped first; 0 turns the feature off and the
+        // Finished replies held together, records and headers included, the oldest dropped first; 0 turns the feature off and the
         // header is ignored. Replies still being written are not counted: each is as large as its
         // text, and the server admits a fixed number of requests.
         std::size_t max_bytes = 0;
@@ -85,6 +86,8 @@ private:
     std::condition_variable changed_;
     std::unordered_map<std::string, ReplyPtr> replies_;
     std::unordered_set<ReplyPtr> running_;
+    std::deque<ReplyPtr> finished_; // those in replies_ that have ended, oldest first
+    std::size_t finished_bytes_ = 0;
     std::vector<ReplyPtr> ended_; // their threads are waiting to be joined
     std::thread tidier_;
     bool stopping_ = false;

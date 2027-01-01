@@ -12,6 +12,9 @@ namespace {
 
 constexpr std::size_t kMaxKeyBytes   = 255;
 constexpr std::size_t kMaxPieceBytes = 64U << 10;
+// What a kept reply takes besides its text, key and headers: the record, its map and queue entries
+// and the allocator's rounding.
+constexpr std::size_t kRecordBytes = 1024;
 // How often a connection with nothing to send checks that its client is still there.
 constexpr std::chrono::milliseconds kClientCheckInterval{250};
 
@@ -112,6 +115,13 @@ public:
     [[nodiscard]] std::size_t size() const {
         std::lock_guard lock(mutex_);
         return body_.size();
+    }
+    // The memory a finished reply holds. Constant once it has finished.
+    [[nodiscard]] std::size_t footprint() const {
+        std::lock_guard lock(mutex_);
+        std::size_t bytes = kRecordBytes + 2 * key.size() + body_.size(); // the map has the key too
+        for (const auto& [name, value] : headers_) { bytes += name.size() + value.size(); }
+        return bytes;
     }
     [[nodiscard]] bool succeeded() const {
         std::lock_guard lock(mutex_);
@@ -280,6 +290,8 @@ void IdempotentReplies::answer(const httplib::Request& request, httplib::Respons
 }
 
 void IdempotentReplies::replay(const httplib::Request& request, httplib::Response& response) {
+    // The URL is the same for every key, so no cache on the way may keep an answer, a miss included.
+    response.set_header("Cache-Control", "no-store");
     std::string key;
     if (!read_key(request, response, key)) { return; }
     ReplyPtr reply;
@@ -306,6 +318,10 @@ void IdempotentReplies::cancel(const httplib::Request& request, httplib::Respons
         const auto found = replies_.find(key);
         if (found != replies_.end()) {
             was_running = !found->second->finished_at;
+            if (!was_running) {
+                finished_bytes_ -= found->second->footprint();
+                std::erase(finished_, found->second);
+            }
             found->second->cancel();
             replies_.erase(found);
         }
@@ -397,8 +413,13 @@ void IdempotentReplies::settle(const ReplyPtr& reply, bool complete) {
         std::lock_guard lock(mutex_);
         const auto found = replies_.find(reply->key);
         const bool held  = found != replies_.end() && found->second == reply;
-        if (keep) { reply->finished_at = Clock::now(); }
-        if (held && !keep) { replies_.erase(found); }
+        if (held && keep) {
+            reply->finished_at = Clock::now();
+            finished_.push_back(reply);
+            finished_bytes_ += reply->footprint();
+        } else if (held) {
+            replies_.erase(found);
+        }
         drop_old();
         // Before the thread is offered for joining, and after the reply is forgotten: a client that
         // sees an error and tries again at once gets a new attempt.
@@ -409,27 +430,14 @@ void IdempotentReplies::settle(const ReplyPtr& reply, bool complete) {
     changed_.notify_all();
 }
 
-// Under the store's mutex.
+// Under the store's mutex. `finished_` is in the order the replies ended.
 void IdempotentReplies::drop_old() {
-    const auto now    = Clock::now();
-    std::size_t bytes = 0;
-    std::erase_if(replies_, [&](const auto& entry) {
-        const auto& finished = entry.second->finished_at;
-        if (finished && now - *finished >= limits_.keep_finished) { return true; }
-        if (finished) { bytes += entry.second->size(); }
-        return false;
-    });
-    while (bytes > limits_.max_bytes) {
-        auto oldest = replies_.end();
-        for (auto it = replies_.begin(); it != replies_.end(); ++it) {
-            if (it->second->finished_at &&
-                (oldest == replies_.end() ||
-                 *it->second->finished_at < *oldest->second->finished_at)) {
-                oldest = it;
-            }
-        }
-        bytes -= oldest->second->size();
-        replies_.erase(oldest);
+    const auto expired = Clock::now() - limits_.keep_finished;
+    while (!finished_.empty() && (finished_bytes_ > limits_.max_bytes ||
+                                  *finished_.front()->finished_at <= expired)) {
+        finished_bytes_ -= finished_.front()->footprint();
+        replies_.erase(finished_.front()->key);
+        finished_.pop_front();
     }
 }
 
@@ -446,14 +454,8 @@ void IdempotentReplies::tidy() {
             lock.lock();
             continue;
         }
-        std::optional<Clock::time_point> next;
-        for (const auto& [key, reply] : replies_) {
-            if (reply->finished_at && (!next || *reply->finished_at < *next)) {
-                next = reply->finished_at;
-            }
-        }
-        if (next) {
-            changed_.wait_until(lock, *next + limits_.keep_finished);
+        if (!finished_.empty()) {
+            changed_.wait_until(lock, *finished_.front()->finished_at + limits_.keep_finished);
         } else {
             changed_.wait(lock);
         }
@@ -466,6 +468,8 @@ void IdempotentReplies::stop() {
         stopping_ = true;
         for (const ReplyPtr& reply : running_) { reply->cancel(); }
         replies_.clear();
+        finished_.clear();
+        finished_bytes_ = 0;
     }
     changed_.notify_all();
     if (tidier_.joinable()) { tidier_.join(); }

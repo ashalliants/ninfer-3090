@@ -55,7 +55,7 @@ const plainReply = (text) => sse({ choices: [{ delta: { role: "assistant", conte
 
 const ALPHA = { id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } };
 async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
-  const ids = new Map(), asked = [], keys = [], collected = [], cancelled = [], timers = [], replaced = [];
+  const heard = {}, ids = new Map(), asked = [], keys = [], collected = [], cancelled = [], timers = [], replaced = [];
   const $ = (id) => { if (!ids.has(id)) ids.set(id, new Node("div")); return ids.get(id); };
   const storage = new Map();
   async function fetchMock(url, init) {
@@ -81,14 +81,14 @@ async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
     } }) } };
   }
   const ctx = vm.createContext({
-    document: { title: "", hidden: false, activeElement: null, body: new Node("body"), documentElement: new Node("html"), getElementById: $, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), addEventListener() {} },
+    document: { title: "", hidden: false, activeElement: null, body: new Node("body"), documentElement: new Node("html"), getElementById: $, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), addEventListener: (type, fn) => (heard[type] ||= []).push(fn) },
     window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), innerHeight: 900, location: { hash, pathname: "/chat" }, history: { replaceState: (a, b, url) => replaced.push(url) },
     crypto, localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
     fetch: fetchMock, navigator: {}, URLSearchParams, Intl, TextDecoder, AbortController, console,
     setTimeout: (fn) => timers.push(fn), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
   });
   vm.runInContext(source, ctx, { filename: "chat.html inline script" });
-  const page = { $, asked, keys, collected, cancelled, timers, replaced, run: (code) => vm.runInContext(code, ctx), ctx,
+  const page = { $, heard, asked, keys, collected, cancelled, timers, replaced, run: (code) => vm.runInContext(code, ctx), ctx,
     draw: async () => { await tick(); while (timers.length) timers.shift()(); await tick(); },
     say: async (text) => { $("text").value = text; $("composer").fire("submit"); await tick(60); } };
   await tick();
@@ -461,10 +461,13 @@ tests["a connection that went silent is replaced"] = async () => {
   assert.equal(p.asked.length, 1);
 };
 tests["stopping tells the server, which would otherwise go on writing"] = async () => {
-  const p = await open(() => ({ text: sse(words("half a")), hang: true }));
-  await p.say("q");
-  p.$("composer").fire("submit"); await tick(60);
-  assert.deepEqual(p.cancelled, p.keys);
+  for (const stop of [(p) => p.$("composer").fire("submit"), (p) => p.heard.keydown.forEach((fn) => fn({ key: "Escape", preventDefault() {} })), (p) => label(p.$("list"), "✕")[0].click()]) {
+    const p = await open(() => ({ text: sse(words("half a")), hang: true }));
+    p.$("style-panel").hidden = p.$("preview").hidden = true;
+    await p.say("q");
+    stop(p); await tick(60);
+    assert.deepEqual([p.cancelled, p.run("running.size")], [p.keys, 0]);
+  }
 };
 tests["a reply still being written when the page closed is picked up by the next visit"] = async () => {
   for (const [answer, want] of [[plainReply("half a loaf"), ["half a loaf", "stop", undefined]], [{ status: 404 }, ["half", undefined, "The connection was lost, and the server no longer has this reply."]]]) {
