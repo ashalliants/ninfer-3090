@@ -27,6 +27,8 @@ using Json = nlohmann::json;
 
 constexpr int kSchemaVersion = 1;
 // 'NInH': marks the file as this store's, so another program's database is refused, not written to.
+// How long a write waits for another process that is using the file.
+constexpr int kBusyMs = 5000;
 constexpr std::int64_t kApplicationId = 0x4E496E48;
 
 // The detail totals are kept at, in seconds, and for how long (0: for good).
@@ -145,7 +147,7 @@ public:
             sqlite3_close(db_);
             throw std::runtime_error(message);
         }
-        sqlite3_busy_timeout(db_, 5000);
+        sqlite3_busy_timeout(db_, kBusyMs);
     }
 
     ~Connection() { sqlite3_close(db_); }
@@ -550,10 +552,11 @@ double HistoryStore::claim_energy(int device, double from, double to) {
     std::lock_guard lock(impl_->energy_mutex);
     double& claimed = impl_->energy_claimed[device];
     // A counter that went back was reset (a driver restart): nothing before it compares.
-    if (to < from || to < claimed) {
-        if (to < from) { claimed = to; }
+    if (to < from) {
+        claimed = std::min(claimed, to);
         return 0.0;
     }
+    if (to < claimed) { return 0.0; }
     const double start = std::max(from, claimed);
     claimed            = to;
     return to - start;
@@ -569,13 +572,19 @@ void HistoryStore::flush() {
 
 void HistoryStore::clear() {
     flush();
-    std::lock_guard lock(impl_->writer_mutex);
+    std::scoped_lock lock(impl_->writer_mutex, impl_->reader_mutex);
     Transaction transaction(*impl_->writer);
     impl_->writer->exec("DELETE FROM requests; DELETE FROM totals; DELETE FROM records; "
                         "DELETE FROM models;");
     transaction.commit();
-    impl_->writer->exec("PRAGMA incremental_vacuum");
-    impl_->writer->exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    // Everything is deleted by now. Giving the disk space back can wait for a later write when
+    // another process is reading the file.
+    sqlite3_busy_timeout(impl_->writer->get(), 0);
+    try {
+        impl_->writer->exec("PRAGMA incremental_vacuum");
+        impl_->writer->exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (const std::exception&) {}
+    sqlite3_busy_timeout(impl_->writer->get(), kBusyMs);
 }
 
 std::string HistoryStore::timeline(const HistoryRange& range, int points, const HistoryZone& zone) {
