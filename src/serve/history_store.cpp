@@ -316,6 +316,13 @@ struct HistoryStore::Impl {
     Impl(const std::string& file, std::uint64_t limit, Warn warn_to)
         : path(utf8_path(file)), max_bytes(std::max(limit, kMinimumHistoryMaxBytes)),
           warn(std::move(warn_to)), writer(open(path)), reader(path, SQLITE_OPEN_READWRITE) {
+        // A file kept under a higher limit shrinks now, not at the next request.
+        try {
+            prune();
+            writer->exec("PRAGMA wal_checkpoint(TRUNCATE)");
+        } catch (const std::exception& error) {
+            if (warn) { warn("history: could not tidy " + path + " yet: " + error.what()); }
+        }
         set_limit();
         thread = std::thread([this] { run(); });
     }
@@ -504,7 +511,8 @@ struct HistoryStore::Impl {
             pruned_at = now;
         }
         if (used_bytes(*writer) <= max_bytes / 20 * 19) { return; }
-        for (int pass = 0; pass < 64 && used_bytes(*writer) > max_bytes / 10 * 9; ++pass) {
+        // Every pass deletes something or ends the loop.
+        while (used_bytes(*writer) > max_bytes / 10 * 9) {
             writer->exec("DELETE FROM requests WHERE id <= (SELECT min(id) + "
                          "max(1000, (max(id) - min(id)) / 20) FROM requests)");
             if (writer->changes() != 0) { continue; }
