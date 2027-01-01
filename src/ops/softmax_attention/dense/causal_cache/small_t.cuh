@@ -167,11 +167,18 @@ __device__ __forceinline__ int causal_small_t_active_splits(int window, int laun
     return splits < launch_capacity ? splits : launch_capacity;
 }
 
+// Resident CTAs (four warps each) of the rk4v4 long-window kernel, by its 16-row query tiles: one,
+// two or three. Each tile adds 32 accumulators a lane, and one more CTA than this spilled: it cost
+// 9-22% at four rows of T=3..5, and 2-39% at T=6..8 with one to four rows (one exception: T=8,
+// two rows of 82K, 3% the other way).
+__host__ __device__ constexpr int causal_rk4_ctas_per_sm(int tokens) {
+    return tokens <= 2 ? 4 : tokens <= 5 ? 3 : 2;
+}
+
 // Splits of the rk4v4 long-window kernel (small_t_rk4.cuh). The launch capacity fills the device's
 // waves, and a long window uses all of it. A shorter one uses fewer: each split pays for its own
 // query rotation and a partial to merge. Measured on the 3090 (one row, T=4 and 8): 128 keys a
 // split is best up to about 4K keys, some 32 splits from there to 16K, and 512 keys a split beyond.
-__host__ __device__ constexpr int causal_rk4_ctas_per_sm(int tokens) { return tokens <= 5 ? 4 : 3; }
 __host__ __device__ constexpr int causal_small_t_rk4_active_splits(int window,
                                                                    int launch_capacity) {
     const int shortest = div_up(window, 128);
