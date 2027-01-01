@@ -17,6 +17,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ninfer::serve {
 
@@ -79,6 +81,20 @@ enum class HistorySort : std::uint8_t {
     LongestReply
 };
 
+// A reader's clock: its offset from UTC and, where clocks go forward and back, each change to it.
+struct HistoryZone {
+    struct Change {
+        std::int64_t at_ms;
+        int offset_minutes;
+    };
+
+    HistoryZone(int minutes = 0, std::vector<Change> later = {})
+        : offset_minutes(minutes), changes(std::move(later)) {}
+
+    int offset_minutes;          // before the first change
+    std::vector<Change> changes; // oldest first
+};
+
 class HistoryStore {
 public:
     using Warn = std::function<void(const std::string&)>;
@@ -102,16 +118,17 @@ public:
     // Deletes everything recorded.
     void clear();
 
-    // The reads return JSON objects. `offset_minutes` is the reader's offset from UTC, which days
-    // and hours are counted in.
+    // The reads return JSON objects. Days and hours are counted on the clock of `zone`.
     //
-    // Totals over time in at most `points` equal buckets: {"bucket_s", "columns", "rows"}.
-    [[nodiscard]] std::string timeline(const HistoryRange& range, int points, int offset_minutes);
+    // Totals over time in at most `points` equal buckets: {"bucket_s", "columns", "rows"}. Buckets
+    // of a day or more are whole local days, an hour shorter or longer when the clocks change.
+    [[nodiscard]] std::string timeline(const HistoryRange& range, int points,
+                                       const HistoryZone& zone);
     // {"total", "requests"}: one page of finished requests.
     [[nodiscard]] std::string requests(const HistoryRange& range, HistorySort sort, int limit,
                                        int offset);
     // {"since_ms", "totals", "models", "days", "week", "records", "file"}.
-    [[nodiscard]] std::string summary(int offset_minutes);
+    [[nodiscard]] std::string summary(const HistoryZone& zone);
 
 private:
     struct Impl;

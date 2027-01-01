@@ -179,6 +179,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
             model_options.api_key           = options.api_key;
             model_options.admin_key         = options.admin_key;
             model_options.model_id_override = model.id;
+            model_options.history_path      = options.history_path; // one file, checked below
             // Every model's Engine keeps its own store: a shared one would be scanned, evicted and
             // rewritten by several Engines that do not know of each other.
             if (!model_options.context_store_path.empty()) {
