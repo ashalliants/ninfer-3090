@@ -38,7 +38,7 @@ const char* model_state_name(ModelState state) noexcept {
 void check_model_state_paths(const std::vector<ModelDefinition>& models) {
     struct Entry {
         std::string what;
-        std::string owner; // "" for the shared request log
+        std::string owner; // "" for the files models share: the request log and the history
         std::filesystem::path path;
     };
     const auto normal = [](const std::filesystem::path& path) {
@@ -94,21 +94,28 @@ void check_model_state_paths(const std::vector<ModelDefinition>& models) {
             // a model a log of its own, and that file must not be another model's state either.
             entries.push_back({"the request log", "", normal(model.options.request_log_jsonl)});
         }
+        if (!model.options.history_path.empty()) {
+            // SQLite keeps two files of its own beside it.
+            for (const char* suffix : {"", "-wal", "-shm"}) {
+                entries.push_back({std::string("the history") + suffix, "",
+                                   normal(model.options.history_path + suffix)});
+            }
+        }
     }
     for (std::size_t first = 0; first < entries.size(); ++first) {
         for (std::size_t second = first + 1; second < entries.size(); ++second) {
             const Entry& a = entries[first];
             const Entry& b = entries[second];
-            // Only the shared request log may repeat (owner ""): every other file, the artifact
+            // Only a shared file may repeat (owner ""), as itself: every other file, the artifact
             // included, is one model's own, and a model's state path may not alias its artifact
             // or another of its own state files either.
-            if ((a.owner.empty() && b.owner.empty()) || key(a.path) != key(b.path)) { continue; }
+            if ((a.owner.empty() && a.what == b.what) || key(a.path) != key(b.path)) { continue; }
             const auto who = [](const Entry& e) {
                 return e.what + (e.owner.empty() ? std::string() : " (model '" + e.owner + "')");
             };
             throw std::invalid_argument(who(a) + " and " + who(b) + " are the same file: " +
                                         a.path.string() +
-                                        "; give each model its own (an alias shares one model)");
+                                        "; give each its own (an alias shares one model)");
         }
     }
 }

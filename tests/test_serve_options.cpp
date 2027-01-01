@@ -111,6 +111,19 @@ int config_refuses_api_key() {
         failures += check(std::find(argv->begin(), argv->end(), "sk-admin") == argv->end(),
                           "the admin key was not redacted from the logged arguments");
     }
+    // --history: off by default, its limit only with it.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).history_path.empty(),
+                      "history is on by default");
+    const ServeOptions history =
+        parse({"ninfer-serve", "model.ninfer", "--history", "h.db", "--history-max-mib", "64"});
+    failures += check(history.history_path == "h.db" && history.history_max_bytes == 64ULL << 20,
+                      "--history was not read");
+    failures +=
+        check(!refusal({"ninfer-serve", "model.ninfer", "--history-max-mib", "64"}).empty() &&
+                  !refusal({"ninfer-serve", "model.ninfer", "--history", "h.db",
+                            "--history-max-mib", "1"})
+                       .empty(),
+              "a --history setting that cannot work was accepted");
     failures += check(!refusal({"ninfer-serve", "model.ninfer", "--admin-key", ""}).empty() &&
                           !refusal({"ninfer-serve", "model.ninfer", "--api-key", "same",
                                     "--admin-key", "same"}).empty(),

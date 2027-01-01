@@ -39,11 +39,12 @@ RoutedModelService::RoutedModelService(std::string id, std::unique_ptr<Generatio
                                        std::shared_ptr<spdlog::logger> logger,
                                        std::shared_ptr<RoutedPorts> ports,
                                        std::shared_ptr<OpenAIResponsesStore> responses_store,
-                                       std::shared_ptr<AnthropicReasoningStore> reasoning_store)
+                                       std::shared_ptr<AnthropicReasoningStore> reasoning_store,
+                                       std::shared_ptr<HistoryStore> history)
     : id_(std::move(id)), service_(std::move(service)), ports_(std::move(ports)) {
     server_ = std::make_unique<HttpServer>(routed_model_options(service_->options(), id_),
                                            std::move(logger), std::move(responses_store),
-                                           std::move(reasoning_store));
+                                           std::move(reasoning_store), std::move(history));
     port_                     = server_->bind_any_port();
     if (port_ == 0) { throw std::runtime_error("cannot bind a loopback port for model " + id_); }
     server_->start_serving_during_startup();

@@ -50,7 +50,8 @@ public:
     RoutedModelService(std::string id, std::unique_ptr<GenerationService> service,
                        std::shared_ptr<spdlog::logger> logger, std::shared_ptr<RoutedPorts> ports,
                        std::shared_ptr<OpenAIResponsesStore> responses_store,
-                       std::shared_ptr<AnthropicReasoningStore> reasoning_store);
+                       std::shared_ptr<AnthropicReasoningStore> reasoning_store,
+                       std::shared_ptr<HistoryStore> history = nullptr);
     ~RoutedModelService() override;
 
     RoutedModelService(const RoutedModelService&)            = delete;

@@ -6,8 +6,8 @@
 <title>NInfer dashboard</title>
 <link rel="icon" id="favicon" href="data:,">
 <!--
-  ninfer-serve's local dashboard (GET /dashboard). One file, embedded in the binary at build time:
-  no external fetches, no libraries. It polls /metrics, /v1/load, /slots and /v1/models on its own
+  ninfer-serve's live dashboard (GET /dashboard), embedded in the binary with ui.css and ui.js at
+  build time: no external fetches, no libraries. It polls /metrics, /v1/load, /slots and /v1/models on its own
   origin (once a second in front, every five seconds in the background) and keeps an hour of
   history, saved in the browser's local storage so a reload does not lose it. It can also POST to
   /v1/chat/completions (the test message) and, under a router, /models/load, /models/unload and
@@ -15,70 +15,11 @@
   page's CSP allows its inline script on that basis; tests/test_dashboard_page.cpp checks it).
 -->
 <style>
-:root {
-  color-scheme: light;
-  --bg: #f6f7f8; --surface: #ffffff; --border: #dfe2e6; --raised: #eef0f2;
-  --text: #0d1117; --text-2: #4b535d; --muted: #7b848f;
-  --grid: #e9ebee; --series: #0b8f9c; --series-fill: rgba(11, 143, 156, 0.12);
-  --track: #e6e9ec; --accent: #0b8f9c;
-  --good: #14a44d; --warning: #d98e04; --critical: #d03b3b; --prefill: #7c5cd6;
-  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
-}
-/* Dark follows the system unless the theme button forced light; the button can also force dark. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #0a0c0f; --surface: #11151a; --border: #232a32; --raised: #1a2027;
-    --text: #e8edf2; --text-2: #aab3bd; --muted: #6f7a86;
-    --grid: #1c2229; --series: #2fd0de; --series-fill: rgba(47, 208, 222, 0.14);
-    --track: #232a32; --accent: #2fd0de;
-    --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
-  }
-}
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #0a0c0f; --surface: #11151a; --border: #232a32; --raised: #1a2027;
-  --text: #e8edf2; --text-2: #aab3bd; --muted: #6f7a86;
-  --grid: #1c2229; --series: #2fd0de; --series-fill: rgba(47, 208, 222, 0.14);
-  --track: #232a32; --accent: #2fd0de;
-  --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0; padding: 16px 20px 32px; background: var(--bg); color: var(--text);
-  font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-}
-header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-bottom: 16px; }
-h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -0.01em; display: flex; align-items: center; gap: 10px; }
-h1::before { content: ''; width: 12px; height: 12px; background: var(--accent); clip-path: polygon(0 0, 100% 0, 100% 60%, 60% 100%, 0 100%); }
-/* The model name doubles as the button that opens the models & client setup panel. */
-h1 .model-btn { font: 500 12px var(--mono); color: var(--text-2); padding: 2px 8px; background: transparent; border: 1px solid var(--border); border-radius: 2px; cursor: pointer; }
-h1 .model-btn::after { content: '\25BE'; margin-left: 6px; font-size: 10px; color: var(--muted); }
-h1 .model-btn[aria-expanded="true"]::after { content: '\25B4'; }
-h1 .model-btn:hover { color: var(--text); border-color: var(--accent); }
-h1 .model-btn:empty { display: none; }
-h2 { font-size: 11px; font-weight: 600; margin: 0 0 10px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.08em; }
-.status { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 13px; }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
-.dot.good { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
-.dot.warning { background: var(--warning); }
-.dot.critical { background: var(--critical); }
-.key { margin-left: auto; display: flex; gap: 6px; align-items: center; }
-.key input { width: 220px; }
-input, button {
-  font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border);
-  border-radius: 3px; padding: 4px 9px;
-}
-button { cursor: pointer; white-space: nowrap; }
-button:hover { border-color: var(--muted); }
-button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-@media (max-width: 640px) { .key { margin-left: 0; width: 100%; } .key input { flex: 1; width: auto; min-width: 0; } }
-.key.needed input { border-color: var(--critical); }
+/*@include ui.css*/
 .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; margin-bottom: 12px;
   background: var(--border); border: 1px solid var(--border); border-radius: 3px; overflow: visible; }
 @media (max-width: 640px) { .tiles { grid-template-columns: repeat(2, 1fr); } body { padding: 12px; } }
-.tile, .panel { background: var(--surface); }
-.panel { border: 1px solid var(--border); border-radius: 3px; }
+.tile { background: var(--surface); }
 /* A tile is label / value + unit on one line / min-median-max line: three short rows, not five. */
 .tile { padding: 8px 12px; display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; align-content: flex-start; min-width: 0; }
 .tile .label { flex: 0 0 100%; color: var(--text-2); font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -89,7 +30,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .charts { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1px; margin-bottom: 16px; background: var(--border); border: 1px solid var(--border); border-radius: 3px; }
 @media (max-width: 760px) { .charts { grid-template-columns: 1fr; } }
 .charts .panel { border: 0; border-radius: 0; }
-.panel { padding: 14px; position: relative; }
 .panel canvas { width: 100%; height: 160px; display: block; }
 .tile .stat { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); font-size: 11px; line-height: 1.35; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .tile .stat .when { display: inline; color: var(--muted); font-size: 11px; margin-right: 6px; }
@@ -99,13 +39,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   border: 1px solid var(--border); border-radius: 3px; padding: 2px 6px; font: 12px var(--mono);
   white-space: nowrap; display: none; font-variant-numeric: tabular-nums;
 }
-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
-th { color: var(--text-2); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
-td.num, th.num { text-align: right; }
 .bar { height: 4px; border-radius: 1px; background: var(--track); overflow: hidden; margin-top: 3px; min-width: 80px; }
 .bar div { height: 100%; background: var(--series); }
-.muted { color: var(--muted); }
 .reuse { font-weight: 600; }
 .nw { white-space: nowrap; }
 .sub-line { color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -131,21 +66,6 @@ td.num, th.num { text-align: right; }
   .lanes-table tr.idle td:nth-child(n+3) { display: none; }
   .lanes-table .bar { min-width: 0; }
 }
-.info {
-  display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px;
-  margin-left: 4px; border: 1px solid var(--muted); border-radius: 50%; color: var(--muted);
-  font-size: 10px; font-weight: 600; line-height: 1; cursor: help; position: relative;
-  vertical-align: middle; text-transform: none;
-}
-.info:hover, .info:focus { color: var(--text); border-color: var(--text); outline: none; }
-.info::after {
-  content: attr(data-tip); display: none; position: absolute; z-index: 10; left: 50%; top: 20px;
-  transform: translateX(-50%); width: 220px; padding: 6px 8px; border-radius: 6px;
-  background: var(--surface); color: var(--text); border: 1px solid var(--border);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18); font-size: 12px; font-weight: 400; text-align: left;
-  white-space: normal; line-height: 1.4;
-}
-.info:hover::after, .info:focus::after { display: block; }
 .tile:nth-child(4n) .info::after, th:last-child .info::after { left: auto; right: -8px; transform: none; }
 .reuse.good { color: var(--good); } .reuse.warning { color: var(--warning); } .reuse.critical { color: var(--critical); }
 .queue { margin-top: 10px; color: var(--text-2); }
@@ -157,13 +77,7 @@ td.num, th.num { text-align: right; }
 .attention h2 { margin: 0 0 4px; color: var(--text); }
 .attention ul { margin: 0; padding-left: 18px; }
 .attention li.critical::marker { color: var(--critical); } .attention li.warning::marker { color: var(--warning); }
-.linklike { font: inherit; color: var(--text); background: none; border: 0; padding: 0; text-align: left;
-  text-decoration: underline; text-decoration-color: var(--muted); cursor: pointer; white-space: normal; }
 .toolbar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-bottom: 8px; color: var(--text-2); }
-.seg { display: inline-flex; }
-.seg button { border-radius: 0; }
-.seg button:first-child { border-radius: 3px 0 0 3px; } .seg button:last-child { border-radius: 0 3px 3px 0; margin-left: -1px; }
-button[aria-pressed="true"] { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 .lane-row { cursor: pointer; }
 .lane-row:hover td, .lane-row.selected td { background: var(--track); }
 .lane-row:focus-visible { outline: 2px solid var(--series); outline-offset: -2px; }
@@ -217,8 +131,6 @@ button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-
 .chip.state-loaded, .chip.state-resident { color: var(--good); border-color: currentColor; }
 .chip.state-loading { color: var(--warning); border-color: currentColor; }
 .chip.state-failed { color: var(--critical); border-color: currentColor; }
-.copy { font-size: 12px; padding: 2px 8px; }
-.copy.done { color: var(--good); border-color: var(--good); }
 .field { display: grid; grid-template-columns: 76px minmax(0, 1fr) auto; gap: 8px; align-items: center; margin-bottom: 8px; }
 .field label { color: var(--text-2); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; }
 .field[hidden] { display: none; }
@@ -232,14 +144,6 @@ button.chip { cursor: pointer; } button.chip:hover { color: var(--text); border-
 pre.snippet { margin: 0; padding: 10px 12px; background: var(--raised); border-radius: 2px; white-space: pre-wrap; overflow-wrap: anywhere;
   font: 12px/1.5 var(--mono); max-height: 220px; }
 .hint { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
-select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 4px 8px; }
-
-/* Header tools: theme, density, display mode, alerts. */
-.tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.tools button { font-size: 12px; padding: 3px 8px; }
-.key { margin-left: 0; }
-@media (max-width: 640px) { .tools { margin-left: 0; width: 100%; } }
-
 /* A trend line in the corner of a tile. */
 .spark { flex: 1 1 60px; max-width: 120px; height: 22px; margin-left: auto; align-self: center; }
 @media (max-width: 640px) { .spark { display: none; } }
@@ -265,8 +169,6 @@ details.setup > .charts { border: 0; border-top: 1px solid var(--border); border
 .testbox { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border); }
 .test-row { display: flex; gap: 8px; }
 .test-row input { flex: 1; min-width: 0; }
-button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
-button.primary:disabled { opacity: 0.6; cursor: default; }
 .test-out { margin-top: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .test-out.error { color: var(--critical); }
 .test-out blockquote { margin: 0; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--raised); white-space: pre-wrap; }
@@ -303,6 +205,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 <body>
 <header>
   <h1>NInfer <button type="button" class="model-btn" id="model" aria-controls="setup" aria-expanded="true" title="Show models and client setup"></button></h1>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard" aria-current="page">Live</a><a href="/dashboard/history">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Starting</span></div>
   <div class="tools" role="group" aria-label="Page options">
     <button type="button" id="btn-theme" title="Switch between automatic, light and dark colours (t)">Theme: auto</button>
@@ -440,26 +343,13 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
 
 <script>
 'use strict';
+/*@include ui.js*/
 const HISTORY_S = 3600, FG_MS = 1000, BG_MS = 5000, GAP_MS = 15000;
-const KEY_STORE = 'ninfer-dashboard-key', SETUP_STORE = 'ninfer-dashboard-setup', HIST_STORE = 'ninfer-dashboard-history';
-const BASE_STORE = 'ninfer-dashboard-baseline', THEME_STORE = 'ninfer-dashboard-theme', DENSE_STORE = 'ninfer-dashboard-dense';
+const SETUP_STORE = 'ninfer-dashboard-setup', HIST_STORE = 'ninfer-dashboard-history';
+const BASE_STORE = 'ninfer-dashboard-baseline', DENSE_STORE = 'ninfer-dashboard-dense';
 const ALERT_STORE = 'ninfer-dashboard-alerts', BOX_STORE = 'ninfer-dashboard-box-';
 let windowS = 120;       // how much of the history the charts show: 120, 900 or 3600 seconds
 let frozenAt = null;     // chart time while charts are paused, else null
-const $ = (id) => document.getElementById(id);
-const nf1 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-const nf0 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
-const nf2 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
-
-// localStorage can be off (private windows, locked-down browsers): everything then still works,
-// it is just not remembered.
-const store = {
-  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage disabled or full */ } },
-  del(k) { try { localStorage.removeItem(k); } catch (e) { /* storage disabled */ } },
-};
-
-let apiKey = store.get(KEY_STORE) || '';
 // The setup panel starts open to guide a new server's first client, and closes by itself once the
 // server has served anything. A click on its bar or on the model name is remembered and then wins.
 let setupPref = store.get(SETUP_STORE);   // 'open', 'closed' or null (not chosen yet)
@@ -500,38 +390,6 @@ function parseMetrics(text) {
   return out;
 }
 
-async function call(method, path, asJson, body) {
-  const headers = apiKey ? { Authorization: 'Bearer ' + apiKey } : {};
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  try {
-    const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store', credentials: 'omit' });
-    const text = await res.text();
-    let parsed = text;
-    if (asJson || !res.ok) { try { parsed = JSON.parse(text); } catch (e) { parsed = asJson ? null : text; } }
-    // A router names the model that answered a status request in X-Ninfer-Model (a single server
-    // sends none); each status request is resolved on its own, so two replies can differ.
-    // The id is percent-encoded (a model id may hold any character a file name can, and an HTTP
-    // header cannot), which is unambiguous because an id never contains a literal '%'.
-    let model = res.headers && res.headers.get ? res.headers.get('X-Ninfer-Model') : null;
-    if (model) { try { model = decodeURIComponent(model); } catch (e) { /* keep it as sent */ } }
-    return { status: res.status, body: parsed, model };
-  } catch (e) {
-    return { status: 0, body: null };
-  }
-}
-const get = (path, asJson) => call('GET', path, asJson);
-const post = (path, body) => call('POST', path, true, body);
-
-function setStatus(kind, text) {
-  $('dot').className = 'dot ' + kind;
-  $('status').textContent = text;
-}
-
-function errorText(r) {
-  const msg = r.body && r.body.error && r.body.error.message;
-  return msg ? String(msg) : 'HTTP ' + r.status;
-}
-
 function rate(cur, prev, name, dt) {
   const a = cur.get(name), b = prev.get(name);
   if (a === undefined || b === undefined || !(dt > 0) || a < b) return null;
@@ -539,17 +397,8 @@ function rate(cur, prev, name, dt) {
 }
 
 function show(id, text) { $(id).textContent = text; }
-const orDash = (v, fmt) => (v === null || v === undefined || !isFinite(v) ? '-' : fmt(v));
-const gib = (b) => nf1.format(b / 1073741824) + ' GiB';
 const currentModel = () => (lastLoad && lastLoad.model ? String(lastLoad.model) : '');
 
-function fmtDuration(ms) {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return s + ' s';
-  if (s < 3600) return Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
-  return Math.floor(s / 3600) + ' h ' + Math.floor((s % 3600) / 60) + ' min';
-}
-const fmtAgo = (ms) => (ms >= 120000 ? nf0.format(ms / 60000) + ' min' : nf0.format(ms / 1000) + ' s') + ' ago';
 const rangeName = () => (windowS === 3600 ? '1 hour' : windowS === 900 ? '15 min' : '2 min');
 
 // Tile value colours: only warnings and problems are coloured, so a calm page stays calm.
@@ -831,14 +680,6 @@ function onLoad(load) {
     level('t-kv', levelOf(occ.device_main_kv_tokens / cap.kv_capacity_tokens, 0.75, 0.9));
   }
   lastLoad = load;
-}
-
-function cell(row, text, cls) {
-  const td = document.createElement('td');
-  if (cls) td.className = cls;
-  if (text !== undefined) td.textContent = text;
-  row.appendChild(td);
-  return td;
 }
 
 function bar(td, fraction) {
@@ -1323,15 +1164,6 @@ function pinBaseline() {
 }
 
 // Briefly show a message on a button, then put its own text back.
-function flashButton(button, text, ok) {
-  const before = button.dataset.label || button.textContent;
-  button.dataset.label = before;
-  button.textContent = text;
-  button.classList.toggle('done', !!ok);
-  clearTimeout(button.flash);
-  button.flash = setTimeout(() => { button.textContent = button.dataset.label; button.classList.remove('done'); }, 1400);
-}
-
 // ---- Copy status and download history ------------------------------------------------------
 function statusText() {
   const line = (name, field, fmt, activeOnly) => {
@@ -1432,19 +1264,6 @@ async function toggleAlerts() {
 }
 
 // ---- Page options: theme, density, display mode, folding -----------------------------------
-const THEMES = ['auto', 'light', 'dark'];
-let theme = THEMES.includes(store.get(THEME_STORE)) ? store.get(THEME_STORE) : 'auto';
-function applyTheme() {
-  if (theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
-  $('btn-theme').textContent = 'Theme: ' + theme;
-}
-function cycleTheme() {
-  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
-  store.set(THEME_STORE, theme);
-  applyTheme();
-  drawAll();
-}
-
 let dense = store.get(DENSE_STORE) === 'on';
 function applyDensity() {
   document.body.classList.toggle('compact', dense);
@@ -1534,20 +1353,6 @@ async function modelAction(id, action, extra) {
   const r = await post(ACTION_PATHS[action], Object.assign({ model: id }, extra || {}));
   if (r.status >= 200 && r.status < 300) setNote(''); else setNote(r.status === 0 ? 'Could not reach the server.' : errorText(r), true);
   refreshModels();
-}
-
-async function copyText(text, button, doneText) {
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) { /* not a secure context: fall back */ }
-  if (!ok) {
-    const ta = document.createElement('textarea');
-    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
-    document.body.appendChild(ta); ta.select();
-    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-    ta.remove();
-  }
-  if (button) flashButton(button, ok ? (doneText || 'Copied') : 'Copy failed', ok);
-  return ok;
 }
 
 function chip(text, cls) {
@@ -2072,18 +1877,8 @@ for (const chart of charts) {
 }
 
 // ---- Wiring --------------------------------------------------------------------------------
-function useKey() {
-  apiKey = $('key').value.trim();
-  $('key').value = '';
-  if (apiKey) store.set(KEY_STORE, apiKey); else store.del(KEY_STORE);
-  $('key').placeholder = apiKey ? 'Key saved in this browser' : 'API key (if the server has one)';
-  renderConnect();
-  tick();
-}
-$('use-key').addEventListener('click', useKey);
-$('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') useKey(); });
-$('forget-key').addEventListener('click', () => { $('key').value = ''; useKey(); });
-if (apiKey) $('key').placeholder = 'Key saved in this browser';
+function onKeyChange() { renderConnect(); tick(); }
+function onThemeChange() { drawAll(); }
 
 function setRange(seconds) {
   windowS = seconds;
@@ -2111,7 +1906,6 @@ $('copy-status').addEventListener('click', copyStatus);
 $('download-csv').addEventListener('click', downloadHistory);
 
 $('d-close').addEventListener('click', closeDrawer);
-$('btn-theme').addEventListener('click', cycleTheme);
 $('btn-density').addEventListener('click', toggleDense);
 $('btn-display').addEventListener('click', () => setDisplay(!display));
 $('exit-display').addEventListener('click', () => setDisplay(false));
@@ -2176,14 +1970,7 @@ document.addEventListener('keydown', (e) => {
 // The address keeps the chart range and the open lane, so a reload or a shared link looks the same.
 {
   const q = new URLSearchParams(location.hash.slice(1));
-  // The launch scripts print a link ending in #key=...: the part after # stays in the browser and
-  // is never sent to the server. Save the key in this browser, then drop it from the address bar
-  // (writeHash below rebuilds the address without it).
-  if (q.get('key')) {
-    apiKey = q.get('key');
-    store.set(KEY_STORE, apiKey);
-    $('key').placeholder = 'Key saved in this browser';
-  }
+  takeKey(q);   // writeHash below drops it from the address bar
   // Read both values before setRange, whose writeHash would otherwise drop the lane.
   const lane = Number(q.get('lane'));
   if (q.has('lane') && Number.isInteger(lane) && lane >= 0) selectedLane = lane;
@@ -2197,7 +1984,6 @@ try {
   if (b && typeof b.at === 'number' && b.vals && typeof b.vals === 'object') baseline = b;
 } catch (e) { baseline = null; }
 renderBaselineButton();
-applyTheme();
 applyDensity();
 renderAlertsButton();
 loadHistory();

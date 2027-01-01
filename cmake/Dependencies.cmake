@@ -74,4 +74,5 @@ if(NINFER_BUILD_PRODUCT_SUPPORT)
   target_include_directories(ninfer::httplib INTERFACE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   add_subdirectory(third_party/spdlog)
+  add_subdirectory(third_party/sqlite EXCLUDE_FROM_ALL)
 endif()

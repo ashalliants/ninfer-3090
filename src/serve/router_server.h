@@ -15,6 +15,7 @@
 // Bytes are relayed as they arrive, so streamed responses stream, and a client that disconnects
 // closes the upstream connection, which cancels the generation.
 
+#include "serve/history_store.h"
 #include "serve/http_security.h"
 #include "serve/model_registry.h"
 #include "serve/routed_model.h"
@@ -108,7 +109,8 @@ private:
 class RouterServer {
 public:
     RouterServer(ServeOptions options, ModelRegistry& registry, std::shared_ptr<RoutedPorts> ports,
-                 std::shared_ptr<spdlog::logger> logger);
+                 std::shared_ptr<spdlog::logger> logger,
+                 std::shared_ptr<HistoryStore> history = nullptr);
     ~RouterServer();
 
     RouterServer(const RouterServer&)            = delete;
@@ -152,6 +154,7 @@ private:
     ModelRegistry& registry_;
     std::shared_ptr<RoutedPorts> ports_;
     std::shared_ptr<spdlog::logger> logger_;
+    std::shared_ptr<HistoryStore> history_;
     ResponseOwners response_owners_;
     httplib::Server server_;
 };

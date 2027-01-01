@@ -3,6 +3,7 @@
 #include "product/logging/startup_log.h"
 #include "product/version/version.h"
 #include "serve/generation_service.h"
+#include "serve/history_http.h"
 #include "serve/http_security.h"
 #include "serve/http_server.h"
 #include "serve/model_catalog.h"
@@ -178,6 +179,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
             model_options.api_key           = options.api_key;
             model_options.admin_key         = options.admin_key;
             model_options.model_id_override = model.id;
+            model_options.history_path      = options.history_path; // one file, checked below
             // Every model's Engine keeps its own store: a shared one would be scanned, evicted and
             // rewritten by several Engines that do not know of each other.
             if (!model_options.context_store_path.empty()) {
@@ -199,6 +201,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
         // Files and stores the models would share by accident are refused before any Engine starts.
         ninfer::serve::check_model_state_paths(definitions);
         const auto ports = std::make_shared<ninfer::serve::RoutedPorts>();
+        const auto history = ninfer::serve::open_history(options, logger);
         // Stored Responses outlive an unload: the store holds no Engine state, so a reloaded model
         // still answers previous_response_id and response lookups.
         // Hidden Anthropic reasoning is kept the same way, so a replay after an unload still hits.
@@ -227,7 +230,8 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
                 try {
                     return std::make_unique<ninfer::serve::RoutedModelService>(
                         definition.id, make_service(definition.options), logger, ports,
-                        response_stores.at(definition.id), reasoning_stores.at(definition.id));
+                        response_stores.at(definition.id), reasoning_stores.at(definition.id),
+                        history);
                 } catch (const std::exception& exception) {
                     logger->error("model '{}' failed to load: {}", definition.id,
                                   exception.what());
@@ -241,7 +245,7 @@ int run_router(const char* argv0, const ninfer::serve::ServeOptions& options,
                 logger->info("{} '{}'{}{}", event.failed_load ? "released failed load of" : "unloaded",
                              event.model, details.empty() ? "" : " | ", details);
             });
-        ninfer::serve::RouterServer router(options, registry, ports, logger);
+        ninfer::serve::RouterServer router(options, registry, ports, logger, history);
         if (!router.bind()) {
             operational_log.bind_failure(options.host, options.port);
             return 1;
@@ -347,7 +351,10 @@ int main(int argc, char** argv) {
     }
 
     try {
-        ninfer::serve::HttpServer server(options, logger);
+        ninfer::serve::check_model_state_paths(
+            {ninfer::serve::ModelDefinition{.id = "the served model", .options = options}});
+        ninfer::serve::HttpServer server(options, logger, nullptr, nullptr,
+                                         ninfer::serve::open_history(options, logger));
         if (!server.bind()) {
             operational_log.bind_failure(options.host, options.port);
             return 1;

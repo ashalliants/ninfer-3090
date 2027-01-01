@@ -31,6 +31,8 @@ public:
     // Where render() reads the GPU gauges. configure() installs NVML for options.device; a test
     // replaces it. Unset, or fields it leaves unknown, drop those series rather than report zero.
     void set_gpu_sampler(std::function<GpuSample()> sampler);
+    // One reading now; every field unknown without a sampler.
+    [[nodiscard]] GpuSample gpu_sample() const;
     void first_token(const GenerationFirstTokenObservation& observation);
     void done(const GenerationOutcome& outcome);
     void rejected();
