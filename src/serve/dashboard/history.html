@@ -78,6 +78,8 @@ h2.big { font-size: 15px; text-transform: none; letter-spacing: -0.01em; color: 
 .cal .lbl { font-size: 10px; color: var(--text-2); line-height: 12px; white-space: nowrap; }
 .sq { width: 12px; height: 12px; border-radius: 2px; background: var(--heat-0); border: 0; padding: 0; display: block; }
 button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
+.grow { animation: grow 0.4s cubic-bezier(0.2, 0.9, 0.3, 1) backwards; transform-box: fill-box; transform-origin: bottom; } @keyframes grow { from { transform: scaleY(0); } }
+.draw { stroke-dasharray: 1; animation: draw 0.8s ease-out; } @keyframes draw { from { stroke-dashoffset: 1; } }
 .week { display: grid; grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 3px; }
 .week .sq { width: auto; height: 18px; }
 .week .lbl { font-size: 11px; color: var(--text-2); line-height: 18px; }
@@ -481,7 +483,7 @@ function axisText(t, i, rows, bucket) {
   return (bucket < 60e3 ? clockS : clock)(t);
 }
 
-let hover = -1;
+let hover = -1, drawnFor = '';
 function renderChart() {
   const svg = $('chart'), f = FIGURES[figure], rows = view.rows, n = rows.length, bucket = view.bucket;
   const W = svg.clientWidth, H = svg.clientHeight;
@@ -491,6 +493,9 @@ function renderChart() {
     const k = el('span'), box = el('i'); box.style.background = 'var(' + color + ')'; k.append(box, name); return k;
   }));
   if (!W || !n) return;
+  // The chart builds itself when it shows something else, not each time it is brought up to date.
+  const showing = [figure, rangeId, model, view.p.from === undefined || !zooms.length ? '' : view.p.from].join(), fresh = showing !== drawnFor;
+  drawnFor = showing;
   const value = (r) => (f.rate ? f.rate(r) : f.parts.reduce((a, p) => a + (r[p[1]] || 0), 0));
   const peak = Math.max(0, ...rows.map((r) => value(r) || 0)), top = niceTop(peak);
   const left = 46, right = 6, head = 10, foot = 22, pw = W - left - right, ph = H - head - foot;
@@ -511,7 +516,8 @@ function renderChart() {
   if (f.parts) {
     const w = Math.min(24, Math.max(1, band - 2));
     rows.forEach((r, i) => {
-      const g = mark('g', {}, 'col');
+      const g = mark('g', {}, fresh ? 'col grow' : 'col');
+      if (fresh) g.style.animationDelay = Math.round(260 * i / n) + 'ms';
       let base = 0;
       const live = f.parts.filter((p) => r[p[1]] > 0);
       live.forEach((p, k) => {
@@ -527,7 +533,7 @@ function renderChart() {
   } else {
     let d = '';
     rows.forEach((r, i) => { const v = value(r); if (v !== null) d += (i && value(rows[i - 1]) !== null ? 'L' : 'M') + mid(i) + ' ' + y(v); });
-    const line = mark('path', { d: d || 'M0 0', fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+    const line = mark('path', { d: d || 'M0 0', fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', ...(fresh ? { pathLength: 1 } : {}) }, fresh ? 'draw' : '');
     line.style.stroke = 'var(' + f.color + ')'; out.push(line);
     // A dot where a reading stands alone, and a ring of them when there are few enough to read.
     rows.forEach((r, i) => {

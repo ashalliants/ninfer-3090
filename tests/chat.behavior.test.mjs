@@ -52,7 +52,7 @@ const plainReply = (text) => sse({ choices: [{ delta: { role: "assistant", conte
 
 const ALPHA = { id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } };
 async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
-  const ids = new Map(), asked = [], timers = [];
+  const ids = new Map(), asked = [], timers = [], replaced = [];
   const $ = (id) => { if (!ids.has(id)) ids.set(id, new Node("div")); return ids.get(id); };
   const storage = new Map();
   async function fetchMock(url, init) {
@@ -76,13 +76,13 @@ async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
   }
   const ctx = vm.createContext({
     document: { title: "", hidden: false, activeElement: null, body: new Node("body"), documentElement: new Node("html"), getElementById: $, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), addEventListener() {} },
-    window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), innerHeight: 900, location: { hash, pathname: "/chat" }, history: { replaceState() {} },
+    window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), innerHeight: 900, location: { hash, pathname: "/chat" }, history: { replaceState: (a, b, url) => replaced.push(url) },
     localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
     fetch: fetchMock, navigator: {}, URLSearchParams, Intl, TextDecoder, AbortController, console,
     setTimeout: (fn) => timers.push(fn), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
   });
   vm.runInContext(source, ctx, { filename: "chat.html inline script" });
-  const page = { $, asked, run: (code) => vm.runInContext(code, ctx), ctx,
+  const page = { $, asked, timers, replaced, run: (code) => vm.runInContext(code, ctx), ctx,
     draw: async () => { await tick(); while (timers.length) timers.shift()(); await tick(); },
     say: async (text) => { $("text").value = text; $("composer").fire("submit"); await tick(60); } };
   await tick();
@@ -271,6 +271,27 @@ tests["a list may start at any number after a blank line, but only at 1 inside a
   assert.equal(types("intro\n\n3. item").length, 2);
   assert.equal(types("The year was\n1984. A cold day.").length, 1);
   assert.equal(types("intro\n1. item").length, 2);
+};
+tests["the key leaves the address bar before anything is waited for, and the chat stays in it"] = async () => {
+  const p = await open(undefined, "#key=abc&c=one");
+  assert.equal(p.replaced[0], "/chat#c=one");
+};
+tests["words are let out evenly, and all at once when movement is off"] = async () => {
+  for (const still of [false, true]) {
+    const long = "word ".repeat(200).trim(), p = await open(() => ({ text: sse(words(long)), hang: true }));
+    if (still) p.run("setMotion(false)");
+    await p.say("go"); p.timers.shift()();
+    const shown = p.run("[...running.values()][0].shown"), body = () => byClass(p.$("column"), "prose").at(-1).textContent;
+    assert.ok(still ? shown === long.length : shown > 0 && shown < long.length, `still ${still}: ${shown}`);
+    assert.equal(body(), long.slice(0, shown).trimEnd());
+    await p.draw(); assert.equal(body(), long, "and they all come out");
+    p.run("submit()"); await tick(40); assert.equal(body(), long);
+  }
+};
+tests["a faster reply than any before says so, the first one does not"] = async () => {
+  const at = (speed) => sse(words("ok"), { choices: [{ delta: {}, finish_reason: "stop" }] }, { choices: [], timings: { predicted_per_second: speed, predicted_n: 300 } }, "[DONE]");
+  const speeds = [80, 90, 85], p = await open((_, n) => at(speeds[n - 1]));
+  for (const want of [0, 1, 1]) { await p.say("go"); assert.equal(byClass(p.$("column"), "best").length, want); }
 };
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {

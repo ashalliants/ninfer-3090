@@ -854,6 +854,10 @@ installing anything.
 another browser or device does not see them. Clearing the browser's site data deletes them; **Style > Save this chat
 as a file** writes one as Markdown. The server still sees each request, as from any client.
 
+While a reply is on its way, a small chip shows whether the model is waiting, reading, thinking or writing, with its
+latest thought or its speed beside it. New words are let out evenly, about a third of a second behind the server. All of this
+stops with **Pause animation** on the live page, or with the system's own "reduce motion" setting.
+
 The page is an ordinary client of `/v1/chat/completions` and needs the same API key as the
 [dashboard](#dashboard). What a model writes is shown as text and never run as markup, and pictures a reply links to
 are not fetched.

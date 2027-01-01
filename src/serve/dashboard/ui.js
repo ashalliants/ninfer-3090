@@ -147,6 +147,17 @@ function showKey(wanted) {
   $('keybox').classList.toggle('needed', wanted);
 }
 
+// ---- Movement. ---------------------------------------------------------------------------------
+// One switch for every page, on the live one; the system's own setting wins.
+const MOTION_STORE = 'ninfer-dashboard-motion';
+const calm = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+const moving = () => store.get(MOTION_STORE) !== 'off' && !calm();
+function setMotion(on) {
+  store.set(MOTION_STORE, on ? 'on' : 'off');
+  document.documentElement.classList.toggle('still', !on);
+}
+if (store.get(MOTION_STORE) === 'off') document.documentElement.classList.add('still');
+
 // The launch scripts print a link ending in #key=...: the part after # stays in the browser and is
 // never sent to the server. Saves that key in this browser; the page then drops it from the address.
 function takeKey(params) {

@@ -80,7 +80,7 @@ button:hover { border-color: var(--muted); }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 640px) { .key { margin-left: 0; width: 100%; } .key input { flex: 1; width: auto; min-width: 0; } }
 .key.needed input { border-color: var(--critical); }
-.key:not(.needed) input, .key:not(.needed) #use-key { display: none; }
+.key:not(.needed) input, .key:not(.needed) #use-key { display: none; } .key:not(.needed) { width: auto; }
 .panel { padding: 14px; position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
@@ -115,7 +115,7 @@ select { font: inherit; color: var(--text); background: var(--surface); border: 
 .tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tools button, .tools select { font-size: 12px; padding: 3px 8px; }
 .key { margin-left: 0; }
-@media (max-width: 640px) { .tools { margin-left: 0; width: 100%; } }
+@media (max-width: 640px) { .tools { margin-left: 0; width: auto; } }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }
 button.primary:disabled { opacity: 0.6; cursor: default; }
 /* The pages, in the header. */
@@ -129,4 +129,8 @@ body.display .pages { display: none; }
   padding: 10px 14px; background: var(--text); color: var(--bg); border-radius: 6px; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3); animation: toast 0.2s ease-out; }
 .toast button { background: none; border: 0; padding: 0; color: inherit; font-weight: 700; text-decoration: underline; }
 @keyframes toast { from { opacity: 0; transform: translate(-50%, 12px); } }
-@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
+/* Going from one page to another fades instead of flashing. */
+@view-transition { navigation: auto; }
+/* "Pause animations" on the live page holds on every page, and so does the system's own setting. */
+.still *, .still *::before, .still *::after { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } *, *::before, *::after { animation: none !important; transition: none !important; } }

@@ -8,7 +8,7 @@
 //   stageUpdate(reading)  once per poll: {slots, total, power, temp, decode, model, now}, or null when
 //                         the server did not answer
 //   stageColours()        after a theme change
-const MOTION_STORE = 'ninfer-dashboard-motion', BEST_STORE = 'ninfer-dashboard-best';
+const BEST_STORE = 'ninfer-dashboard-best';
 const READ_PER_DOT = 50, CROSSING_S = 2.4, FRAME_MS = 32, MAX_DOTS = 1600, CARD_W = 232, CARD_H = 96;
 const QUIPS = ['That tickles.', 'It is a graphics card. It is doing its best.', 'Please do not pet the silicon.', 'It dreams in matrices.', 'Two fans, both of them yours.',
   'Still cheaper than a second one.', 'It would like you to know it also runs games.', 'It has read more today than most of us this year.'];
@@ -16,7 +16,6 @@ const stage = {
   lanes: [], dots: [], sparks: [], spin: 0, turn: 0, temp: 0, online: true, moving: store.get(MOTION_STORE) !== 'off',
   shown: null, total: null, totalAt: 0, perMs: 0, model: null, frame: 0, last: 0, wroteAt: 0, quip: '', quipUntil: 0, col: null, hover: null,
 };
-const calm = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 function stageUpdate(r) {
   const before = new Map(stage.lanes.map((l) => [l.id, l]));
@@ -246,5 +245,5 @@ function renderMotion() {
   $('stage-motion').textContent = stage.moving ? 'Pause animation' : 'Play animation';
   $('stage-motion').hidden = calm();
 }
-$('stage-motion').addEventListener('click', () => { stage.moving = !stage.moving; store.set(MOTION_STORE, stage.moving ? 'on' : 'off'); stage.dots = []; renderMotion(); stageCaption(); stageWake(); });
+$('stage-motion').addEventListener('click', () => { stage.moving = !stage.moving; setMotion(stage.moving); stage.dots = []; renderMotion(); stageCaption(); stageWake(); });
 renderMotion();
