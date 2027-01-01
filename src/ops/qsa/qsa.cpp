@@ -254,7 +254,7 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     require(contiguous(counts, DType::I32) && counts.numel() == tokens,
             "counts must be contiguous I32 [T]");
     require(qsa_kv_storage_registered(cache.storage) && cache.head_dim == kQsaHeadDim && cache.num_kv_heads == hkv,
-            "cache must be a registered D256 format (INT8; on sm_86 and later also rk8v4 or rk4v4) with the call's Hkv");
+            "cache must be a registered D256 format (INT8; on sm_80 and later also rk8v4 or rk4v4) with the call's Hkv");
     const PagedKVStorageLayout stored = paged_kv_storage_layout(cache.storage, kQsaHeadDim);
     const auto plane = [hkv](const Tensor& t, DType dtype, std::int32_t leading) {
         return contiguous(t, dtype) && t.ne[0] == leading && t.ne[1] == kPagedKVPageSize && t.ne[2] == hkv &&

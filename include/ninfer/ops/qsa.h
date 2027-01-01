@@ -189,7 +189,7 @@ void qsa_select_blocks(const Tensor& index_q, const Tensor& positions, const Ten
     std::int32_t max_tokens, DeviceExecutionView execution);
 
 /**
- * Whether this build's QSA attention reads a cache of this format: Int8Group64 everywhere, and on sm_86
+ * Whether this build's QSA attention reads a cache of this format: Int8Group64 everywhere, and on sm_80
  * and later RotatedInt8KeyInt4ValueGroup64 (rk8v4) and RotatedLloyd4KeyInt4Value (rk4v4) too.
  */
 [[nodiscard]] bool qsa_attention_reads(KvCacheStorage storage) noexcept;

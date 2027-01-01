@@ -211,6 +211,9 @@ int main(int argc, char** argv) {
                 cold = value == "cold";
             } else if (flag == "--kv-dtype") {
                 storage = parse_kv_format(value);
+                if (!ops::qsa_attention_reads(storage)) {
+                    throw std::invalid_argument("--kv-dtype " + value + ": the QSA attention does not read this format on this build");
+                }
             } else if (flag == "--envelope") {
                 envelope = std::stoi(value);
             } else if (flag == "--warmup") {
