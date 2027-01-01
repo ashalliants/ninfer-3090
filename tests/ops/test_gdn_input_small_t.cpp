@@ -1,4 +1,4 @@
-// The Q4/Q5 GDN input projection's small-T MMA schedule against an fp64 oracle, at T=1..32 on the
+// The Q4/Q5 GDN input projection's small-T MMA schedule against an fp64 oracle, at T=1..65 on the
 // registered 27B shape: query/key [4096,5120] Q4 into qkv rows [0, 4096), value/z [12288,5120] Q5
 // into qkv rows [4096, 10240) (value) and z (rows [6144, 12288) of the Q5 weight). Every output
 // element is checked, starting from a sentinel so an unwritten one fails; tolerance is one bf16
@@ -30,7 +30,7 @@ constexpr std::int32_t kValueRows = 6144;
 constexpr std::int32_t kValueZ    = 12288;
 constexpr std::int32_t kQkvRows   = kQkRows + kValueRows;
 constexpr std::int32_t kZRows     = 6144;
-constexpr std::int32_t kMaxTokens = 32;
+constexpr std::int32_t kMaxTokens = 65; // two small-T passes and a column
 
 int report(const char* what, std::int32_t tokens, const oracle::Miss& miss) {
     if (miss.count == 0) return 0;
@@ -85,14 +85,16 @@ int main() {
         std::vector<std::uint16_t> qkv(static_cast<std::size_t>(kQkvRows) * kMaxTokens);
         std::vector<std::uint16_t> z(static_cast<std::size_t>(kZRows) * kMaxTokens);
         for (const std::int32_t tokens :
-             {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32}) {
+             {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32, 33, 64, 65}) {
             Tensor x(device_x.data(), DType::BF16, {kHidden, tokens});
             Tensor oq(out_qkv.data(), DType::BF16, {kQkvRows, tokens});
             Tensor oz(out_z.data(), DType::BF16, {kZRows, tokens});
             out_qkv.fill(0xff); // a NaN sentinel, so an element the kernel never wrote fails
             out_z.fill(0xff);
             ninfer::ops::detail::q4_q5_gdn_input_execute_schedule(
-                Q4Q5GdnInputScheduleId::SmallTMma, x, qk_weight, vz_weight, oq, oz, nullptr);
+                tokens <= 32 ? Q4Q5GdnInputScheduleId::SmallTMma
+                             : Q4Q5GdnInputScheduleId::SmallTMmaPasses,
+                x, qk_weight, vz_weight, oq, oz, nullptr);
             ninfer::test::cuda_check(cudaDeviceSynchronize(), "GDN input small-T MMA");
             out_qkv.copy_to_host(qkv.data(), static_cast<std::size_t>(kQkvRows) * tokens * 2);
             out_z.copy_to_host(z.data(), static_cast<std::size_t>(kZRows) * tokens * 2);
@@ -108,7 +110,7 @@ int main() {
                 oracle::score(z, kZRows, kZRows, tokens, vz_oracle, kValueZ, kValueRows));
         }
         std::cout << (failures == 0 ? "OK" : "FAIL")
-                  << " GDN input small-T MMA matches the fp64 oracle at T=1..32\n";
+                  << " GDN input small-T MMA matches the fp64 oracle at T=1..65\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "GDN input small-T MMA test failed: " << error.what() << '\n';

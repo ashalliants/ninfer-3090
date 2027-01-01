@@ -3,6 +3,7 @@
 
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_kernels.h"
 #include "ops/attn_input_proj/q4_q5/q4_q5_attn_input_routes.h"
+#include "ops/common/token_slices.h"
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -35,6 +36,8 @@ const char* q4_q5_attn_input_schedule_name(Q4Q5AttnInputScheduleId schedule) noe
         return "attn_input_proj.q4_q5.pair.r32.c64.s4";
     case Q4Q5AttnInputScheduleId::SmallTMma:
         return "attn_input_proj.q4_q5.small_t.mma";
+    case Q4Q5AttnInputScheduleId::SmallTMmaPasses:
+        return "attn_input_proj.q4_q5.small_t.mma.passes";
     }
     return "attn_input_proj.q4_q5.unknown";
 }
@@ -99,6 +102,17 @@ void q4_q5_attn_input_execute_plan(const Q4Q5AttnInputPlan& plan, const Tensor& 
     case Q4Q5AttnInputScheduleId::SmallTMma:
         q4_q5_attn_input_small_t_mma_launch(x, query_key_weight, gate_value_weight, q, gate, k, v,
                                             stream);
+        return;
+    case Q4Q5AttnInputScheduleId::SmallTMmaPasses:
+        for_each_small_t_pass(x.ne[1], [&](std::int32_t offset, std::int32_t count) {
+            Tensor q_pass    = q.slice(1, offset, count);
+            Tensor gate_pass = gate.slice(1, offset, count);
+            Tensor k_pass    = k.slice(1, offset, count);
+            Tensor v_pass    = v.slice(1, offset, count);
+            q4_q5_attn_input_small_t_mma_launch(x.slice(1, offset, count), query_key_weight,
+                                                gate_value_weight, q_pass, gate_pass, k_pass,
+                                                v_pass, stream);
+        });
         return;
     }
     throw std::logic_error("Q4/Q5 attention input: unknown schedule");

@@ -151,6 +151,7 @@ void q4_q5_gdn_input_grouped_mma_launch(const Tensor& x, const Weight& qk_weight
         return;
     case Q4Q5GdnInputScheduleId::IndependentDirectFixed:
     case Q4Q5GdnInputScheduleId::SmallTMma:
+    case Q4Q5GdnInputScheduleId::SmallTMmaPasses:
         break;
     }
     throw std::logic_error("Q4/Q5 GDN input: grouped MMA schedule is unknown");

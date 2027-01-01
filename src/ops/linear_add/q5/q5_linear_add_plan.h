@@ -20,6 +20,7 @@ enum class Q5LinearAddScheduleId {
     MmaResidualR64C32S4,
     MmaResidualR64C128,
     SmallTMmaResidual,
+    SmallTMmaResidualPasses, // SmallTMmaResidual over consecutive 32-column pieces
     MmaResidualR64C128Tail,
     // Upstream's sliced-K and narrow MMA tiles. Not routed on sm_86 (the tables in
     // q5_linear_add_plan.cpp); upstream's R64T128 and its narrow-tail composite are the

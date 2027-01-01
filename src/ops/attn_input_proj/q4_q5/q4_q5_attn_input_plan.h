@@ -21,6 +21,7 @@ enum class Q4Q5AttnInputScheduleId {
     MixedR64C128S2,
     PairR32C64S4,
     SmallTMma,
+    SmallTMmaPasses, // SmallTMma over consecutive 32-column pieces
 };
 
 struct Q4Q5AttnInputProblem {

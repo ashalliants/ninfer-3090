@@ -27,4 +27,17 @@ void for_each_token_slice(std::int32_t tokens, std::int32_t columns_per_block, L
     }
 }
 
+// The small-T MMA kernels hold at most this many columns in one pass over the weights.
+inline constexpr std::int32_t kSmallTMaxColumns = 32;
+
+// A call a few small-T tiles wide, as one small-T pass per tile. Each pass streams the weights again,
+// but so much faster than the wide MMA tiles do that two or three passes still win.
+template <class Launch>
+void for_each_small_t_pass(std::int32_t tokens, Launch&& launch) {
+    if (tokens <= 0) { throw std::invalid_argument("small-T passes require a positive width"); }
+    for (std::int32_t offset = 0; offset < tokens; offset += kSmallTMaxColumns) {
+        launch(offset, std::min(kSmallTMaxColumns, tokens - offset));
+    }
+}
+
 } // namespace ninfer::ops::detail

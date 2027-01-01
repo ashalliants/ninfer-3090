@@ -74,10 +74,18 @@ using Q4Q5AttnInputRoute = ColumnRoute<Q4Q5AttnInputScheduleId>;
 //   r32/c32    209.9 209..211 197.6 197..199 201.7 200..203 201.7 201..203 191.5 189..193
 //
 // so it takes all of 1..32 and the r32/c32 tile serves nothing.
+//
+// Two and three of those passes then beat one pass of the wide tiles, although each streams the
+// weights again. Same bench, RTX 3090 under Windows, 2027-01-01, median of 15 (us):
+//
+//   T               33     48     64     65     80     96     97    127
+//   passes         185    206    250    310    337    378    442    505
+//   mixed_c64      262    265    273    482    485    494    496    502
+//   mixed_c128     408    413    421    429    431    430    440    439
 inline constexpr std::array<Q4Q5AttnInputRoute, 5> kQ4Q5AttnInputAmpereRoutes{{
     {1, 32, Q4Q5AttnInputScheduleId::SmallTMma},
-    {33, 64, Q4Q5AttnInputScheduleId::MixedR32C64S3},
-    {65, 127, Q4Q5AttnInputScheduleId::MixedR64C128S2},
+    {33, 96, Q4Q5AttnInputScheduleId::SmallTMmaPasses},
+    {97, 127, Q4Q5AttnInputScheduleId::MixedR64C128S2},
     {128, 192, Q4Q5AttnInputScheduleId::MixedR32C64S3},
     {193, kAnyColumns, Q4Q5AttnInputScheduleId::MixedR64C128S2},
 }};

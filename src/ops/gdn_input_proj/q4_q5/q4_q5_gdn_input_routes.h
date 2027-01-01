@@ -171,10 +171,18 @@ using Q4Q5GdnInputRoute = ColumnRoute<Q4Q5GdnInputScheduleId>;
 //   T              9     16     17     24     32
 //   small_t     96.3  100.4  137.2  147.5  153.6
 //   grouped    240.6  240.6  265.2  268.3  263.2     (c16 to 16, c32 above)
+//
+// Two to four of those passes then beat one pass of the wide tiles, although each streams the
+// weights again. Same bench, RTX 3090 under Windows, 2027-01-01, median of 15 (us):
+//
+//   T               33     48     64     65     80     96     97    112    120    127
+//   passes         222    249    305    377    415    459    531    555    610    616
+//   grouped_c64    338    340    353    613    630    629    635    641    650    645
+//   grouped_c128   546    550    562    570    583    573    585    595    583    597
 inline constexpr std::array<Q4Q5GdnInputRoute, 3> kQ4Q5GdnInputAmpereRoutes{{
     {1, 32, Q4Q5GdnInputScheduleId::SmallTMma},
-    {33, 64, Q4Q5GdnInputScheduleId::GroupedMixedMmaR64C64},
-    {65, kAnyColumns, Q4Q5GdnInputScheduleId::GroupedMixedMmaR64C128},
+    {33, 112, Q4Q5GdnInputScheduleId::SmallTMmaPasses},
+    {113, kAnyColumns, Q4Q5GdnInputScheduleId::GroupedMixedMmaR64C128},
 }};
 
 // sm_70: Volta emulates mma.sync (ops/common/volta_compat.cuh), so SmallTMma's flat ~80 us above

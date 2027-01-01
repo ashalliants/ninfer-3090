@@ -6,6 +6,7 @@
 #include "ninfer/ops/silu_mul.h"
 #include "core/layout.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_kernels.h"
+#include "ops/common/token_slices.h"
 
 #include <algorithm>
 #include <array>
@@ -116,6 +117,18 @@ constexpr std::array<RouteSpec, 5> kRoutes{{
     {{49, kAnyCols}, Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C128},
 }};
 
+// Past one small-T tile, two to four small-T passes beat one pass of the wide tiles, although each
+// streams the weights again. Same bench, RTX 3090, 2027-01-01, cold, median of 15 (us):
+//
+//   T             33     40     48     64     65     80     96     97    112    127    128
+//   passes       340    345    365    421    535    539    630    740    752    823    835
+//   best other   465    427    447    529    769    752    818    867    912    927    866
+//
+// sm_70 emulates mma.sync and keeps the table.
+constexpr bool small_t_passes_win(std::int32_t cols) noexcept {
+    return !kVoltaBuild && cols > kSmallTMaxColumns && cols <= 128;
+}
+
 constexpr bool catalog_is_closed() noexcept {
     std::int64_t expected = 1;
     for (const RouteSpec& route : kRoutes) {
@@ -158,6 +171,8 @@ const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) no
         return "linear_swiglu.q4.gemv.paired_rows";
     case Q4LinearSwiGluScheduleId::SmallTTiled:
         return "linear_swiglu.q4.mma.small_t.tiled";
+    case Q4LinearSwiGluScheduleId::SmallTTiledPasses:
+        return "linear_swiglu.q4.mma.small_t.tiled.passes";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
         return "linear_swiglu.q4.mma.split_half_pair.r32.c40";
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48:
@@ -186,6 +201,9 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
             "q4 linear_swiglu: exact problem or column count is not admitted");
     }
 
+    if (small_t_passes_win(problem.cols)) {
+        return {Q4LinearSwiGluScheduleId::SmallTTiledPasses, 0};
+    }
     for (const RouteSpec& route : kRoutes) {
         if (!route.cols.contains(problem.cols)) { continue; }
         Q4LinearSwiGluPlan plan{
@@ -195,6 +213,7 @@ Q4LinearSwiGluPlan q4_linear_swiglu_resolve_plan(const Q4LinearSwiGluProblem& pr
         switch (route.schedule) {
         case Q4LinearSwiGluScheduleId::GemvPair:
         case Q4LinearSwiGluScheduleId::SmallTTiled:
+        case Q4LinearSwiGluScheduleId::SmallTTiledPasses:
         case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
         case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C48:
             return plan;
@@ -260,6 +279,17 @@ void q4_linear_swiglu_execute_schedule(Q4LinearSwiGluScheduleId schedule, const 
         return;
     case Q4LinearSwiGluScheduleId::SmallTTiled:
         q4_linear_swiglu_small_t_tiled_launch(x, w, out, stream);
+        return;
+    case Q4LinearSwiGluScheduleId::SmallTTiledPasses:
+        for_each_small_t_pass(problem.cols, [&](std::int32_t offset, std::int32_t count) {
+            const Tensor x_pass = x.slice(1, offset, count);
+            Tensor out_pass     = out.slice(1, offset, count);
+            if (count == 1) { // the tiled kernel starts at two columns
+                q4_linear_swiglu_gemv_pair_launch(x_pass, w, out_pass, stream);
+            } else {
+                q4_linear_swiglu_small_t_tiled_launch(x_pass, w, out_pass, stream);
+            }
+        });
         return;
     case Q4LinearSwiGluScheduleId::MmaSplitHalfPairR32C40:
         q4_linear_swiglu_mma_split_half_pair_r32_c40_launch(x, w, out, stream);

@@ -13,6 +13,7 @@ namespace ninfer::ops::detail {
 enum class Q4LinearSwiGluScheduleId {
     GemvPair,
     SmallTTiled,
+    SmallTTiledPasses, // SmallTTiled over consecutive 32-column pieces
     MmaSplitHalfPairR32C40,
     MmaSplitHalfPairR32C48,
     Materialized,
