@@ -855,7 +855,8 @@ the chart to zoom into it. **Download requests** saves the listed period as CSV,
 
 `GET /v1/history` returns the totals, by day, hour of the week and model; `/v1/history/timeline?from=&to=&points=`
 the totals over time; `/v1/history/requests?from=&to=&sort=&limit=&offset=` the requests. Times are Unix milliseconds;
-`tz` is the reader's offset from UTC in minutes and `model` picks one model. They need the API key like every endpoint,
+`tz` is the reader's offset from UTC in minutes, followed where clocks change by each change as
+`,<Unix milliseconds>:<minutes>`, oldest first (`tz=60,1774746000000:120`), and `model` picks one model. They need the API key like every endpoint,
 and `POST /v1/history/clear` needs the admin key if there is one.
 
 ### Context store

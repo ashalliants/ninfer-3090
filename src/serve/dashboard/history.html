@@ -200,7 +200,37 @@ const RANGES = [
   { id: '30d', name: '30 days', bucket: DAY }, { id: '1y', name: '1 year', bucket: 7 * DAY }, { id: 'all', name: 'All', bucket: 0 },
 ];
 const BUCKETS = [10e3, 30e3, 60e3, 300e3, 600e3, 1800e3, HOUR, 2 * HOUR, 4 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 7 * DAY, 30 * DAY];
-const offsetMin = -new Date().getTimezoneOffset(), OFFSET = offsetMin * 60000;
+
+// ---- The reader's clock ---------------------------------------------------------------------
+// Days are counted since 1 January 1970 on the reader's own clock, which may go forward and back.
+const offsetAt = (ms) => -new Date(ms).getTimezoneOffset() * 60000;
+const dayNo = (ms) => Math.floor((ms + offsetAt(ms)) / DAY);
+const dayMs = (day) => new Date(1970, 0, 1 + day).getTime();
+// The column `ms` is in. Short ones are laid out from the offset at `from`, as the server does.
+const floorLocal = (ms, step, from = ms) => {
+  if (step >= DAY) return dayMs(Math.floor(dayNo(ms) / (step / DAY)) * (step / DAY));
+  const o = offsetAt(from);
+  return Math.floor((ms + o) / step) * step - o;
+};
+const nextLocal = (ms, step) => (step >= DAY ? dayMs(dayNo(ms) + step / DAY) : ms + step);
+// For the server: the offset when this feature was new, then each change as ,when:minutes.
+function zone() {
+  const now = Date.now(), changes = [];
+  let at = Date.UTC(2026, 0, 1), o = offsetAt(at);
+  const first = o;
+  while (at < now) {
+    const next = Math.min(now, at + 7 * DAY);
+    if (offsetAt(next) !== o) {
+      let low = at, high = next;
+      while (high - low > 1000) { const mid = Math.floor((low + high) / 2000) * 1000; if (offsetAt(mid) === o) low = mid; else high = mid; }
+      o = offsetAt(high);
+      changes.push(high + ':' + o / 60000);
+    }
+    at = next;
+  }
+  return [first / 60000, ...changes.slice(-100)].join(',');
+}
+
 const big = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
 const count = (v) => (Math.abs(v) < 10000 ? nf0.format(v) : big.format(v));
 const pct = (part, whole) => (whole > 0 ? nf0.format(100 * part / whole) + '%' : '-');
@@ -240,7 +270,6 @@ function sumUp(rows) {
   for (const r of rows) for (const k in total) total[k] += r[k] || 0;
   return total;
 }
-const floorLocal = (t, step) => Math.floor((t + OFFSET) / step) * step - OFFSET;
 
 // The period on show: {from, to, bucket}. Periods start on a bucket edge, so the first column is whole.
 function period(now) {
@@ -253,12 +282,12 @@ function period(now) {
     return { from: floorLocal(since, bucket), to: now, bucket };
   }
   const span = { '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '1y': 364 * DAY }[rangeId];
-  return { from: floorLocal(now - span, r.bucket) + r.bucket, to: now, bucket: r.bucket };
+  return { from: nextLocal(floorLocal(now - span, r.bucket), r.bucket), to: now, bucket: r.bucket };
 }
 const scope = (p) => 'from=' + p.from + '&to=' + p.to + (model ? '&model=' + encodeURIComponent(model) : '');
 async function timeline(p) {
   const points = Math.max(1, Math.ceil((p.to - p.from) / p.bucket));
-  const r = await get('/v1/history/timeline?' + scope(p) + '&points=' + points + '&tz=' + offsetMin, true);
+  const r = await get('/v1/history/timeline?' + scope(p) + '&points=' + points + '&tz=' + zone(), true);
   if (r.status !== 200) throw r;
   return { bucket: r.body.bucket_s * 1000, rows: table(r.body) };
 }
@@ -275,7 +304,7 @@ async function refresh(quiet) {
   const mine = ++seq;
   if (!quiet) $('page').classList.add('loading');
   try {
-    const s = await get('/v1/history?tz=' + offsetMin, true);
+    const s = await get('/v1/history?tz=' + zone(), true);
     if (s.status !== 200) throw s;
     if (mine !== seq) return;
     summary = s.body;
@@ -304,8 +333,8 @@ async function refresh(quiet) {
 
 // One row per bucket, the quiet ones included.
 function fill(t, p) {
-  const at = new Map(t.rows.map((r) => [r.at * 1000, r])), out = [];
-  for (let b = floorLocal(p.from, t.bucket); b < p.to && out.length < 2000; b += t.bucket) out.push({ ...(at.get(b) || {}), t: b });
+  const at = new Map(t.rows.map((r) => [r.at, r])), out = [];
+  for (let b = floorLocal(p.from, t.bucket); b < p.to && out.length < 2000; b = nextLocal(b, t.bucket)) out.push({ ...(at.get(b) || {}), t: b });
   return out;
 }
 
@@ -392,7 +421,7 @@ function renderHero() {
   $('h-goal').textContent = big.format(goal) + ' tokens';
   $('h-left').textContent = big.format(goal - written) + ' to go';
   $('h-bar').style.width = Math.max(1, 100 * written / goal) + '%';
-  const days = table(summary.days), today = Math.floor((Date.now() + OFFSET) / DAY);
+  const days = table(summary.days), today = dayNo(Date.now());
   const week = days.filter((d) => d.day > today - 7).reduce((a, d) => a + d.output, 0);
   const left = week > 0 ? (goal - written) / (week / Math.min(7, Math.max(1, (Date.now() - summary.since_ms) / DAY))) : Infinity;
   $('h-pace').textContent = left < 1 ? 'You could get there today.' : left < 730 ? 'At this week\u2019s pace, about ' + count(Math.ceil(left)) + (Math.ceil(left) === 1 ? ' day.' : ' days.') : '';
@@ -549,7 +578,7 @@ const id0 = (f) => 'No ' + ({ speed: 'replies', reading: 'prompts read', energy:
 function zoomTo(i) {
   if (i < 0 || i >= view.rows.length || view.bucket <= 60e3) return;
   const t = view.rows[i].t;
-  setZoom(t, t + view.bucket);
+  setZoom(t, nextLocal(t, view.bucket));
 }
 function setZoom(from, to) { zooms.push({ from, to }); untip(); writeHash(); refresh(); }
 
@@ -631,10 +660,9 @@ function toggleDetail(row, r) {
 function streaks(days) {
   let best = 0, run = 0, last = null;
   for (const d of days) { run = last !== null && d.day === last + 1 ? run + 1 : 1; last = d.day; best = Math.max(best, run); }
-  const today = Math.floor((Date.now() + OFFSET) / DAY);
+  const today = dayNo(Date.now());
   return { best, now: last !== null && last >= today - 1 ? run : 0 };
 }
-const dayMs = (day) => day * DAY - OFFSET;
 
 function renderRecords() {
   const days = table(summary.days).filter((d) => d.requests > 0 || d.output > 0), r = summary.records, out = [];
@@ -667,8 +695,8 @@ function scaleKey(box) {
 }
 function renderCalendar() {
   const box = $('cal'), days = new Map(table(summary.days).map((d) => [d.day, d]));
-  const today = Math.floor((Date.now() + OFFSET) / DAY), weekday = (d) => (((d + 3) % 7) + 7) % 7;   // 0 is Monday
-  const first = Math.floor((summary.since_ms + OFFSET) / DAY), weeks = Math.min(53, Math.max(20, Math.ceil((today - first + weekday(first) + 1) / 7)));
+  const today = dayNo(Date.now()), weekday = (d) => (((d + 3) % 7) + 7) % 7;   // 0 is Monday
+  const first = dayNo(summary.since_ms), weeks = Math.min(53, Math.max(20, Math.ceil((today - first + weekday(first) + 1) / 7)));
   const start = today - weekday(today) - 7 * (weeks - 1), shade = shades([...days.values()].map((d) => d.output));
   box.style.gridTemplateColumns = '26px repeat(' + weeks + ', 12px)';
   const out = [], put = (node, row, col) => { node.style.gridRow = row; node.style.gridColumn = col; out.push(node); };

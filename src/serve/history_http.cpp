@@ -44,8 +44,34 @@ HistoryRange range_of(const httplib::Request& request) {
     return range;
 }
 
-int offset_minutes(const httplib::Request& request) {
-    return static_cast<int>(whole_number(request, "tz", 0, -14 * 60, 14 * 60));
+// tz=60 or, with the moments the clocks changed, tz=60,1774746000000:120,1792890000000:60
+HistoryZone zone_of(const httplib::Request& request) {
+    constexpr std::size_t kMostChanges = 100;
+    HistoryZone zone;
+    if (!request.has_param("tz")) { return zone; }
+    const std::string text = request.get_param_value("tz");
+    const char* at         = text.data();
+    const char* const end  = at + text.size();
+    const auto read        = [&](auto& value, std::int64_t low, std::int64_t high) {
+        const auto [next, error] = std::from_chars(at, end, value);
+        at                       = next;
+        return error == std::errc() && value >= low && value <= high;
+    };
+    bool good = read(zone.offset_minutes, -14 * 60, 14 * 60);
+    while (good && at != end) {
+        HistoryZone::Change change{};
+        good = *at++ == ',' && read(change.at_ms, 0, kLatestMs) && at != end && *at++ == ':' &&
+               read(change.offset_minutes, -14 * 60, 14 * 60) &&
+               (zone.changes.empty() || change.at_ms > zone.changes.back().at_ms) &&
+               zone.changes.size() < kMostChanges;
+        zone.changes.push_back(change);
+    }
+    if (!good) {
+        throw std::invalid_argument(
+            "tz must be minutes from UTC (-840 to 840), then at most 100 changes as "
+            ",<Unix milliseconds>:<minutes>, oldest first");
+    }
+    return zone;
 }
 
 HistorySort sort_of(const httplib::Request& request) {
@@ -98,7 +124,7 @@ void register_history_routes(httplib::Server& server, std::shared_ptr<HistorySto
         };
     };
     server.Get("/v1/history", route([](HistoryStore& history, const httplib::Request& request) {
-                   return history.summary(offset_minutes(request));
+                   return history.summary(zone_of(request));
                }));
     server.Get(
         "/v1/history/timeline", route([](HistoryStore& history, const httplib::Request& request) {
@@ -109,7 +135,7 @@ void register_history_routes(httplib::Server& server, std::shared_ptr<HistorySto
                 throw std::invalid_argument(
                     "from and to (Unix milliseconds) are required, and to must be later");
             }
-            return history.timeline(range, points, offset_minutes(request));
+            return history.timeline(range, points, zone_of(request));
         }));
     server.Get("/v1/history/requests",
                route([](HistoryStore& history, const httplib::Request& request) {

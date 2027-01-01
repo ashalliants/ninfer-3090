@@ -162,6 +162,37 @@ void timeline(const TempDir& dir) {
           "timeline: days follow the reader's clock");
 }
 
+void clock_changes(const TempDir& dir) {
+    HistoryStore store(dir.file("clocks.db"), kDefaultHistoryMaxBytes, no_warning);
+    // An hour ahead of UTC until 01:00 UTC on a day some weeks ago, two hours from then on.
+    constexpr std::int64_t kHour = 3'600'000;
+    const std::int64_t midnight  = (now_ms() / kDay - 20) * kDay;
+    const HistoryZone zone(60, {{midnight + kHour, 120}});
+    store.add(sample(midnight - 90 * 60'000, "alpha", 1)); // 23:30, the day before
+    store.add(sample(midnight - 30 * 60'000, "alpha", 2)); // 00:30, the day itself
+    store.add(sample(midnight + 21 * kHour, "alpha", 4));  // 23:00, still that day
+    store.add(sample(midnight + 22 * kHour, "alpha", 8));  // 00:00, the day after
+    store.flush();
+    const Json days = Json::parse(store.summary(zone))["days"];
+    check(days["rows"].size() == 3 && column(days, 1, "output") == 6,
+          "clocks: the day they change is 23 hours");
+    const Json line =
+        Json::parse(store.timeline({midnight - kHour, midnight + 2 * kDay, ""}, 3, zone));
+    check(line["bucket_s"] == 86400 && line["rows"].size() == 2 &&
+              line["rows"][0][0] == midnight - kHour && column(line, 0, "output") == 6 &&
+              line["rows"][1][0] == midnight + 22 * kHour && column(line, 1, "output") == 8,
+          "clocks: columns are local days and say when they start: " + line.dump());
+    // Back an hour instead: 01:30 comes twice, and hours stay apart.
+    const HistoryZone back(120, {{midnight, 60}});
+    store.clear();
+    store.add(sample(midnight - 30 * 60'000, "alpha", 1));
+    store.add(sample(midnight + 30 * 60'000, "alpha", 2));
+    store.flush();
+    check(Json::parse(store.timeline({midnight - kHour, midnight + kHour, ""}, 2, back))["rows"]
+                  .size() == 2,
+          "clocks: an hour shown twice is two columns");
+}
+
 void requests(const TempDir& dir) {
     HistoryStore store(dir.file("requests.db"), kDefaultHistoryMaxBytes, no_warning);
     const std::int64_t now = now_ms();
@@ -266,6 +297,7 @@ int main() {
     try {
         totals(dir);
         timeline(dir);
+        clock_changes(dir);
         requests(dir);
         limit(dir);
         files(dir);

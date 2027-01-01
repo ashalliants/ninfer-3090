@@ -100,12 +100,14 @@ void routes(const TempDir& dir) {
     check(rig.send("/v1/history?tz=60").second["totals"]["requests"] == 3, "routes: summary");
     const Json page = rig.send("/v1/history/requests?limit=2&sort=slowest&model=alpha").second;
     check(page["total"] == 3 && page["requests"].size() == 2, "routes: a page of requests");
+    check(rig.send("/v1/history?tz=60,1774746000000:120").first == 200, "routes: a clock change");
     check(rig.send("/v1/history/timeline?from=1699999000000&to=1700001000000")
                   .second["rows"]
                   .size() == 1,
           "routes: timeline");
     for (const char* bad :
-         {"/v1/history?tz=x", "/v1/history?tz=99999", "/v1/history/requests?limit=0",
+         {"/v1/history?tz=x", "/v1/history?tz=99999", "/v1/history?tz=60,", "/v1/history?tz=60,5",
+          "/v1/history?tz=60,5:900", "/v1/history?tz=60,5:0,5:60", "/v1/history/requests?limit=0",
           "/v1/history/requests?sort=best", "/v1/history/requests?offset=-1",
           "/v1/history/timeline", "/v1/history/timeline?from=5&to=5",
           "/v1/history/timeline?from=1&to=99999999999999999999"}) {

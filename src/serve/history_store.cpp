@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -264,6 +265,38 @@ std::int64_t now_ms() {
 std::int64_t floor_to(std::int64_t value, std::int64_t step) {
     const std::int64_t rest = value % step;
     return value - (rest < 0 ? rest + step : rest);
+}
+
+// The offset in seconds at a moment in seconds.
+std::int64_t shift_at(const HistoryZone& zone, std::int64_t at) {
+    int minutes = zone.offset_minutes;
+    for (const HistoryZone::Change& change : zone.changes) {
+        if (at >= change.at_ms / 1000) { minutes = change.offset_minutes; }
+    }
+    return std::int64_t{minutes} * 60;
+}
+
+// The same for the column `at`, as SQL.
+std::string local_at(const HistoryZone& zone) {
+    std::string out = std::to_string(zone.offset_minutes * 60);
+    for (const HistoryZone::Change& change : zone.changes) {
+        out = "iif(at>=" + std::to_string(change.at_ms / 1000) + "," +
+              std::to_string(change.offset_minutes * 60) + "," + out + ")";
+    }
+    return "(at+" + out + ")";
+}
+
+// The first moment at which the reader's clock shows `local` or later.
+std::int64_t moment_of(const HistoryZone& zone, std::int64_t local) {
+    std::int64_t since = std::numeric_limits<std::int64_t>::min();
+    int minutes        = zone.offset_minutes;
+    for (const HistoryZone::Change& change : zone.changes) {
+        const std::int64_t moment = std::max(since, local - std::int64_t{minutes} * 60);
+        if (moment < change.at_ms / 1000) { return moment; }
+        since   = change.at_ms / 1000;
+        minutes = change.offset_minutes;
+    }
+    return std::max(since, local - std::int64_t{minutes} * 60);
 }
 
 std::string dump(const Json& value) {
@@ -545,10 +578,9 @@ void HistoryStore::clear() {
     impl_->writer->exec("PRAGMA wal_checkpoint(TRUNCATE)");
 }
 
-std::string HistoryStore::timeline(const HistoryRange& range, int points, int offset_minutes) {
+std::string HistoryStore::timeline(const HistoryRange& range, int points, const HistoryZone& zone) {
     const std::int64_t from  = range.from_ms / 1000;
     const std::int64_t to    = std::max(range.to_ms / 1000, from + 1);
-    const std::int64_t shift = std::int64_t{offset_minutes} * 60;
     const std::int64_t want =
         (to - from + std::max(points, 1) - 1) / std::max(points, 1); // seconds a bucket must cover
     // The coarsest detail still fine enough for the bucket, among those reaching back to the start
@@ -568,15 +600,26 @@ std::string HistoryStore::timeline(const HistoryRange& range, int points, int of
         }
     }
 
+    // Days follow the clock through its changes. Shorter buckets keep one length and the offset the
+    // range starts with: a clock put back shows an hour twice, and the two are not added together.
+    const HistoryZone counted =
+        bucket >= 86400 ? zone : HistoryZone(static_cast<int>(shift_at(zone, from) / 60));
+    const std::int64_t first = moment_of(counted, floor_to(from + shift_at(counted, from), bucket));
+
     std::lock_guard lock(impl_->reader_mutex);
-    const std::string sql = "SELECT (at + ?1) / ?2 * ?2 - ?1 AS bucket, " + column_sums() +
-                            " FROM totals WHERE span=?3 AND at>=?4 AND at<?5"
-                            " AND (?6='' OR model=(SELECT id FROM models WHERE name=?6)) GROUP BY "
+    const std::string sql = "SELECT " + local_at(counted) + " / ?1 * ?1 AS bucket, " +
+                            column_sums() +
+                            " FROM totals WHERE span=?2 AND at>=?3 AND at<?4"
+                            " AND (?5='' OR model=(SELECT id FROM models WHERE name=?5)) GROUP BY "
                             "bucket ORDER BY bucket";
     Statement read(impl_->reader.get(), sql.c_str());
-    read.bind(shift, bucket, detail->span, floor_to(from + shift, bucket) - shift, to, range.model);
+    read.bind(bucket, detail->span, first, to, range.model);
     Json rows = Json::array();
-    while (read.step()) { rows.push_back(read.row()); }
+    while (read.step()) {
+        Json row = read.row();
+        row[0]   = moment_of(counted, row[0].get<std::int64_t>()) * 1000;
+        rows.push_back(std::move(row));
+    }
     return dump({{"bucket_s", bucket}, {"columns", column_names("at")}, {"rows", std::move(rows)}});
 }
 
@@ -615,8 +658,7 @@ std::string HistoryStore::requests(const HistoryRange& range, HistorySort sort, 
     return dump({{"total", count.integer(0)}, {"requests", std::move(list)}});
 }
 
-std::string HistoryStore::summary(int offset_minutes) {
-    const std::int64_t shift = std::int64_t{offset_minutes} * 60;
+std::string HistoryStore::summary(const HistoryZone& zone) {
     std::lock_guard lock(impl_->reader_mutex);
     Connection& db = impl_->reader;
     Json out;
@@ -634,7 +676,7 @@ std::string HistoryStore::summary(int offset_minutes) {
         while (read.step()) { rows.push_back(read.row()); }
         return Json{{"columns", column_names(key)}, {"rows", std::move(rows)}};
     };
-    const std::string local = "(at + " + std::to_string(shift) + ")";
+    const std::string local = local_at(zone);
     // Days since 1970 and hours since Monday 00:00 (1 January 1970 was a Thursday), both local.
     out["days"] = grouped("day", local + " / 86400", "k");
     out["week"] = grouped("hour", "(" + local + " / 3600 + 72) % 168", "k");

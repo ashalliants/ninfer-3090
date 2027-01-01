@@ -37,14 +37,14 @@ function makeElement(tag) {
 }
 const text = (n) => (typeof n === "string" ? n : (n.textContent || "") + n.children.map(text).join(" "));
 
-const NOW = Date.parse("2026-07-15T13:20:00Z"), DAY = 86400000;
+const SUMMER = Date.parse("2026-07-15T13:20:00Z"), DAY = 86400000;
 const COLUMNS = ["seconds", "requests", "failed", "prompt", "cached", "prefill", "prefill_s", "output", "decode", "decode_s", "drafted",
   "accepted", "rounds", "row_rounds", "energy", "energy_s", "temperature", "memory"];
 const figures = (output) => COLUMNS.map((c) => (c === "output" || c === "decode" ? output : c === "requests" || c === "decode_s" ? 1 : 0));
 const localDay = (ms) => Math.floor((ms + 2 * 3600000) / DAY);
 
 // A page on a server whose history began `sinceDays` ago. `answers` overrides a path's reply.
-async function open(sinceDays, answers = {}, hash = "") {
+async function open(sinceDays, answers = {}, hash = "", NOW = SUMMER) {
   const ids = new Map(), asked = [], timers = [];
   const $ = (id) => { if (!ids.has(id)) ids.set(id, makeElement("div")); return ids.get(id); };
   $("sort").value = "newest";
@@ -66,7 +66,7 @@ async function open(sinceDays, answers = {}, hash = "") {
     if (!made && path === "/v1/history/timeline") {
       const want = (q.get("to") - q.get("from")) / 1000 / q.get("points");
       const bucket = [10, 30, 60, 300, 600, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 604800, 2592000].find((b) => b >= want);
-      body = { bucket_s: bucket, columns: ["at", ...COLUMNS], rows: [[Number(q.get("from")) / 1000, ...figures(100)]] };
+      body = { bucket_s: bucket, columns: ["at", ...COLUMNS], rows: [[Number(q.get("from")), ...figures(100)]] };
     }
     if (!made && path === "/v1/history/requests") body = { total: 0, requests: [] };
     return { ok: status === 200, status, headers: { get: () => null }, text: async () => JSON.stringify(body) };
@@ -110,8 +110,20 @@ const tests = {
       await pick(p, id); await p.settle();
       const view = p.run("({ n: view.rows.length, from: view.p.from, bucket: view.bucket })");
       assert.ok(view.n > 10 && view.n <= most, `${id}: ${view.n} columns`);
-      if (view.bucket === DAY) assert.equal((view.from + 2 * 3600000) % DAY, 0, id + " starts at local midnight");
+      if (id === "30d") assert.equal((view.from + 2 * 3600000) % DAY, 0, id + " starts at local midnight");
     }
+  },
+  async "days keep to the clock across its changes"() {
+    const spring = Date.parse("2026-03-29T01:00:00Z"), autumn = Date.parse("2026-10-25T01:00:00Z");
+    const p = await open(40, {}, "#range=30d", Date.parse("2026-11-05T12:00:00Z"));
+    assert.equal(p.params("/v1/history").at(-1).get("tz"), `60,${spring}:120,${autumn}:60`);
+    const starts = p.run("view.rows.map((r) => [new Date(r.t).getHours(), new Date(r.t).getDate()].join())");
+    assert.ok(starts.every((s) => s.startsWith("0,")) && new Set(starts).size === starts.length && starts.length === 30, starts.join(" "));
+    assert.equal(p.run("view.rows[0].output"), 100, "the server's columns land on the page's");
+    const i = starts.indexOf("0,25");
+    p.run(`zoomTo(${i})`); await p.settle();
+    const q = p.params("/v1/history/timeline").at(-1);
+    assert.equal(q.get("to") - q.get("from"), 25 * 3600000, "the day the clocks go back has 25 hours");
   },
   async "the period before is compared only when all of it was recorded"() {
     const old = await open(20), young = await open(10);
