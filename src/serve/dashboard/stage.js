@@ -21,7 +21,7 @@ const calm = () => typeof matchMedia === 'function' && matchMedia('(prefers-redu
 function stageUpdate(r) {
   const before = new Map(stage.lanes.map((l) => [l.id, l]));
   stage.online = !!r;
-  if (!r) { stage.lanes = []; stage.total = null; stageCaption(); stageWake(); return; }
+  if (!r) { stage.lanes = []; stage.total = stage.shown = null; stageCaption(); stageWake(); return; }
   stage.lanes = r.slots.map((s) => {
     const was = before.get(s.id), same = was && was.busy && was.req === s.request_id && stage.model === r.model, dt = same ? (r.now - was.at) / 1000 : 0;
     const per = (now, then) => (dt > 0 ? Math.max(0, (now - then) / dt) : 0);

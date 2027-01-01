@@ -246,6 +246,10 @@ tests["files the model cannot read are refused"] = async () => {
   assert.match((await add("b.bin", "x".repeat(30000) + "\0"))[1], /not something the model can read/);
   assert.match((await add("c.png", "x", "image/png"))[1], /cannot see pictures/, "known before the model is loaded");
   assert.equal((await add("d.txt", "hello"))[0], 1);
+  // One added for another model, before this one was picked.
+  p.run('tray = [{ id: "p", name: "c.png", url: "data:image/png;base64,AA" }]'); p.$("text").value = "what is it?";
+  p.run("submit()"); await tick();
+  assert.deepEqual([p.run("chats.size"), p.run("tray.length"), p.$("text").value], [0, 1, "what is it?"], "nothing is sent or lost");
 };
 tests["an older model list does not replace a newer one, and a saved key can be forgotten"] = async () => {
   const p = await open(undefined, "#key=abc");

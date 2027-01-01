@@ -740,6 +740,10 @@ test("stage: the counter climbs to the newest total, and starts over with anothe
   feed(1500, "A"); assert.deepEqual([run("stage.shown"), run("stage.total")], [1000, 1500]);
   feed(1200, "A"); assert.equal(run("stage.shown"), 1200, "a restart");
   feed(9000, "B"); assert.equal(run("stage.shown"), 9000);
+  feed(900, "B"); feed(1200, "B"); run("stageUpdate(null)");
+  assert.deepEqual([...run("[stage.shown, stage.total]")], [null, null], "a server that is gone leaves nothing to count");
+  feed(1300, "B");
+  assert.equal(run("stage.shown"), 1300, "and the count goes on where the server is");
 });
 
 test("stage: a record needs five seconds, is announced once after the climb, and never the first time", async () => {

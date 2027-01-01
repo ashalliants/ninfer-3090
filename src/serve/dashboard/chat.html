@@ -717,6 +717,8 @@ function submit() {
   if (busy) { busy.abort.abort(); return; }
   const text = $('text').value.trim();
   if (!text && !tray.length) return;
+  // The model may have been changed since the picture was added.
+  if (tray.some((t) => t.url) && !seesPictures()) { toast('This model cannot see pictures. Remove the picture, or pick a model with vision.'); return; }
   if (models.length) { $('text').value = ''; fitText(); }
   send(text);
 }
