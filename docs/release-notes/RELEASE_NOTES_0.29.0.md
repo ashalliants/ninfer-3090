@@ -98,7 +98,12 @@ Built for sm_70 with CUDA 12.8. **Nothing in this release was run on a real V100
 
 ## Verification
 
-VERIFICATION_PENDING
+All three were built from the same source with CUDA 12.8. In each, every file matches its checksum, the programs start and report 0.29.0, and the launcher's `--help` runs.
+
+- **Windows zip** (about 1.3 GB): from an unpacked copy, with only Windows on `PATH`, `run.bat` started Qwen3.8-27B and Muse Glimmer 1.5 on an RTX 3090. Both answered a question, made a correct tool call and served the chat, dashboard and history pages. Glimmer started with 772,096 tokens of context.
+- **Linux RTX 3090 tarball** (about 500 MB): under WSL, `run.sh` started Qwen3.8-27B on the same card; it answered a question and served the three pages. Glimmer was not run from this archive. The libraries it needs are the ones its README lists.
+- **Linux Tesla V100 tarball** (about 400 MB): built and dependency-checked on the RTX 3090 PC. It holds sm_70 code only. Not run on a V100.
+- **Not run for the release itself:** the full test suite and the real-model tests. Each change's pull request lists the tests that ran for it. The automatic opening of the chat page was not tried on a Linux desktop.
 
 ## Pull requests
 
