@@ -848,6 +848,8 @@ installing anything.
 - Add pictures (when the server runs with `--vision`) and text files by button, paste or drag and drop.
   Other files, such as PDF, are refused with a hint.
 - **Try again** and **Edit** keep the earlier version: the arrows under a message switch between them.
+- **Preview** on a finished block of HTML or SVG runs it beside the chat, with restart and full screen. If the page
+  fails, **Ask for a fix** writes the question for you to send.
 - Choose the model, how long it thinks and, under **Style**, standing instructions for the chat.
   Under the router the list includes every model and alias, and asking one that is not loaded loads it.
 
@@ -860,8 +862,12 @@ latest thought or its speed beside it. New words are let out evenly, about a thi
 costs about 0.6% of the speed (same card and model). All of this stops with **Pause animation** on the live page, or with the system's own "reduce motion" setting.
 
 The page is an ordinary client of `/v1/chat/completions` and needs the same API key as the
-[dashboard](#dashboard). What a model writes is shown as text and never run as markup, and pictures a reply links to
-are not fetched.
+[dashboard](#dashboard). What a model writes is shown as text, and pictures a reply links to
+are not fetched. It runs only when you press **Preview**, in a sandboxed frame served from `/chat/preview`: it cannot read
+your chats, the API key or anything from this server, or load anything from the internet. So a page that needs a library from a
+CDN does not work there. Browsers have no rule against WebRTC; the preview takes it away, but a page built to get round
+that could still send out what you type into it. In Chrome a page stuck in a loop does not stop the chat: press **Close**.
+Its `localStorage` lasts until the page reloads, `alert` shows as a note and `confirm` always answers yes.
 
 ### History
 

@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preview</title>
+<!--
+  GET /chat/preview: an empty page that runs the HTML a model wrote. Chat shows it in a sandboxed
+  frame and posts the code to it. It is served with a policy of its own (preview_content_security_policy):
+  no address of its own, so no way into the chats or the API key, and no requests to anywhere.
+  document.write keeps that policy.
+-->
+<script>
+'use strict';
+(() => {
+  const chat = parent;
+  if (chat === window) return;
+  const tell = (kind, text) => chat.postMessage({ preview: kind, text: String(text).slice(0, 300) }, '*');
+
+  // A page without an address has no storage and no dialogs, and many small games use both.
+  const storage = () => {
+    // The saved values are the object's own properties, as in the real one; the methods are not.
+    const held = {}, has = (k) => Object.hasOwn(held, k), keys = () => Object.keys(held);
+    const put = (k, v) => Object.defineProperty(held, k, { value: String(v), writable: true, enumerable: true, configurable: true });
+    const api = { getItem: (k) => (has(k) ? held[k] : null), setItem: (k, v) => { put(k, v); }, removeItem: (k) => { delete held[k]; }, clear: () => { for (const k of keys()) delete held[k]; }, key: (i) => keys()[i] ?? null };
+    return new Proxy(held, {
+      get: (_, k) => (k === 'length' ? keys().length : Object.hasOwn(api, k) ? api[k] : held[k]),
+      set: (_, k, v) => { put(k, v); return true; },
+    });
+  };
+  for (const name of ['localStorage', 'sessionStorage']) Object.defineProperty(window, name, { value: storage(), configurable: true });
+  window.alert = (text) => tell('says', text);
+  window.confirm = () => true;
+  window.prompt = (_, usual) => usual ?? '';
+
+  // The one way out a policy cannot close. A page set on it could still get these back from a frame of
+  // its own, and would have nothing to send but itself and what was typed into it.
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) Object.defineProperty(window, name, { value: undefined });
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== chat || !e.data || typeof e.data.code !== 'string') return;
+    document.open();   // drops the listeners, so the ones that report trouble come after it
+    let told = false;   // the first problem is usually the cause, and some pages fail on every frame
+    const trouble = (kind, text) => { if (!told) tell(kind, text); told = true; };
+    window.addEventListener('error', (x) => trouble('error', x.message.replace(/^Uncaught |Failed to execute 'write' on 'Document': /g, '')));
+    window.addEventListener('unhandledrejection', (x) => trouble('error', (x.reason && x.reason.message) || x.reason));
+    document.addEventListener('securitypolicyviolation', (x) => trouble('blocked', x.blockedURI));
+    document.write(e.data.code);
+    document.close();
+  });
+  tell('ready', '');
+})();
+</script>

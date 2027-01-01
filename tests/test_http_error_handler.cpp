@@ -302,6 +302,12 @@ int main() {
                         std::string::npos &&
                     page->body.rfind("<!doctype html>", 0) == 0,
                 "dashboard_while_loading: GET /dashboard was not served without the key");
+            const auto preview = client.Get("/chat/preview");
+            failures += check(preview && preview->status == 200 &&
+                                  preview->get_header_value_count("Content-Security-Policy") == 1 &&
+                                  preview->get_header_value("Content-Security-Policy")
+                                          .rfind("sandbox allow-scripts allow-forms;", 0) == 0,
+                              "dashboard_while_loading: /chat/preview was not served sandboxed");
             const auto rebound =
                 client.Get("/dashboard", httplib::Headers{{"Host", "evil.example:8080"}});
             failures += check(rebound && rebound->status == 200,

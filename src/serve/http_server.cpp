@@ -134,18 +134,22 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
 }
 
 void register_dashboard_routes(httplib::Server& server) {
-    for (const DashboardPage& page : dashboard_pages()) {
-        server.Get(std::string(page.path), [&page](const httplib::Request&,
-                                                   httplib::Response& response) {
-            response.set_header("Content-Security-Policy",
-                                std::string(dashboard_content_security_policy()));
+    const auto serve = [&server](DashboardPage page, std::string_view policy) {
+        server.Get(std::string(page.path), [page, policy](const httplib::Request&,
+                                                          httplib::Response& response) {
+            response.set_header("Content-Security-Policy", std::string(policy));
+            response.set_header("X-DNS-Prefetch-Control", "off");
             response.set_header("X-Content-Type-Options", "nosniff");
             response.set_header("Referrer-Policy", "no-referrer");
             // Revalidate, so the page an upgraded server serves is the one its endpoints match.
             response.set_header("Cache-Control", "no-cache");
             response.set_content(page.html.data(), page.html.size(), "text/html; charset=utf-8");
         });
+    };
+    for (const DashboardPage& page : dashboard_pages()) {
+        serve(page, dashboard_content_security_policy());
     }
+    serve(preview_page(), preview_content_security_policy());
 }
 
 bool matches_bearer_credential(std::string_view authorization, std::string_view api_key) noexcept {
@@ -253,9 +257,11 @@ bool reject_untrusted_request(const HostPolicy& policy, const ServeOptions& opti
         error.message = "Origin " + quoted(origin) +
                         " is another site; a server without --api-key accepts browser requests "
                         "only from its own origin (set --api-key or --cors to allow others)";
-    } else if (!fetch_site_allowed(request.get_header_value("Sec-Fetch-Site"), has_key,
+    } else if (!(request.method == "GET" && request.path == preview_page().path) &&
+               !fetch_site_allowed(request.get_header_value("Sec-Fetch-Site"), has_key,
                                    options.enable_cors)) {
-        // A link, image or no-cors fetch from another site, which may carry no Origin.
+        // A link, image or no-cors fetch from another site, which may carry no Origin. A preview
+        // counts as one, so it may load its own empty page again and nothing else.
         error.code    = "cross_site_request";
         error.message = "a request another site started is refused by a server without --api-key "
                         "(set --api-key or --cors to allow it)";

@@ -8,6 +8,9 @@
 //     safe under the page's Content-Security-Policy;
 //   - content_policy: the policy denies everything by default, lets a page fetch from its own
 //     origin only, and forbids framing;
+//   - preview_is_shut_in: the page that runs a model's HTML gets an origin of its own and no
+//   network,
+//     and the other pages may frame only the server's own;
 //   - keyless_route: GET and HEAD of a page are served without the key; other methods, other
 //     paths and look-alike paths are not.
 #include "serve/dashboard_page.h"
@@ -92,6 +95,29 @@ void content_policy() {
     check(!contains(policy, "*"), "content_policy: no wildcard source");
 }
 
+void preview_is_shut_in() {
+    const std::string_view page   = ninfer::serve::preview_page().html;
+    const std::string_view policy = ninfer::serve::preview_content_security_policy();
+    check(contains(page, "document.write(") && contains(page, "e.source !== chat"),
+          "preview_is_shut_in: runs code from the page around it only");
+    check(policy.starts_with("sandbox allow-scripts allow-forms;"),
+          "preview_is_shut_in: sandboxed, with scripts and form events only");
+    check(!contains(policy, "allow-same-origin"), "preview_is_shut_in: an origin of its own");
+    check(contains(policy, "default-src 'none'"), "preview_is_shut_in: default-src 'none'");
+    check(contains(policy, "form-action 'none'"), "preview_is_shut_in: form-action 'none'");
+    check(contains(policy, "frame-ancestors 'self'"), "preview_is_shut_in: framed by Chat only");
+    check(policy.find("'self'") == policy.rfind("'self'"),
+          "preview_is_shut_in: nothing else may use the server");
+    check(!contains(policy, "http") && !contains(policy, "*"),
+          "preview_is_shut_in: names no address");
+    check(contains(ninfer::serve::dashboard_content_security_policy(), "frame-src 'self';"),
+          "preview_is_shut_in: a frame cannot leave for another address");
+    for (const auto& other : ninfer::serve::dashboard_pages()) {
+        check(other.path != ninfer::serve::preview_page().path,
+              "preview_is_shut_in: not served with the other pages' policy");
+    }
+}
+
 void keyless_route() {
     using ninfer::serve::is_dashboard_request;
     check(is_dashboard_request("GET", "/dashboard"), "keyless_route: GET /dashboard");
@@ -99,6 +125,7 @@ void keyless_route() {
     check(is_dashboard_request("GET", "/dashboard/history"),
           "keyless_route: GET /dashboard/history");
     check(is_dashboard_request("GET", "/chat"), "keyless_route: GET /chat");
+    check(is_dashboard_request("GET", "/chat/preview"), "keyless_route: GET /chat/preview");
     check(!is_dashboard_request("GET", "/v1/history"), "keyless_route: not the history itself");
     check(!is_dashboard_request("POST", "/dashboard"), "keyless_route: not POST /dashboard");
     check(!is_dashboard_request("DELETE", "/dashboard"), "keyless_route: not DELETE /dashboard");
@@ -119,6 +146,7 @@ int main() {
     page_embedded();
     every_page_stands_alone();
     content_policy();
+    preview_is_shut_in();
     keyless_route();
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
