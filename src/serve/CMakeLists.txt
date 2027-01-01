@@ -17,10 +17,13 @@ add_library(ninfer_serve_history STATIC history_store.cpp)
 ninfer_internal_includes(ninfer_serve_history)
 target_link_libraries(ninfer_serve_history PRIVATE ninfer_sqlite ninfer::json Threads::Threads)
 
-# The /dashboard page, embedded in the binary; no dependencies, so its test builds host-only.
+# The browser pages, embedded in the binary; no dependencies, so its test builds host-only.
 include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
 add_library(ninfer_serve_dashboard STATIC dashboard_page.cpp)
-ninfer_embed_file(ninfer_serve_dashboard dashboard/dashboard.html dashboard_html)
+foreach(page IN ITEMS dashboard history)
+  ninfer_embed_file(ninfer_serve_dashboard dashboard/${page}.html ${page}_html
+    INCLUDES dashboard/ui.css dashboard/ui.js)
+endforeach()
 ninfer_internal_includes(ninfer_serve_dashboard)
 
 add_library(ninfer_serve STATIC

@@ -60,6 +60,8 @@ jobs:
       # test message and model-aware request tracking. No dependencies, no browser.
       - name: Run tests/dashboard.behavior.test.mjs
         run: node tests/dashboard.behavior.test.mjs
+      - name: Run tests/history.behavior.test.mjs
+        run: node tests/history.behavior.test.mjs
 
   linux-scripts:
     name: Linux launcher and downloader guard

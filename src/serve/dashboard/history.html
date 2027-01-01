@@ -1,0 +1,812 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>History · NInfer</title>
+<link rel="icon" id="favicon" href="data:,">
+<!--
+  ninfer-serve's History page (GET /dashboard/history), embedded in the binary with ui.css and ui.js
+  at build time: no external fetches, no libraries. It draws /v1/history, /v1/history/timeline and
+  /v1/history/requests, which answer 404 `history_disabled` unless the server was started with
+  history on; the page then shows how to turn it on. Server data is written as text nodes only, never as
+  markup (tests/test_dashboard_page.cpp checks it).
+-->
+<style>
+/*@include ui.css*/
+.page { max-width: 1240px; margin: 0 auto; }
+.page > section { margin-bottom: 16px; }
+h2.big { font-size: 15px; text-transform: none; letter-spacing: -0.01em; color: var(--text); margin: 26px 0 10px; }
+
+/* The headline: everything ever written. */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px 32px; padding: 20px; align-items: center; }
+.hero .total { font-size: 48px; font-weight: 650; line-height: 1.05; letter-spacing: -0.03em; }
+.hero .total small { font-size: 16px; font-weight: 500; letter-spacing: 0; color: var(--text-2); margin-left: 8px; }
+.hero p { margin: 6px 0 0; color: var(--text-2); }
+.goal-head { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--text-2); }
+.goal-head b { color: var(--text); font-weight: 600; }
+.goal { height: 10px; margin: 8px 0; border-radius: 5px; background: var(--series-fill); overflow: hidden; }
+.goal i { display: block; height: 100%; border-radius: 5px; background: var(--bar-write); transition: width 0.9s cubic-bezier(0.2, 0.8, 0.2, 1); }
+
+.bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 20px 0 10px; }
+.bar-row .where { color: var(--text-2); font-size: 13px; }
+.bar-row .push { margin-left: auto; }
+
+/* Each figure is a button that puts itself in the chart. */
+.figures { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border: 1px solid var(--border); border-bottom: 0; border-radius: 3px 3px 0 0; background: var(--border); gap: 1px; }
+.figure { display: block; text-align: left; white-space: normal; border: 0; border-radius: 0; padding: 12px 14px; background: var(--surface); box-shadow: inset 0 3px 0 transparent; transition: box-shadow 0.15s, background 0.15s; min-width: 0; }
+.figure:hover { background: var(--raised); }
+.figure[aria-pressed="true"] { background: var(--surface); color: var(--text); font-weight: 400; box-shadow: inset 0 3px 0 var(--accent); }
+.figure:first-child { border-top-left-radius: 2px; } .figure:last-child { border-top-right-radius: 2px; }
+.figure span { display: block; }
+.figure .name { font-size: 12px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.figure .amount { font-size: 24px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.3; white-space: nowrap; }
+.figure .amount small { font-size: 12px; font-weight: 400; letter-spacing: 0; color: var(--text-2); margin-left: 4px; }
+.figure .more { font-size: 12px; color: var(--text-2); min-height: 17px; }
+.chart-panel { border-radius: 0 0 3px 3px; padding: 14px 14px 10px; }
+.chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; min-height: 22px; margin-bottom: 6px; color: var(--text-2); font-size: 13px; }
+.keys-line { display: flex; gap: 14px; }
+.keys-line i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+#chart { display: block; width: 100%; height: 260px; overflow: visible; touch-action: pan-y; }
+#chart:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+#chart text { fill: var(--text-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+#chart .grid { stroke: var(--grid); } #chart .base { stroke: var(--muted); stroke-opacity: 0.6; }
+#chart .cross { stroke: var(--muted); }
+#chart .hit { fill: transparent; } #chart.zooms .hit { cursor: zoom-in; }
+#chart .col { transition: opacity 0.1s; } #chart.hovering .col:not(.on) { opacity: 0.55; }
+.chart-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; color: var(--text-2); padding: 20px; pointer-events: none; }
+.loading { opacity: 0.55; }
+.float { position: fixed; z-index: 40; pointer-events: none; min-width: 130px; max-width: 260px; padding: 8px 10px; font-size: 12px; line-height: 1.55;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2); }
+.float .head { color: var(--text-2); }
+.float .line { display: flex; align-items: center; gap: 6px; }
+.float .line i { width: 12px; height: 3px; border-radius: 2px; flex: none; }
+.float .line b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.float .line span { color: var(--text-2); }
+
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.records { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; }
+.record { padding: 14px; border: 1px solid var(--border); border-radius: 3px; background: var(--surface); position: relative; overflow: hidden; transition: transform 0.15s, border-color 0.15s; }
+.record:hover { transform: translateY(-2px); border-color: var(--accent); }
+.record .icon { font-size: 20px; line-height: 1; }
+.record .name { margin-top: 8px; font-size: 12px; color: var(--text-2); }
+.record .amount { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+.record .amount small { font-size: 12px; font-weight: 400; color: var(--text-2); letter-spacing: 0; }
+.record .more { font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+.cal { display: grid; gap: 3px; width: max-content; }
+.cal .lbl { font-size: 10px; color: var(--text-2); line-height: 12px; white-space: nowrap; }
+.sq { width: 12px; height: 12px; border-radius: 2px; background: var(--heat-0); border: 0; padding: 0; display: block; }
+button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px solid var(--text-2); outline-offset: 1px; }
+.week { display: grid; grid-template-columns: 30px repeat(24, minmax(0, 1fr)); gap: 3px; }
+.week .sq { width: auto; height: 18px; }
+.week .lbl { font-size: 11px; color: var(--text-2); line-height: 18px; }
+.scale { display: flex; align-items: center; gap: 4px; margin-top: 10px; font-size: 11px; color: var(--text-2); }
+.scale .sq { width: 10px; height: 10px; }
+:root { --heat-0: #e9ebee; --heat-1: #b5dfe3; --heat-2: #74c2ca; --heat-3: #2d9ba7; --heat-4: #0a6670; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; } }
+:root[data-theme="dark"] { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; }
+
+.req { cursor: pointer; } .req:hover td, .req[aria-expanded="true"] td { background: var(--raised); }
+.req:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.requests td { font-size: 13px; } .requests td.ok { color: var(--text-2); }
+.result { white-space: nowrap; } .result.bad { color: var(--critical); }
+.detail td { background: var(--raised); padding: 12px 14px; }
+.phases { display: flex; gap: 2px; height: 14px; margin: 6px 0 8px; }
+.phases i { display: block; min-width: 2px; border-radius: 2px; }
+.detail dl { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 16px; margin: 12px 0 0; }
+.detail dt { font-size: 11px; color: var(--text-2); } .detail dd { margin: 0; font-variant-numeric: tabular-nums; }
+.kept { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; color: var(--text-2); font-size: 13px; }
+.kept .meter { width: 180px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; }
+.kept .meter i { display: block; height: 100%; background: var(--bar-write); }
+.kept .push { margin-left: auto; display: flex; gap: 8px; }
+.card { max-width: 620px; margin: 48px auto; padding: 28px; }
+.card h2 { font-size: 20px; text-transform: none; letter-spacing: -0.01em; color: var(--text); margin-bottom: 8px; }
+.card p { margin: 0 0 14px; color: var(--text-2); } .card .snippet-row { display: flex; gap: 8px; align-items: flex-start; }
+.card pre { flex: 1; min-width: 0; margin: 0 0 14px; padding: 10px 12px; background: var(--raised); border-radius: 2px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+[hidden] { display: none !important; }
+@media (min-width: 761px) { .show-s { display: none; } }
+@media (max-width: 1000px) { .figures { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 760px) {
+  body { padding: 12px; } .hero, .two { grid-template-columns: minmax(0, 1fr); } .hero .total { font-size: 38px; }
+  .figures { grid-template-columns: repeat(2, minmax(0, 1fr)); } #chart { height: 210px; }
+  .hide-s { display: none; } .kept .push { margin-left: 0; } .week { gap: 2px; } .bar-row .push { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>NInfer</h1>
+  <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/dashboard/history" aria-current="page">History</a></nav>
+  <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
+  <div class="tools"><button type="button" id="btn-theme" title="Switch between automatic, light and dark colours">Theme: auto</button></div>
+  <div class="key" id="keybox" hidden>
+    <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
+    <button id="use-key" type="button">Use key</button>
+    <button id="forget-key" type="button">Forget</button>
+  </div>
+</header>
+
+<section class="panel card" id="off" hidden>
+  <h2>Keep a history of your server</h2>
+  <p>See every request, your busiest days and your speed records, even after a restart. Nothing is saved yet: history is off until you turn it on.</p>
+  <p>Add this to the command that starts the server, then restart it:</p>
+  <div class="snippet-row"><pre id="off-flag">--history ninfer-history.db</pre><button type="button" id="off-copy">Copy</button></div>
+  <p>It saves numbers only (tokens, times, model names), never what you or the model wrote. The file stays under 256 MiB by dropping the oldest requests; <code>--history-max-mib</code> changes that.</p>
+</section>
+
+<section class="panel card" id="none" hidden>
+  <h2>History is on, and empty so far</h2>
+  <p>Send the server a message and it shows up here within a few seconds. Everything from then on is kept, restarts included.</p>
+  <p><a class="linklike" href="/dashboard">Connect a client or send a test message</a></p>
+</section>
+
+<main class="page" id="page" hidden>
+  <section class="panel hero" aria-label="All time">
+    <div><div class="total"><span id="h-total">0</span><small>tokens written</small></div><p id="h-words"></p></div>
+    <div><div class="goal-head"><span>Next milestone: <b id="h-goal"></b></span><span id="h-left"></span></div><div class="goal"><i id="h-bar"></i></div><p id="h-pace"></p></div>
+  </section>
+
+  <div class="bar-row">
+    <span class="seg" role="group" aria-label="Period" id="ranges"></span>
+    <select id="model" aria-label="Model" hidden></select>
+    <span class="where" id="where"></span>
+    <button type="button" id="zoom-out" class="push" hidden>Zoom back out</button>
+  </div>
+  <section aria-label="This period">
+    <div class="figures" id="figures" role="group" aria-label="Choose what the chart shows"></div>
+    <div class="panel chart-panel">
+      <div class="chart-head"><span id="chart-title"></span><span class="keys-line" id="chart-keys"></span></div>
+      <svg id="chart" role="img" tabindex="0" aria-describedby="chart-hint"></svg>
+      <div class="chart-empty" id="chart-empty" hidden></div>
+    </div>
+  </section>
+
+  <section>
+    <div class="bar-row"><h2 class="big" style="margin: 0">Requests</h2><span class="where" id="req-count"></span>
+      <select id="sort" class="push" aria-label="Order of the requests">
+        <option value="newest">Newest first</option><option value="slowest">Slowest first</option>
+        <option value="slowest_start">Slowest to start</option><option value="longest_prompt">Longest prompt</option>
+        <option value="longest_reply">Longest reply</option>
+      </select></div>
+    <div class="panel"><table class="requests">
+      <thead><tr><th>When</th><th class="hide-s">Model</th><th class="num">Prompt</th><th class="num hide-s">Reused</th><th class="num">Written</th><th class="num hide-s">First word</th><th class="num">Took</th><th class="num hide-s">tok/s</th><th class="hide-s">Result</th></tr></thead>
+      <tbody id="requests"></tbody></table>
+      <div style="text-align: center; margin-top: 10px"><button type="button" id="more" hidden>Show more</button></div></div>
+  </section>
+
+  <h2 class="big">All time</h2>
+  <section class="records" id="records" aria-label="Records"></section>
+  <section class="two">
+    <div class="panel"><h2>Every day</h2><div class="scroll" id="cal-wrap"><div class="cal" id="cal"></div></div><div class="scale" id="cal-scale"></div></div>
+    <div class="panel"><h2>Busiest hours</h2><div class="week" id="week"></div><div class="scale" id="week-scale"></div></div>
+  </section>
+  <section class="panel" id="models-panel" hidden><h2>By model</h2><div class="scroll"><table><thead><tr><th>Model</th><th>Tokens written</th><th class="num">Requests</th><th class="num hide-s">Prompt tokens</th><th class="num">tok/s</th></tr></thead><tbody id="by-model"></tbody></table></div></section>
+  <section class="panel kept">
+    <span id="kept-text"></span><span class="meter" role="img" aria-label="Space used"><i id="kept-bar"></i></span>
+    <span class="push"><button type="button" id="csv" title="Download this period's requests as a spreadsheet file">Download requests</button><button type="button" id="clear">Clear history</button></span>
+    <span id="kept-note" role="status"></span>
+  </section>
+</main>
+<div class="float" id="float" hidden></div>
+
+<script>
+'use strict';
+/*@include ui.js*/
+const HOUR = 3600000, DAY = 86400000, PAGE = 25;
+const RANGES = [
+  { id: '24h', name: '24 hours', bucket: HOUR / 2 }, { id: '7d', name: '7 days', bucket: 4 * HOUR },
+  { id: '30d', name: '30 days', bucket: DAY }, { id: '1y', name: '1 year', bucket: 7 * DAY }, { id: 'all', name: 'All', bucket: 0 },
+];
+const BUCKETS = [10e3, 30e3, 60e3, 300e3, 600e3, 1800e3, HOUR, 2 * HOUR, 4 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 7 * DAY, 30 * DAY];
+const offsetMin = -new Date().getTimezoneOffset(), OFFSET = offsetMin * 60000;
+const big = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const count = (v) => (Math.abs(v) < 10000 ? nf0.format(v) : big.format(v));
+const pct = (part, whole) => (whole > 0 ? nf0.format(100 * part / whole) + '%' : '-');
+const secs = (s) => (!(s > 0) ? '-' : s < 10 ? nf1.format(s) + ' s' : fmtDuration(s * 1000));
+
+// The figures, and how the chart draws each: `parts` are stacked columns, `rate` is a line.
+const FIGURES = {
+  written: { name: 'Tokens written', title: 'Tokens the models wrote', parts: [['Written', 'output', '--bar-write']], total: (t) => count(t.output), more: () => '' },
+  read: { name: 'Tokens read', title: 'Prompt tokens, split by whether they had to be read again', parts: [['Read', 'prefill', '--bar-read'], ['Reused', 'cached', '--muted']],
+    total: (t) => count(t.prefill + t.cached), more: (t) => (t.prefill + t.cached > 0 ? pct(t.cached, t.prefill + t.cached) + ' reused' : '') },
+  requests: { name: 'Requests', title: 'Finished requests', parts: [['Answered', 'answered', '--bar-write'], ['Failed', 'failed', '--critical']],
+    total: (t) => count(t.requests), more: (t) => (t.failed > 0 ? count(t.failed) + ' failed' : '') },
+  speed: { name: 'Writing speed', title: 'Tokens per second while writing, all requests together', unit: 'tok/s', color: '--bar-write',
+    rate: (r) => (r.decode_s > 0 ? r.decode / r.decode_s : null), total: (t) => (t.decode_s > 0 ? nf0.format(t.decode / t.decode_s) : '-'), more: () => '' },
+  reading: { name: 'Reading speed', title: 'Prompt tokens per second while reading, reused ones not counted', unit: 'tok/s', color: '--bar-read',
+    rate: (r) => (r.prefill_s > 0 ? r.prefill / r.prefill_s : null), total: (t) => (t.prefill_s > 0 ? count(t.prefill / t.prefill_s) : '-'), more: () => '' },
+  energy: { name: 'GPU energy', title: 'Energy the graphics card used while working', unit: 'kWh', parts: [['Energy', 'kwh', '--bar-write']],
+    total: (t) => (t.energy_s > 0 ? (t.kwh < 10 ? nf2 : nf1).format(t.kwh) : '-'),
+    more: (t) => (t.energy_s > 0 && t.kwh > 0 ? count(t.output / t.kwh) + ' tokens per kWh' : '') },
+};
+
+let rangeId = '7d', figure = 'written', model = '', zooms = [];   // zooms: [{from, to}], the last one shown
+let summary = null, view = null, loaded = 0, seq = 0, openRow = null, clearArmed = 0;
+
+// ---- Reading the server ---------------------------------------------------------------------
+// {columns, rows} into objects, with the few derived figures the page draws.
+function table(t) {
+  return t.rows.map((row) => {
+    const o = {};
+    t.columns.forEach((c, i) => { o[c] = row[i]; });
+    o.answered = o.requests - o.failed; o.kwh = o.energy / 3.6e6;
+    return o;
+  });
+}
+function sumUp(rows) {
+  const total = { output: 0, prefill: 0, prefill_s: 0, cached: 0, prompt: 0, requests: 0, failed: 0, answered: 0, decode: 0, decode_s: 0, energy: 0, energy_s: 0, kwh: 0 };
+  for (const r of rows) for (const k in total) total[k] += r[k] || 0;
+  return total;
+}
+const floorLocal = (t, step) => Math.floor((t + OFFSET) / step) * step - OFFSET;
+
+// The period on show: {from, to, bucket}. Periods start on a bucket edge, so the first column is whole.
+function period(now) {
+  const zoom = zooms[zooms.length - 1];
+  const fitting = (span) => BUCKETS.find((b) => span / b <= 62) || BUCKETS[BUCKETS.length - 1];
+  if (zoom) return { from: zoom.from, to: Math.min(zoom.to, now), bucket: fitting(zoom.to - zoom.from) };
+  const r = RANGES.find((x) => x.id === rangeId);
+  if (rangeId === 'all') {
+    const since = Math.min(summary.since_ms || now, now - HOUR), bucket = fitting(now - since);
+    return { from: floorLocal(since, bucket), to: now, bucket };
+  }
+  const span = { '24h': DAY, '7d': 7 * DAY, '30d': 30 * DAY, '1y': 364 * DAY }[rangeId];
+  return { from: floorLocal(now - span, r.bucket) + r.bucket, to: now, bucket: r.bucket };
+}
+const scope = (p) => 'from=' + p.from + '&to=' + p.to + (model ? '&model=' + encodeURIComponent(model) : '');
+async function timeline(p) {
+  const points = Math.max(1, Math.ceil((p.to - p.from) / p.bucket));
+  const r = await get('/v1/history/timeline?' + scope(p) + '&points=' + points + '&tz=' + offsetMin, true);
+  if (r.status !== 200) throw r;
+  return { bucket: r.body.bucket_s * 1000, rows: table(r.body) };
+}
+
+function showOnly(id) { for (const x of ['off', 'none', 'page']) $(x).hidden = x !== id; }
+function showProblem(r) {
+  if (r.status === 404 && r.body && r.body.error && r.body.error.code === 'history_disabled') { setStatus('', 'History is off'); showOnly('off'); return; }
+  if (r.status === 401) { $('keybox').hidden = false; $('keybox').classList.add('needed'); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); return; }
+  setStatus(r.status === 503 ? 'warning' : 'critical', r.status === 0 ? 'Cannot reach the server' : errorText(r));
+}
+
+// Reads everything for the period on show. A newer call wins over one still out.
+async function refresh(quiet) {
+  const mine = ++seq;
+  if (!quiet) $('page').classList.add('loading');
+  try {
+    const s = await get('/v1/history?tz=' + offsetMin, true);
+    if (s.status !== 200) throw s;
+    if (mine !== seq) return;
+    summary = s.body;
+    $('keybox').hidden = true;
+    setStatus('good', 'Recording');
+    if (!summary.since_ms) { showOnly('none'); return; }
+    const now = Date.now(), p = period(now);
+    const before = rangeId === 'all' || zooms.length ? null : { from: p.from - (p.to - p.from), to: p.from, bucket: p.bucket };
+    const limit = quiet ? Math.max(PAGE, loaded) : PAGE;
+    const [now_, earlier, list] = await Promise.all([timeline(p), before && summary.since_ms < before.to ? timeline(before) : null,
+      get('/v1/history/requests?' + scope(p) + '&sort=' + $('sort').value + '&limit=' + Math.min(500, limit), true)]);
+    if (list.status !== 200) throw list;
+    if (mine !== seq) return;
+    view = { p, bucket: now_.bucket, rows: fill(now_, p), total: sumUp(now_.rows),
+      // Only a period recorded from its start is worth comparing with.
+      earlier: earlier && summary.since_ms <= before.from + before.bucket ? sumUp(earlier.rows) : null };
+    showOnly('page');
+    renderAll();
+    renderRequests(list.body, false);
+  } catch (r) {
+    if (mine === seq) { if (r instanceof Error) throw r; showProblem(r); }
+  } finally {
+    if (mine === seq) $('page').classList.remove('loading');
+  }
+}
+
+// One row per bucket, the quiet ones included.
+function fill(t, p) {
+  const at = new Map(t.rows.map((r) => [r.at * 1000, r])), out = [];
+  for (let b = floorLocal(p.from, t.bucket); b < p.to && out.length < 2000; b += t.bucket) out.push({ ...(at.get(b) || {}), t: b });
+  return out;
+}
+
+// ---- Words for times ------------------------------------------------------------------------
+const fmt = (o) => { const f = new Intl.DateTimeFormat(undefined, o); return (t) => f.format(new Date(t)); };
+const clock = fmt({ hour: '2-digit', minute: '2-digit' }), clockS = fmt({ hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const dayOf = fmt({ day: 'numeric', month: 'short' }), dayLong = fmt({ weekday: 'short', day: 'numeric', month: 'short' });
+const dayYear = fmt({ day: 'numeric', month: 'short', year: 'numeric' }), month = fmt({ month: 'short' }), monthYear = fmt({ month: 'short', year: 'numeric' });
+function spanText(t, bucket) {
+  if (bucket >= 30 * DAY) return '30 days from ' + dayYear(t);
+  if (bucket >= 7 * DAY) return 'Week from ' + dayOf(t);
+  if (bucket >= DAY) return dayLong(t);
+  const c = bucket < 60e3 ? clockS : clock;
+  return dayLong(t) + ', ' + c(t) + ' to ' + c(t + bucket);
+}
+function when(ms) {
+  const now = Date.now();
+  if (now - ms < HOUR) return fmtAgo(Math.max(0, now - ms));
+  return floorLocal(ms, DAY) === floorLocal(now, DAY) ? clock(ms) : dayOf(ms) + ' ' + clock(ms);
+}
+
+// ---- The floating tooltip ---------------------------------------------------------------------
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+// `lines`: [value, name, colour or nothing].
+function tip(x, y, head, lines) {
+  const f = $('float');
+  f.replaceChildren(el('div', 'head', head), ...lines.map(([value, name, color]) => {
+    const line = el('div', 'line');
+    if (color) { const k = el('i'); k.style.background = 'var(' + color + ')'; line.append(k); }
+    line.append(el('b', '', value), el('span', '', name));
+    return line;
+  }));
+  f.hidden = false;
+  const w = f.offsetWidth, h = f.offsetHeight;
+  f.style.left = Math.max(6, Math.min(x + 14, window.innerWidth - w - 6)) + 'px';
+  f.style.top = (y - h - 12 > 6 ? y - h - 12 : y + 18) + 'px';
+}
+const untip = () => { $('float').hidden = true; };
+function tipOn(node, head, lines) {
+  const at = () => { const b = node.getBoundingClientRect(); tip(b.left, b.top, head, lines); };
+  node.addEventListener('pointerenter', at); node.addEventListener('pointerleave', untip);
+  node.addEventListener('focus', at); node.addEventListener('blur', untip);
+}
+
+// ---- Headline, figures, chart -----------------------------------------------------------------
+// Rough lengths in words; a token is about three quarters of an English word.
+const BOOKS = [[5000, 'a short story', 'short stories'], [47000, 'The Great Gatsby'], [95000, 'The Hobbit'], [209000, 'Moby-Dick'],
+  [587000, 'War and Peace'], [1084000, 'the whole Harry Potter series'], [44000000, 'the Encyclopaedia Britannica']];
+function bookText(words) {
+  const fits = BOOKS.filter((b) => words >= b[0]);
+  if (!fits.length) return 'The first short story is on its way.';
+  const b = fits[fits.length - 1], n = words / b[0];
+  const times = n < 1.1 ? '' : (n < 10 ? nf1 : nf0).format(n) + (b[2] ? ' ' : ' times ');
+  return 'That is about as long as ' + times + (times && b[2] ? b[2] : b[1]) + '.';
+}
+function milestone(v) {
+  for (let step = 1000; ; step *= 10) for (const m of [1, 2.5, 5]) if (v < m * step) return m * step;
+}
+
+let shownTotal = 0;
+function countTo(target) {
+  const from = shownTotal, start = performance.now();
+  shownTotal = target;
+  const write = (v) => { $('h-total').textContent = v < 1e7 ? nf0.format(v) : big.format(v); };
+  if (from === target || window.matchMedia('(prefers-reduced-motion: reduce)').matches || document.hidden) { write(target); return; }
+  const step = (t) => {
+    const k = Math.min(1, (t - start) / 900);
+    if (shownTotal !== target) return;
+    write(from + (target - from) * (1 - (1 - k) ** 3));
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+function renderHero() {
+  const written = summary.totals.output, goal = milestone(written);
+  countTo(written);
+  $('h-words').textContent = bookText(written * 0.75) + ' Counting since ' + dayYear(summary.since_ms) + '.';
+  $('h-goal').textContent = big.format(goal) + ' tokens';
+  $('h-left').textContent = big.format(goal - written) + ' to go';
+  $('h-bar').style.width = Math.max(1, 100 * written / goal) + '%';
+  const days = table(summary.days), today = Math.floor((Date.now() + OFFSET) / DAY);
+  const week = days.filter((d) => d.day > today - 7).reduce((a, d) => a + d.output, 0);
+  const left = week > 0 ? (goal - written) / (week / Math.min(7, Math.max(1, (Date.now() - summary.since_ms) / DAY))) : Infinity;
+  $('h-pace').textContent = left < 1 ? 'You could get there today.' : left < 730 ? 'At this week\u2019s pace, about ' + count(Math.ceil(left)) + (Math.ceil(left) === 1 ? ' day.' : ' days.') : '';
+}
+
+function change(id) {
+  const f = FIGURES[id], e = view.earlier;
+  if (!e) return '';
+  const value = (t) => (f.rate ? f.rate(t) : f.parts.reduce((a, p) => a + t[p[1]], 0));
+  const a = value(view.total), b = value(e);
+  if (!(b > 0) || a === null) return '';
+  const d = 100 * (a - b) / b;
+  return Math.abs(d) < 1 ? 'same as before' : (d > 0 ? '▲ ' : '▼ ') + (Math.abs(d) >= 1000 ? 'over 10 times' : nf0.format(Math.abs(d)) + '%');
+}
+
+function renderFigures() {
+  const box = $('figures');
+  if (!box.children.length) {
+    for (const id of Object.keys(FIGURES)) {
+      const b = el('button', 'figure');
+      b.type = 'button'; b.dataset.id = id;
+      b.append(el('span', 'name', FIGURES[id].name), el('span', 'amount'), el('span', 'more'));
+      b.addEventListener('click', () => { figure = id; writeHash(); renderFigures(); renderChart(); });
+      box.append(b);
+    }
+  }
+  const before = (RANGES.find((r) => r.id === rangeId) || {}).name;
+  for (const b of box.children) {
+    const f = FIGURES[b.dataset.id], [, amount, more] = b.children, ch = change(b.dataset.id);
+    b.setAttribute('aria-pressed', String(b.dataset.id === figure));
+    amount.textContent = f.total(view.total);
+    if (f.unit && amount.textContent !== '-') amount.append(el('small', '', f.unit));
+    more.textContent = [f.more(view.total), ch].filter(Boolean).join(' · ');
+    more.title = ch ? 'Compared with the ' + before + ' before' : '';
+  }
+}
+
+const NS = $('chart').namespaceURI;
+function mark(tag, attrs, cls) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (cls) e.setAttribute('class', cls);
+  return e;
+}
+function niceTop(v) {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  return [1, 1.2, 1.6, 2, 3, 4, 5, 6, 8, 10].map((m) => m * p).find((m) => m >= v * 0.999);
+}
+// Square feet on the baseline, rounded heads.
+function column(x, y, w, h, round) {
+  const r = Math.min(round ? 4 : 0, w / 2, h);
+  return 'M' + x + ' ' + (y + h) + 'V' + (y + r) + 'Q' + x + ' ' + y + ' ' + (x + r) + ' ' + y + 'H' + (x + w - r) + 'Q' + (x + w) + ' ' + y + ' ' + (x + w) + ' ' + (y + r) + 'V' + (y + h) + 'Z';
+}
+function axisText(t, i, rows, bucket) {
+  const d = new Date(t), before = i ? new Date(rows[i - 1].t) : null, span = rows.length * bucket;
+  if (bucket >= 7 * DAY) return !before || before.getMonth() !== d.getMonth() ? (d.getMonth() === 0 && before ? monthYear(t) : month(t)) : '';
+  if (bucket >= DAY) return dayOf(t);
+  if (span > 2 * DAY) return !before || before.getDate() !== d.getDate() ? dayOf(t) : '';
+  return (bucket < 60e3 ? clockS : clock)(t);
+}
+
+let hover = -1;
+function renderChart() {
+  const svg = $('chart'), f = FIGURES[figure], rows = view.rows, n = rows.length, bucket = view.bucket;
+  const W = svg.clientWidth, H = svg.clientHeight;
+  hover = -1; untip();
+  $('chart-title').textContent = f.title;
+  $('chart-keys').replaceChildren(...(f.parts && f.parts.length > 1 ? f.parts : []).map(([name, , color]) => {
+    const k = el('span'), box = el('i'); box.style.background = 'var(' + color + ')'; k.append(box, name); return k;
+  }));
+  if (!W || !n) return;
+  const value = (r) => (f.rate ? f.rate(r) : f.parts.reduce((a, p) => a + (r[p[1]] || 0), 0));
+  const peak = Math.max(0, ...rows.map((r) => value(r) || 0)), top = niceTop(peak);
+  const left = 46, right = 6, head = 10, foot = 22, pw = W - left - right, ph = H - head - foot;
+  const y = (v) => head + ph * (1 - v / top), band = pw / n, mid = (i) => left + band * (i + 0.5);
+  const label = (v) => (v < 10 && top < 10 ? nf2.format(v) : count(v));
+  const out = [];
+  for (const k of [0, 0.5, 1]) {
+    out.push(mark('line', { x1: left, x2: W - right, y1: y(top * k), y2: y(top * k) }, k ? 'grid' : 'base'));
+    const t = mark('text', { x: left - 8, y: y(top * k) + 4, 'text-anchor': 'end' }); t.textContent = label(top * k); out.push(t);
+  }
+  let lastX = -1e9;
+  rows.forEach((r, i) => {
+    const text = axisText(r.t, i, rows, bucket), x = mid(i);
+    if (!text || x - lastX < text.length * 6.5 + 18 || x + text.length * 3.2 > W) return;
+    const t = mark('text', { x: Math.max(x, left + text.length * 2.5), y: H - 4, 'text-anchor': 'middle' }); t.textContent = text; out.push(t); lastX = x;
+  });
+  const cols = [];
+  if (f.parts) {
+    const w = Math.min(24, Math.max(1, band - 2));
+    rows.forEach((r, i) => {
+      const g = mark('g', {}, 'col');
+      let base = 0;
+      const live = f.parts.filter((p) => r[p[1]] > 0);
+      live.forEach((p, k) => {
+        const y1 = y(base), y0 = y(base + r[p[1]]), gap = k ? 2 : 0;
+        base += r[p[1]];
+        const h = Math.max(k ? 0 : 1.5, y1 - y0 - gap);
+        if (h <= 0) return;
+        const c = mark('path', { d: column(mid(i) - w / 2, y1 - gap - h, w, h, k === live.length - 1) });
+        c.style.fill = 'var(' + p[2] + ')'; g.append(c);
+      });
+      cols.push(g); out.push(g);
+    });
+  } else {
+    let d = '';
+    rows.forEach((r, i) => { const v = value(r); if (v !== null) d += (i && value(rows[i - 1]) !== null ? 'L' : 'M') + mid(i) + ' ' + y(v); });
+    const line = mark('path', { d: d || 'M0 0', fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+    line.style.stroke = 'var(' + f.color + ')'; out.push(line);
+    // A dot where a reading stands alone, and a ring of them when there are few enough to read.
+    rows.forEach((r, i) => {
+      const v = value(r);
+      if (v === null) return;
+      const alone = (!i || value(rows[i - 1]) === null) && (i === n - 1 || value(rows[i + 1]) === null);
+      if (!alone && n > 62) return;
+      const c = mark('circle', { cx: mid(i), cy: y(v), r: band > 14 || alone ? 4 : 2.5 });
+      c.style.fill = 'var(' + f.color + ')'; c.style.stroke = 'var(--surface)'; c.style.strokeWidth = '2'; out.push(c);
+    });
+  }
+  const cross = mark('line', { y1: head, y2: head + ph, visibility: 'hidden' }, 'cross');
+  const hit = mark('rect', { x: left, y: 0, width: pw, height: H }, 'hit');
+  out.push(cross, hit);
+  svg.replaceChildren(...out);
+  svg.setAttribute('aria-label', f.title + ', ' + $('where').textContent + '. Total ' + f.total(view.total) + '. Use the left and right arrow keys to read each column' + (bucket > 60e3 ? ', and Enter to zoom in.' : '.'));
+  svg.setAttribute('class', bucket > 60e3 ? 'zooms' : '');
+  $('chart-empty').hidden = peak > 0;
+  $('chart-empty').textContent = id0(f);
+
+  const point = (i) => {
+    if (i < 0 || i >= n) { hover = -1; cross.setAttribute('visibility', 'hidden'); svg.classList.remove('hovering'); untip(); return; }
+    hover = i;
+    const r = rows[i], box = svg.getBoundingClientRect();
+    svg.classList.toggle('hovering', !!f.parts);
+    cols.forEach((c, k) => c.classList.toggle('on', k === i));
+    if (!f.parts) { cross.setAttribute('x1', mid(i)); cross.setAttribute('x2', mid(i)); cross.setAttribute('visibility', 'visible'); }
+    const unit = f.unit ? ' ' + f.unit : '';
+    const lines = f.parts ? f.parts.map(([name, key, color]) => [(key === 'kwh' ? nf2 : nf0).format(r[key] || 0) + unit, name.toLowerCase(), color])
+      : [[value(r) === null ? 'nothing' : nf1.format(value(r)) + unit, value(r) === null ? 'ran' : '', f.color]];
+    tip(box.left + mid(i), box.top + y(value(r) || 0), spanText(r.t, bucket), lines);
+  };
+  const indexAt = (e) => Math.floor((e.clientX - svg.getBoundingClientRect().left - left) / band);
+  hit.addEventListener('pointermove', (e) => { const i = indexAt(e); if (i !== hover) point(i); });
+  hit.addEventListener('pointerleave', () => point(-1));
+  hit.addEventListener('click', (e) => zoomTo(indexAt(e)));
+  svg.onkeydown = (e) => {
+    const go = { ArrowLeft: Math.max(0, hover - 1), ArrowRight: Math.min(n - 1, hover + 1), Home: 0, End: n - 1 }[e.key];
+    if (go !== undefined) { e.preventDefault(); point(go); } else if (e.key === 'Enter' && hover >= 0) zoomTo(hover);
+  };
+  svg.onblur = () => point(-1);
+}
+const id0 = (f) => 'No ' + ({ speed: 'replies', reading: 'prompts read', energy: 'energy readings' }[figure] || f.name.toLowerCase()) + ' in this period.';
+
+function zoomTo(i) {
+  if (i < 0 || i >= view.rows.length || view.bucket <= 60e3) return;
+  const t = view.rows[i].t;
+  setZoom(t, t + view.bucket);
+}
+function setZoom(from, to) { zooms.push({ from, to }); untip(); writeHash(); refresh(); }
+
+function renderWhere() {
+  const z = zooms[zooms.length - 1];
+  $('zoom-out').hidden = !z;
+  for (const b of $('ranges').children) b.setAttribute('aria-pressed', String(!z && b.dataset.id === rangeId));
+  $('where').textContent = z ? spanText(z.from, z.to - z.from) : dayOf(view.p.from) + ' to now';
+}
+
+// ---- Requests ---------------------------------------------------------------------------------
+const ERRORS = {
+  context_length_exceeded: 'Prompt too long', queue_timeout: 'Waited too long', model_loading: 'Model was loading', server_overloaded: 'Server was full',
+};
+const resultOf = (r) => (r.outcome === 'stop' ? 'Finished' : r.outcome === 'length' ? 'Hit its length limit' : r.outcome === 'cancelled' ? 'Stopped early'
+  : ERRORS[r.error] || (r.error ? r.error.replace(/_/g, ' ') : 'Failed'));
+
+function renderRequests(body, append) {
+  const box = $('requests');
+  if (!append) { box.replaceChildren(); loaded = 0; }
+  for (const r of body.requests) {
+    const row = box.insertRow(), bad = r.outcome === 'failed' || r.outcome === 'rejected';
+    row.className = 'req'; row.tabIndex = 0; row.setAttribute('aria-expanded', 'false');
+    cell(row, when(r.at), 'nw').title = new Date(r.at).toLocaleString();
+    cell(row, r.model, 'hide-s');
+    cell(row, r.prompt ? count(r.prompt) : '-', 'num');
+    cell(row, r.prompt ? pct(r.cached, r.prompt) : '-', 'num hide-s');
+    const wrote = cell(row, bad ? undefined : count(r.output), 'num');
+    if (bad) wrote.append(el('span', 'show-s result bad', '✕ failed'), el('span', 'hide-s', '-'));
+    cell(row, secs(r.first_s), 'num hide-s nw');
+    cell(row, secs(r.total_s), 'num nw');
+    cell(row, r.speed > 0 ? nf1.format(r.speed) : '-', 'num hide-s');
+    cell(row, (bad ? '✕ ' : '') + resultOf(r), 'hide-s result ' + (bad ? 'bad' : 'ok'));
+    const toggle = () => toggleDetail(row, r);
+    row.addEventListener('click', toggle);
+    row.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    if (openRow === r.id) { openRow = null; toggle(); }
+  }
+  loaded += body.requests.length;
+  if (!loaded) cell(box.insertRow(), 'No requests in this period.', 'muted').colSpan = 9;
+  $('req-count').textContent = body.total ? count(body.total) + ' in this period. Click one for its details.' : '';
+  $('more').hidden = loaded >= body.total;
+}
+
+function toggleDetail(row, r) {
+  const open = row.getAttribute('aria-expanded') === 'true';
+  for (const d of document.querySelectorAll('tr.detail')) { d.previousSibling.setAttribute('aria-expanded', 'false'); d.remove(); }
+  openRow = open ? null : r.id;
+  if (open) return;
+  row.setAttribute('aria-expanded', 'true');
+  const detail = el('tr', 'detail'), td = el('td');
+  td.colSpan = 9;
+  const phases = [['Waiting for a free lane', r.queue_s, '--muted'], ['Reading the prompt', Math.max(0, r.first_s - r.queue_s), '--bar-read'], ['Writing the reply', r.first_s > 0 ? Math.max(0, r.total_s - r.first_s) : 0, '--bar-write']]
+    .filter((p) => p[1] > 0.005);
+  if (phases.length && r.first_s > 0) {
+    const keys = el('div', 'keys-line'), strip = el('div', 'phases');
+    keys.style.flexWrap = 'wrap';
+    for (const [name, s, color] of phases) {
+      const k = el('span'), box = el('i'), seg = el('i');
+      box.style.background = seg.style.background = 'var(' + color + ')'; seg.style.flex = s + ' 0 0';
+      k.append(box, name + ': ' + secs(s)); keys.append(k); strip.append(seg);
+    }
+    td.append(keys, strip);
+  }
+  const facts = el('dl');
+  const fact = (name, value) => { const d = el('div'); d.append(el('dt', '', name), el('dd', '', value)); facts.append(d); };
+  fact('Result', resultOf(r)); fact('Finished', new Date(r.at).toLocaleString()); fact('Model', r.model);
+  if (r.prompt) fact('Prompt', nf0.format(r.prompt) + ' tokens, ' + nf0.format(r.cached) + ' reused');
+  if (r.output) fact('Written', nf0.format(r.output) + ' tokens' + (r.thinking ? ', ' + nf0.format(r.thinking) + ' of them thinking' : ''));
+  if (r.speed > 0) fact('Speed', nf1.format(r.speed) + ' tokens per second');
+  if (r.drafted) fact('Drafts accepted', nf0.format(r.accepted) + ' of ' + nf0.format(r.drafted));
+  if (r.media) fact('Images and videos', nf0.format(r.media));
+  if (r.tools) fact('Tools offered', nf0.format(r.tools));
+  fact('Sent as', { openai_chat_completions: 'OpenAI chat', openai_responses: 'OpenAI Responses', anthropic_messages: 'Anthropic messages' }[r.protocol] || r.protocol || '-');
+  td.append(facts); detail.append(td); row.after(detail);
+}
+
+// ---- All time ---------------------------------------------------------------------------------
+function streaks(days) {
+  let best = 0, run = 0, last = null;
+  for (const d of days) { run = last !== null && d.day === last + 1 ? run + 1 : 1; last = d.day; best = Math.max(best, run); }
+  const today = Math.floor((Date.now() + OFFSET) / DAY);
+  return { best, now: last !== null && last >= today - 1 ? run : 0 };
+}
+const dayMs = (day) => day * DAY - OFFSET;
+
+function renderRecords() {
+  const days = table(summary.days).filter((d) => d.requests > 0 || d.output > 0), r = summary.records, out = [];
+  const multi = summary.models.rows.length > 1;
+  const add = (icon, name, amount, unit, more) => {
+    const c = el('div', 'record'), a = el('div', 'amount', amount), i = el('div', 'icon', icon);
+    i.setAttribute('aria-hidden', 'true');
+    if (unit) a.append(' ', el('small', '', unit));
+    c.append(i, el('div', 'name', name), a, el('div', 'more', more)); out.push(c);
+  };
+  const by = (x) => dayYear(x.at) + (multi && x.model ? ' · ' + x.model : '');
+  if (r.top_speed) add('⚡', 'Top speed', nf0.format(r.top_speed.value), 'tok/s', by(r.top_speed));
+  if (r.fastest_reply) add('🏎️', 'Fastest reply', nf0.format(r.fastest_reply.value), 'tok/s', by(r.fastest_reply));
+  if (r.longest_reply) add('✍️', 'Longest reply', count(r.longest_reply.value), 'tokens', by(r.longest_reply));
+  if (r.longest_prompt) add('📚', 'Longest prompt', count(r.longest_prompt.value), 'tokens', by(r.longest_prompt));
+  const busiest = days.reduce((a, d) => (!a || d.output > a.output ? d : a), null);
+  if (busiest) add('🏆', 'Busiest day', count(busiest.output), 'tokens', dayYear(dayMs(busiest.day)));
+  const s = streaks(days);
+  if (s.best > 1) add('🔥', 'Longest streak', nf0.format(s.best), 'days in a row', s.now === s.best ? 'and still going' : s.now > 1 ? 'now on ' + s.now : 'start a new one today');
+  $('records').replaceChildren(...out);
+}
+
+// Five shades by rank, so one huge day does not wash out the rest.
+function shades(values) {
+  const v = values.filter((x) => x > 0).sort((a, b) => a - b);
+  return (x) => (!(x > 0) ? 0 : 1 + Math.min(3, Math.floor(4 * v.findIndex((y) => y >= x) / v.length)));
+}
+function scaleKey(box) {
+  box.replaceChildren('Less', ...[0, 1, 2, 3, 4].map((k) => { const s = el('span', 'sq'); s.style.background = 'var(--heat-' + k + ')'; return s; }), 'More tokens written');
+}
+function renderCalendar() {
+  const box = $('cal'), days = new Map(table(summary.days).map((d) => [d.day, d]));
+  const today = Math.floor((Date.now() + OFFSET) / DAY), weekday = (d) => (((d + 3) % 7) + 7) % 7;   // 0 is Monday
+  const first = Math.floor((summary.since_ms + OFFSET) / DAY), weeks = Math.min(53, Math.max(20, Math.ceil((today - first + weekday(first) + 1) / 7)));
+  const start = today - weekday(today) - 7 * (weeks - 1), shade = shades([...days.values()].map((d) => d.output));
+  box.style.gridTemplateColumns = '26px repeat(' + weeks + ', 12px)';
+  const out = [], put = (node, row, col) => { node.style.gridRow = row; node.style.gridColumn = col; out.push(node); };
+  let shown = -3;
+  for (let w = 0; w < weeks; w++) {
+    const t = dayMs(start + 7 * w);
+    if ((w === 0 || new Date(t).getDate() <= 7) && w - shown > 2 && w < weeks - 1) { put(el('span', 'lbl', month(t)), 1, w + 2 + ' / span 3'); shown = w; }
+  }
+  [['Mon', 2], ['Wed', 4], ['Fri', 6]].forEach(([name, row]) => put(el('span', 'lbl', name), row, 1));
+  for (let d = start; d <= today; d++) {
+    const r = days.get(d), q = el(r ? 'button' : 'span', 'sq'), t = dayMs(d);
+    if (r) { q.type = 'button'; q.setAttribute('aria-label', dayYear(t) + ': ' + nf0.format(r.output) + ' tokens written'); q.addEventListener('click', () => { setZoom(t, t + DAY); $('ranges').scrollIntoView({ block: 'start', behavior: 'smooth' }); }); }
+    q.style.background = 'var(--heat-' + shade(r ? r.output : 0) + ')';
+    tipOn(q, dayLong(t), r ? [[nf0.format(r.output), 'tokens written'], [nf0.format(r.requests), r.requests === 1 ? 'request' : 'requests']] : [['Nothing', 'this day']]);
+    put(q, weekday(d) + 2, Math.floor((d - start) / 7) + 2);
+  }
+  box.replaceChildren(...out);
+  $('cal-wrap').scrollLeft = 1e6;
+  scaleKey($('cal-scale'));
+}
+function renderWeek() {
+  const hours = new Map(table(summary.week).map((h) => [h.hour, h])), shade = shades([...hours.values()].map((h) => h.output)), out = [];
+  ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'].forEach((name, d) => {
+    out.push(el('span', 'lbl', name.slice(0, 3)));
+    for (let h = 0; h < 24; h++) {
+      const r = hours.get(d * 24 + h), q = el('span', 'sq cellh'), two = (x) => String(x % 24).padStart(2, '0') + ':00';
+      q.style.background = 'var(--heat-' + shade(r ? r.output : 0) + ')';
+      tipOn(q, name + 's, ' + two(h) + ' to ' + two(h + 1), r ? [[count(r.output), 'tokens written'], [count(r.requests), r.requests === 1 ? 'request' : 'requests']] : [['Quiet', 'so far']]);
+      out.push(q);
+    }
+  });
+  out.push(el('span', 'lbl', ''));
+  for (let h = 0; h < 24; h++) out.push(el('span', 'lbl', h % 6 ? '' : String(h).padStart(2, '0')));
+  $('week').replaceChildren(...out);
+  scaleKey($('week-scale'));
+}
+function renderModels() {
+  const rows = table(summary.models), top = Math.max(1, ...rows.map((m) => m.output)), select = $('model');
+  $('models-panel').hidden = select.hidden = rows.length < 2;
+  const names = ['', ...rows.map((m) => m.model)];
+  if (model && !names.includes(model)) model = '';
+  if (select.children.length !== names.length) {
+    select.replaceChildren(...names.map((n) => { const o = el('option', '', n || 'All models'); o.value = n; return o; }));
+  }
+  select.value = model;
+  $('by-model').replaceChildren();
+  for (const m of rows) {
+    const row = $('by-model').insertRow();
+    cell(row, m.model);
+    const td = cell(row, ''), line = el('div', 'kept'), bar = el('i');
+    line.style.gap = '8px'; line.style.flexWrap = 'nowrap';
+    bar.style.cssText = 'display:block;height:12px;max-width:26vw;border-radius:0 4px 4px 0;background:var(--bar-write);width:' + Math.max(1, 160 * m.output / top) + 'px';
+    line.append(bar, el('span', '', count(m.output))); td.append(line);
+    cell(row, count(m.requests), 'num'); cell(row, count(m.prompt), 'num hide-s'); cell(row, m.decode_s > 0 ? nf0.format(m.decode / m.decode_s) : '-', 'num');
+  }
+}
+function renderKept() {
+  const f = summary.file, mib = (b) => (b < 1048576 ? 'under 1' : nf0.format(b / 1048576));
+  $('kept-text').textContent = mib(f.bytes) + ' of ' + mib(f.max_bytes) + ' MiB used · ' + count(f.requests) + ' requests kept' +
+    (f.requests < summary.totals.requests ? ' (since ' + dayYear(f.oldest_request_ms) + '; totals go back further)' : '') + ' · numbers only, never any text';
+  $('kept-bar').style.width = Math.min(100, 100 * f.bytes / f.max_bytes) + '%';
+}
+
+function renderAll() {
+  renderHero(); renderModels(); renderWhere(); renderFigures(); renderChart(); renderRecords(); renderCalendar(); renderWeek(); renderKept();
+}
+
+// ---- Wiring -----------------------------------------------------------------------------------
+function onKeyChange() { refresh(); }
+function onThemeChange() {}
+function writeHash() {
+  const z = zooms[zooms.length - 1], parts = ['range=' + rangeId, 'show=' + figure];
+  if (z) parts.push('from=' + z.from, 'to=' + z.to);
+  history.replaceState(null, '', '#' + parts.join('&'));
+}
+for (const r of RANGES) {
+  const b = el('button', '', r.name);
+  b.type = 'button'; b.dataset.id = r.id;
+  b.addEventListener('click', () => { rangeId = r.id; zooms = []; writeHash(); refresh(); });
+  $('ranges').append(b);
+}
+$('zoom-out').addEventListener('click', () => { zooms.pop(); writeHash(); refresh(); });
+$('model').addEventListener('change', () => { model = $('model').value; refresh(); });
+$('sort').addEventListener('change', () => refresh());
+$('more').addEventListener('click', async () => {
+  const r = await get('/v1/history/requests?' + scope(view.p) + '&sort=' + $('sort').value + '&limit=' + PAGE + '&offset=' + loaded, true);
+  if (r.status === 200) renderRequests(r.body, true); else showProblem(r);
+});
+$('off-copy').addEventListener('click', () => copyText($('off-flag').textContent, $('off-copy')));
+
+$('csv').addEventListener('click', async () => {
+  const names = ['at', 'model', 'protocol', 'outcome', 'error', 'prompt', 'cached', 'output', 'thinking', 'queue_s', 'first_s', 'total_s', 'speed', 'drafted', 'accepted', 'media', 'tools'];
+  const quote = (v) => { const s = String(v ?? ''); return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const lines = [names.join(',')], most = 20000;
+  $('csv').disabled = true;
+  for (let at = 0; at < most; at += 500) {
+    const r = await get('/v1/history/requests?' + scope(view.p) + '&limit=500&offset=' + at, true);
+    if (r.status !== 200) { showProblem(r); $('csv').disabled = false; return; }
+    for (const q of r.body.requests) lines.push(names.map((k) => quote(k === 'at' ? new Date(q.at).toISOString() : q[k])).join(','));
+    if (r.body.requests.length < 500) break;
+  }
+  $('csv').disabled = false;
+  const url = URL.createObjectURL(new Blob([lines.join('\n') + '\n'], { type: 'text/csv' })), a = el('a');
+  a.href = url; a.download = 'ninfer-requests.csv'; document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  $('kept-note').textContent = lines.length > most ? 'Only the newest ' + nf0.format(most) + ' requests were downloaded.' : '';
+});
+
+$('clear').addEventListener('click', async () => {
+  if (Date.now() > clearArmed) {
+    clearArmed = Date.now() + 5000;
+    $('clear').textContent = 'Click again to delete everything'; $('clear').classList.add('danger');
+    setTimeout(() => { if (Date.now() >= clearArmed) disarm(); }, 5100);
+    return;
+  }
+  disarm();
+  const r = await post('/v1/history/clear');
+  $('kept-note').textContent = r.status === 200 ? '' : errorText(r);
+  if (r.status === 200) { zooms = []; model = ''; shownTotal = 0; writeHash(); refresh(); }
+});
+function disarm() { clearArmed = 0; $('clear').textContent = 'Clear history'; $('clear').classList.remove('danger'); }
+
+let resizing = 0;
+window.addEventListener('resize', () => { cancelAnimationFrame(resizing); resizing = requestAnimationFrame(() => { if (view && !$('page').hidden) renderChart(); }); });
+window.addEventListener('scroll', untip, { passive: true });
+// Left alone while someone is reading a column or a request.
+setInterval(() => { if (!document.hidden && hover < 0 && openRow === null && !clearArmed) refresh(true); }, 15000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(true); });
+
+{
+  const q = new URLSearchParams(location.hash.slice(1)), from = Number(q.get('from')), to = Number(q.get('to'));
+  takeKey(q);
+  if (RANGES.some((r) => r.id === q.get('range'))) rangeId = q.get('range');
+  if (FIGURES[q.get('show')]) figure = q.get('show');
+  if (from > 0 && to > from) zooms = [{ from, to }];
+  if (q.has('key')) writeHash();
+}
+refresh();
+</script>
+</body>
+</html>

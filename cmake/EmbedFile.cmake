@@ -1,19 +1,35 @@
 # Embeds a file in a target as a byte array, regenerated whenever the file changes.
 #
-#   ninfer_embed_file(<target> <input> <symbol>)
+#   ninfer_embed_file(<target> <input> <symbol> [INCLUDES <file>...])
 #
 # adds a generated source to <target> that defines, in namespace ninfer::embedded,
 #
 #   extern const unsigned char <symbol>[];      // the file's bytes, not NUL-terminated
 #   extern const std::size_t   <symbol>_size;
 #
+# Each INCLUDES file replaces the marker /*@include <its name>*/ in the input, which must hold it once,
+# so several pages can share a style sheet or script and each still be one file.
+#
 # The bytes are written as a hex array, 16 to a line, rather than as a string literal: MSVC
 # refuses a string literal over 16 KB (C2026), and an array has no such limit. The same file runs
 # as a script (cmake -P) to do the generation at build time.
 
 if(CMAKE_SCRIPT_MODE_FILE)
-  # Script mode: -DINPUT=<file> -DOUTPUT=<generated .cpp> -DSYMBOL=<name>.
+  # Script mode: -DINPUT=<file> -DOUTPUT=<generated .cpp> -DSYMBOL=<name> -DINCLUDES=<file>|<file>...
   file(READ "${INPUT}" hex HEX)
+  # On hex digits, as the contents may hold any character CMake would read its own meaning into.
+  string(REPLACE "|" ";" INCLUDES "${INCLUDES}")
+  foreach(include IN LISTS INCLUDES)
+    get_filename_component(name "${include}" NAME)
+    string(HEX "/*@include ${name}*/" marker)
+    string(FIND "${hex}" "${marker}" first)
+    string(FIND "${hex}" "${marker}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+      message(FATAL_ERROR "${INPUT} must hold /*@include ${name}*/ exactly once")
+    endif()
+    file(READ "${include}" text HEX)
+    string(REPLACE "${marker}" "${text}" hex "${hex}")
+  endforeach()
   string(LENGTH "${hex}" hex_length)
   math(EXPR size "${hex_length} / 2")
   string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," bytes "${hex}")
@@ -47,13 +63,21 @@ endif()
 set(NINFER_EMBED_FILE_SCRIPT "${CMAKE_CURRENT_LIST_FILE}")
 
 function(ninfer_embed_file target input symbol)
+  cmake_parse_arguments(PARSE_ARGV 3 arg "" "" "INCLUDES")
+  set(includes "")
+  foreach(include IN LISTS arg_INCLUDES)
+    get_filename_component(include "${include}" ABSOLUTE)
+    list(APPEND includes "${include}")
+  endforeach()
+  list(JOIN includes "|" joined)
   get_filename_component(input "${input}" ABSOLUTE)
   set(output "${CMAKE_CURRENT_BINARY_DIR}/embedded/${symbol}.cpp")
   add_custom_command(
     OUTPUT "${output}"
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${input}" "-DOUTPUT=${output}" "-DSYMBOL=${symbol}"
+            "-DINCLUDES=${joined}"
             -P "${NINFER_EMBED_FILE_SCRIPT}"
-    DEPENDS "${input}" "${NINFER_EMBED_FILE_SCRIPT}"
+    DEPENDS "${input}" ${includes} "${NINFER_EMBED_FILE_SCRIPT}"
     COMMENT "Embedding ${symbol} from ${input}"
     VERBATIM)
   target_sources(${target} PRIVATE "${output}")

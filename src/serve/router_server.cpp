@@ -548,11 +548,9 @@ void RouterServer::register_routes() {
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
     });
-    // The router serves the dashboard itself; the endpoints it polls are the status endpoints
+    // The router serves the pages itself; the endpoints the live one polls are the status endpoints
     // below, which answer for the model that last served.
-    server_.Get("/dashboard", [](const httplib::Request&, httplib::Response& res) {
-        write_dashboard_page(res);
-    });
+    register_dashboard_routes(server_);
     register_history_routes(server_, history_);
     // Status endpoints read the model that last served without waking a sleeping one.
     for (const char* path : {"/props", "/metrics", "/v1/load", "/slots"}) {

@@ -133,14 +133,19 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
     return httplib::Server::HandlerResponse::Handled;
 }
 
-void write_dashboard_page(httplib::Response& response) {
-    response.set_header("Content-Security-Policy", std::string(dashboard_content_security_policy()));
-    response.set_header("X-Content-Type-Options", "nosniff");
-    response.set_header("Referrer-Policy", "no-referrer");
-    // Revalidate, so the page an upgraded server serves is the one its endpoints match.
-    response.set_header("Cache-Control", "no-cache");
-    const std::string_view page = dashboard_page();
-    response.set_content(page.data(), page.size(), "text/html; charset=utf-8");
+void register_dashboard_routes(httplib::Server& server) {
+    for (const DashboardPage& page : dashboard_pages()) {
+        server.Get(std::string(page.path), [&page](const httplib::Request&,
+                                                   httplib::Response& response) {
+            response.set_header("Content-Security-Policy",
+                                std::string(dashboard_content_security_policy()));
+            response.set_header("X-Content-Type-Options", "nosniff");
+            response.set_header("Referrer-Policy", "no-referrer");
+            // Revalidate, so the page an upgraded server serves is the one its endpoints match.
+            response.set_header("Cache-Control", "no-cache");
+            response.set_content(page.html.data(), page.html.size(), "text/html; charset=utf-8");
+        });
+    }
 }
 
 bool matches_bearer_credential(std::string_view authorization, std::string_view api_key) noexcept {
@@ -545,9 +550,7 @@ void HttpServer::register_routes() {
                             .dump(),
                         "application/json");
     });
-    server_.Get("/dashboard", [](const httplib::Request&, httplib::Response& res) {
-        write_dashboard_page(res);
-    });
+    register_dashboard_routes(server_);
     register_history_routes(server_, history_);
     server_.Get("/v1/load", [this](const httplib::Request& req, httplib::Response& res) {
         handle_load(req, res);

@@ -467,6 +467,8 @@ about 0.5 s of encoding before the first token ([measurements](performance/measu
 | `GET /slots` | each execution lane's state and progress, in llama.cpp's array shape (see [Slots](#slots)) |
 | `GET /metrics` | Prometheus counters, gauges and latency histograms, plus llama.cpp-compatible series (see [Metrics](#metrics)) |
 | `GET /dashboard` | a live dashboard page for a browser, drawn from `/metrics`, `/v1/load`, `/slots` and `/v1/models`, with copyable model names and client settings (see [Dashboard](#dashboard)) |
+| `GET /dashboard/history` | a browser page over the saved history (see [History](#history)) |
+| `GET /v1/history`, `/v1/history/timeline`, `/v1/history/requests`, `POST /v1/history/clear` | the saved history as JSON (see [History](#history)); 404 `history_disabled` without `--history` |
 | `GET /v1/models` | configured OpenAI model alias, effective context limit (`max_model_len`/`context_window`/`context_length`) and input modalities (see [Model discovery](#model-discovery)) |
 | `GET /v1/models/{id}` | lookup of the same model object by its alias |
 | `GET /props` | read-only llama.cpp-style server properties (see [Model discovery](#model-discovery)) |
@@ -824,6 +826,35 @@ The page is served with a `Content-Security-Policy` that lets it run only its ow
 style and connect only to its own origin, forbids framing it, and with
 `X-Content-Type-Options: nosniff`. Under the [router](#several-models-router) the router serves the
 page itself, and what it polls answers for the model that last served.
+
+### History
+
+The dashboard shows what is happening now. To keep a record across restarts, start the server with a
+file to keep it in:
+
+```bash
+ninfer-serve model.ninfer --history ninfer-history.db
+```
+
+Then open **History** at the top of the dashboard (`/dashboard/history`): tokens written and read, requests,
+speeds and GPU energy over a day, a week, a month, a year or all time; every request kept, sortable by slowest
+or largest, with where its time went; records, busiest hours and totals per model. Click a column of
+the chart to zoom into it. **Download requests** saves the listed period as CSV, and **Clear history** empties the file.
+
+- **It is off by default**, and it stores numbers only: times, token counts, speeds, the model, the
+  API used and how the request ended. It never stores prompts, replies, file names or client addresses.
+- **The file has a size limit**, 256 MiB unless `--history-max-mib N` says otherwise (at least 8). Near the limit the
+  oldest individual requests are dropped first; the totals stay. Totals are kept every 10 seconds for 3 days,
+  every 5 minutes for 90 days and every 30 minutes after that, which takes about 2 MiB a year. SQLite's write-ahead file
+  beside it (`-wal`) can add a few MiB.
+- **Energy counts only time spent serving**, so a game on the same card is not added to it.
+- Under the router all models share the one file.
+- If the file cannot be written later on (a full disk, say), the server logs it and keeps serving.
+
+`GET /v1/history` returns the totals, by day, hour of the week and model; `/v1/history/timeline?from=&to=&points=`
+the totals over time; `/v1/history/requests?from=&to=&sort=&limit=&offset=` the requests. Times are Unix milliseconds;
+`tz` is the reader's offset from UTC in minutes and `model` picks one model. They need the API key like every endpoint,
+and `POST /v1/history/clear` needs the admin key if there is one.
 
 ### Context store
 
@@ -1340,7 +1371,7 @@ alias-lora = qwen4-heretic=heretic
 The command line (a `--config` file included) wins over a preset where they repeat an option.
 Comments sit on lines of their own (`;` or `#` first). The router's own options (`models-max`, `models-autoload`, `sleep-idle-seconds`,
 `unload-idle-seconds`) are command-line only, as are the options the router overrides for every
-model (`api-key`, `admin-key`, `allowed-host`, `host`, `port`, `model-id`): a preset that sets one is rejected
+model (`api-key`, `admin-key`, `allowed-host`, `host`, `port`, `model-id`) and the shared `history` file: a preset that sets one is rejected
 at startup. A model id may not contain `/`, `?`, `#`, `%` or `\`. With
 `--context-store DIR` each model keeps its store in `DIR/<model id>` (and under `<prefix><model id>/`
 in S3; characters other than letters, digits, `-` and `_` are written as `%XX`). `--request-log-jsonl`
@@ -3304,6 +3335,7 @@ other people: these endpoints then answer `403 admin_key_required` to anything b
 
 - `POST /v1/models/{id}/suspend` and `/resume`
 - `POST /v1/context-store/flush`
+- `POST /v1/history/clear`
 - `POST /models/load`, `/models/unload` and `/models/sleep` ([router](#several-models-router))
 
 With the launchers, set `NINFER_ADMIN_KEY`. The admin key also works everywhere the API key does, so an operator needs only that one (type it into the
@@ -3437,6 +3469,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--media-cache-mib N` | LRU-retained prepared BF16 media payloads; `0` disables retention | `1024` |
 | `--media-live-mib N` | all live prepared BF16 media payloads; one request's images must fit it together (12 MiB per 1,000 image tokens: 2,048 MiB is about 150 desktop screenshots in one prompt). Raise it for longer screenshot-heavy agent sessions | `2048` |
 | `--media-preprocess-threads N` | bounded media preprocessing workers; `0` selects at most 16 from host concurrency | `0` |
+| `--history FILE` | keep request and token history in `FILE` across restarts (see [History](#history)) | off |
+| `--history-max-mib N` | the most that file may take, at least 8; the oldest requests go first | 256 |
 | `--request-log-jsonl FILE` | append full-precision server/request records | disabled |
 | `--request-log-lossy-detail` | add `kept_runs` (the kept offsets) to `request_done.lossy_prefill`; experimental, for the lossy sweep | off |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |

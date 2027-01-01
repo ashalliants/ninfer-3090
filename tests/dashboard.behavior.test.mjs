@@ -24,7 +24,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 
-const html = readFileSync(new URL("../src/serve/dashboard/dashboard.html", import.meta.url), "utf8");
+const file = (name) => readFileSync(new URL("../src/serve/dashboard/" + name, import.meta.url), "utf8");
+// As cmake/EmbedFile.cmake builds the page.
+const html = file("dashboard.html").replace(/\/\*@include (\S+)\*\//g, (_, name) => file(name));
 const source = html.match(/<script>\n([\s\S]*?)<\/script>/)[1];
 
 // ---- A DOM that accepts everything the page does and remembers what it was told ---------------
@@ -265,7 +267,8 @@ test("snippets quote every value for the shell or file they go into", async () =
     const haveBash = !bash.error && bash.status === 0;
     if (haveBash) {
       const sh = (script) => {
-        const r = spawnSync("bash", ["-c", script], { encoding: "utf8" });
+        // Through stdin: Windows rewrites the backslashes and quotes of a command-line argument.
+        const r = spawnSync("bash", ["-s"], { input: script, encoding: "utf8" });
         assert.equal(r.status, 0, r.stderr);
         return r.stdout.split("\0");
       };

@@ -45,6 +45,8 @@ The server supports:
 - Prometheus metrics at `GET /metrics` ([docs](serving.md#metrics)) and a read-only `GET /props`;
 - a live dashboard page at `GET /dashboard`: throughput, draft acceptance, lanes, a request timeline, GPU
   readings, and the served models (loadable in router mode) with copy-paste client settings and a test message ([docs](serving.md#dashboard));
+- an optional history of requests, tokens, speeds and energy that survives restarts, in one size-limited file,
+  with its own page (`--history`, [docs](serving.md#history));
 - prompt-rendered function tools and parsed tool calls (returned to the client, not executed), with
   text arguments streamed as they are written ([docs](serving.md));
 - bounded pending-request admission and JSONL request logs.

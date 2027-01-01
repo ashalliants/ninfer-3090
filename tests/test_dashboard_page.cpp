@@ -1,13 +1,14 @@
-// The dashboard ninfer-serve serves at GET /dashboard (serve/dashboard_page.h), host only:
-//   - page_embedded: the page is in the binary, is an HTML document, polls /slots, /metrics and
-//     /v1/load, and names no external URL (it must work offline and fetch nothing elsewhere);
-//   - page_writes_no_markup: the script never turns a string into markup or code (no innerHTML,
+// The browser pages ninfer-serve holds (serve/dashboard_page.h), host only:
+//   - page_embedded: the live page is in the binary and polls /slots, /metrics and /v1/load;
+//   - every_page_stands_alone: each page is a whole HTML document with the shared style and script
+//     inside, links to the others and names no external URL (it must work offline);
+//   - page_writes_no_markup: no script ever turns a string into markup or code (no innerHTML,
 //     outerHTML, insertAdjacentHTML, document.write, srcdoc, DOMParser, setHTML, eval, Function,
 //     javascript: URLs, on* attributes or string timers), which is what makes the inline script
 //     safe under the page's Content-Security-Policy;
-//   - content_policy: the policy denies everything by default, lets the page fetch from its own
+//   - content_policy: the policy denies everything by default, lets a page fetch from its own
 //     origin only, and forbids framing;
-//   - keyless_route: GET and HEAD /dashboard are served without the key; other methods, other
+//   - keyless_route: GET and HEAD of a page are served without the key; other methods, other
 //     paths and look-alike paths are not.
 #include "serve/dashboard_page.h"
 
@@ -29,7 +30,7 @@ bool contains(std::string_view text, std::string_view needle) {
 }
 
 void page_embedded() {
-    const std::string_view page = ninfer::serve::dashboard_page();
+    const std::string_view page = ninfer::serve::dashboard_pages().front().html;
     check(!page.empty(), "page_embedded: the page is not empty");
     check(page.substr(0, 15) == "<!doctype html>", "page_embedded: starts with <!doctype html>");
     check(contains(page, "</html>"), "page_embedded: the whole file is embedded");
@@ -44,13 +45,9 @@ void page_embedded() {
             ++failures;
         }
     }
-    check(!contains(page, "http://"), "page_embedded: no http:// URL");
-    check(!contains(page, "https://"), "page_embedded: no https:// URL");
-    check(!contains(page, "//cdn"), "page_embedded: no protocol-relative CDN URL");
 }
 
-void page_writes_no_markup() {
-    const std::string_view page = ninfer::serve::dashboard_page();
+void page_writes_no_markup(std::string_view page) {
     // Every way a script turns a string into markup or code (document.write covers writeln).
     for (const char* sink : {"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
                              "srcdoc", "DOMParser", "parseFromString", "createContextualFragment",
@@ -67,6 +64,24 @@ void page_writes_no_markup() {
           "page_writes_no_markup: a timer given a string of code");
 }
 
+void every_page_stands_alone() {
+    for (const auto& [path, page] : ninfer::serve::dashboard_pages()) {
+        std::printf("%.*s: %zu bytes\n", int(path.size()), path.data(), page.size());
+        check(page.substr(0, 15) == "<!doctype html>" && contains(page, "</html>"),
+              "every_page_stands_alone: a whole HTML document");
+        // The shared style and script are inside, and no marker for them is left.
+        check(contains(page, "--accent:") && contains(page, "function takeKey(") &&
+                  !contains(page, "@include"),
+              "every_page_stands_alone: ui.css and ui.js are put in");
+        check(!contains(page, "http://"), "every_page_stands_alone: no http:// URL");
+        check(!contains(page, "https://"), "every_page_stands_alone: no https:// URL");
+        check(!contains(page, "//cdn"), "every_page_stands_alone: no protocol-relative CDN URL");
+        for (const auto& other : ninfer::serve::dashboard_pages()) {
+            check(contains(page, other.path), "every_page_stands_alone: links to every page");
+        }
+        page_writes_no_markup(page);
+    }
+}
 void content_policy() {
     const std::string_view policy = ninfer::serve::dashboard_content_security_policy();
     check(contains(policy, "default-src 'none'"), "content_policy: default-src 'none'");
@@ -81,6 +96,9 @@ void keyless_route() {
     using ninfer::serve::is_dashboard_request;
     check(is_dashboard_request("GET", "/dashboard"), "keyless_route: GET /dashboard");
     check(is_dashboard_request("HEAD", "/dashboard"), "keyless_route: HEAD /dashboard");
+    check(is_dashboard_request("GET", "/dashboard/history"),
+          "keyless_route: GET /dashboard/history");
+    check(!is_dashboard_request("GET", "/v1/history"), "keyless_route: not the history itself");
     check(!is_dashboard_request("POST", "/dashboard"), "keyless_route: not POST /dashboard");
     check(!is_dashboard_request("DELETE", "/dashboard"), "keyless_route: not DELETE /dashboard");
     check(!is_dashboard_request("get", "/dashboard"), "keyless_route: methods are case-sensitive");
@@ -98,7 +116,7 @@ void keyless_route() {
 
 int main() {
     page_embedded();
-    page_writes_no_markup();
+    every_page_stands_alone();
     content_policy();
     keyless_route();
     if (failures != 0) {
