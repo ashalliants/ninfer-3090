@@ -1957,8 +1957,18 @@ strict tool) together with custom stops is still rejected with HTTP 400 on `stop
 `ignore_eos`).
 Token limits and cancellation can still stop generation: only completed calls are published.
 A later call truncated by the token limit keeps `length`/`max_tokens`/Responses `incomplete` as the
-terminal status. Streaming publishes each completed call in the terminal event sequence;
-arguments are not streamed incrementally.
+terminal status.
+
+**Streaming tool calls.** With tool constraints on (the default for Qwen models), a stream sends each
+function call as it is written: its name first, then its arguments in pieces that join into one JSON
+object. Text arguments, such as the contents of a file, arrive as they are generated; numbers,
+booleans, objects and arrays arrive whole. If the token limit cuts a call, the client has received part
+of its arguments and the terminal status says so (`length`, `max_tokens`, or Responses
+`incomplete` with no `done` event for that call): do not run it. If a model repeats a parameter, the
+streamed JSON repeats the key, and the last value counts. Calls are sent whole at the end of the turn for free
+generation (`tool_constraints:"auto"`), `custom` tools, a call the client's own assistant message
+started, and the models whose tool calls have their own token format (Muse Glimmer, Mistral 5,
+Inkling-2).
 Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep

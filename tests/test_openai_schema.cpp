@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1332,6 +1333,70 @@ int test_aggregate_response() {
     return failures;
 }
 
+int test_streamed_tool_calls() {
+    const auto delta = [](std::uint32_t index, std::string name, std::string text) {
+        return ninfer::OutputDelta{.channel    = ninfer::OutputChannel::ToolCall,
+                                   .text       = std::move(text),
+                                   .tool_index = index,
+                                   .tool_name  = std::move(name)};
+    };
+    GenerationOutcome outcome;
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    outcome.tool_calls    = {{.name = "Write", .arguments_json = R"({"path":"a","text":"b"})"},
+                             {.name = "Read", .arguments_json = "{}"}};
+    const auto run        = [&](const GenerationOutcome& end,
+                                const std::unordered_set<std::string>& custom) {
+        OpenAIChatStream stream(identity(), false, false, false, custom);
+        std::vector<std::string> events{stream.start()};
+        const auto add = [&](std::vector<std::string> more) {
+            events.insert(events.end(), more.begin(), more.end());
+        };
+        add(stream.tool_call_delta(delta(0, "Write", "{")));
+        add(stream.tool_call_delta(delta(0, "", R"("path":"a","text":"b"})")));
+        add(stream.tool_call_delta(delta(1, "Read", "{}")));
+        const std::size_t streamed = events.size();
+        add(stream.finish(end));
+        Json calls = Json::array();
+        std::string reason;
+        for (const std::string& wire : events) {
+            if (wire.starts_with("data: [DONE]")) { continue; }
+            const Json choice = parse_sse(wire)["choices"][0];
+            if (choice["finish_reason"].is_string()) { reason = choice["finish_reason"]; }
+            for (const Json& part : choice["delta"].value("tool_calls", Json::array())) {
+                const std::size_t index = part["index"];
+                while (calls.size() <= index) { calls.push_back(Json{{"ids", 0}, {"text", ""}}); }
+                if (part.contains("id")) {
+                    calls[index]["ids"]  = calls[index]["ids"].get<int>() + 1;
+                    calls[index]["type"] = part["type"];
+                }
+                if (part.contains("function")) {
+                    calls[index]["text"] = calls[index]["text"].get<std::string>() +
+                                           part["function"]["arguments"].get<std::string>();
+                }
+            }
+        }
+        return std::tuple(calls, reason, streamed);
+    };
+    const auto [calls, reason, streamed] = run(outcome, {});
+    int failures =
+        check(streamed == 4 && calls.size() == 2 && calls[0]["ids"] == 1 && calls[1]["ids"] == 1 &&
+                  calls[0]["text"] == outcome.tool_calls[0].arguments_json &&
+                  calls[1]["text"] == "{}" && reason == "tool_calls",
+              "streamed Chat tool calls do not join up to the calls");
+    GenerationOutcome input                          = outcome;
+    input.tool_calls[0].arguments_json               = R"({"input":"raw"})";
+    const auto [mixed, mixed_reason, mixed_streamed] = run(input, {"Write"});
+    failures += check(mixed_streamed == 2 && mixed.size() == 2 && mixed[0]["type"] == "custom" &&
+                          mixed[0]["ids"] == 1 && mixed[1]["text"] == "{}",
+                      "a custom tool beside a streamed function was lost or sent twice");
+    GenerationOutcome cut = outcome;
+    cut.finish_reason     = ninfer::FinishReason::OutputLimit;
+    cut.tool_calls.clear();
+    failures += check(std::get<1>(run(cut, {})) == "length",
+                      "a cut streamed call does not finish with length");
+    return failures;
+}
+
 int test_stream_response() {
     int failures = 0;
     OpenAIChatStream stream(identity(), true);
@@ -1813,6 +1878,7 @@ int main() {
     failures += test_logprobs_request();
     failures += test_logprobs_response();
     failures += test_aggregate_response();
+    failures += test_streamed_tool_calls();
     failures += test_stream_response();
     failures += test_custom_tool_responses();
     failures += test_stream_observations();

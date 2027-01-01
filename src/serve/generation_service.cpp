@@ -303,6 +303,8 @@ public:
         deliver([&] {
             if (delta.channel == ninfer::OutputChannel::Reasoning) {
                 if (sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
+            } else if (delta.channel == ninfer::OutputChannel::ToolCall) {
+                if (sink_->on_tool_call) { sink_->on_tool_call(delta); }
             } else {
                 if (sink_->on_content) { sink_->on_content(delta.text); }
             }

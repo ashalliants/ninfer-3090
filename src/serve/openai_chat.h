@@ -60,6 +60,8 @@ public:
     void note_timing(const ninfer::GenerationTimingObservation& timing);
     std::string reasoning_delta(const std::string& text);
     std::string content_delta(const std::string& text);
+    // A custom tool's input is not JSON, so finish() sends those calls whole.
+    std::vector<std::string> tool_call_delta(const ninfer::OutputDelta& delta);
     std::vector<std::string> finish(const GenerationOutcome& outcome);
 
 private:
@@ -67,6 +69,7 @@ private:
 
     OpenAIChatResponseIdentity identity_;
     std::unordered_set<std::string> custom_tools_;
+    std::unordered_set<std::uint32_t> streamed_calls_; // by index
     std::string reasoning_;
     std::string content_;
     std::optional<ninfer::GenerationTimingObservation> live_timing_;

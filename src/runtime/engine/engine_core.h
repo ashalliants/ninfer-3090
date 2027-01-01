@@ -1204,9 +1204,13 @@ private:
             std::lock_guard lock(request->mutex);
             if (streaming && timing) { request->events.emplace_back(std::move(*timing)); }
             for (OutputDelta& delta : output) {
-                std::string& full = delta.channel == OutputChannel::Reasoning ? request->reasoning
-                                                                              : request->content;
-                full += delta.text;
+                // The result's tool_calls carry what the ToolCall deltas stream.
+                if (delta.channel != OutputChannel::ToolCall) {
+                    std::string& full = delta.channel == OutputChannel::Reasoning
+                                            ? request->reasoning
+                                            : request->content;
+                    full += delta.text;
+                }
                 if (streaming) { request->events.emplace_back(std::move(delta)); }
             }
         }

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -429,10 +430,39 @@ public:
                           Json{{"output_index", message_index}, {"item", item}}))};
     }
 
+    struct Call {
+        std::string item_id;
+        std::string call_id;
+        int output_index = 0;
+        ninfer::GeneratedToolCall call;
+        std::size_t position = 0; // in the outcome's tool_calls
+    };
+
+    std::string arguments_delta(const std::string& item_id, int output_index,
+                                const std::string& text) {
+        return sse(
+            event("response.function_call_arguments.delta",
+                  Json{{"item_id", item_id}, {"output_index", output_index}, {"delta", text}}));
+    }
+
+    std::vector<std::string> close_call(const Call& done) {
+        Json arguments = {{"item_id", done.item_id},
+                          {"output_index", done.output_index},
+                          {"arguments", done.call.arguments_json}};
+        add_wire_function_identity(arguments, request, done.call.name);
+        return {sse(event("response.function_call_arguments.done", std::move(arguments))),
+                sse(event("response.output_item.done",
+                          Json{{"output_index", done.output_index},
+                               {"item", tool_call_item(request, done.call, done.item_id,
+                                                       done.call_id, "completed", false)}}))};
+    }
+
     std::string id;
     std::int64_t created_at = 0;
     OpenAIResponsesCreateRequest request;
     OpenAIResponsesRuntimeValues runtime;
+    std::optional<Call> open_call; // the function call being streamed
+    bool calls_held        = false;
     std::uint64_t sequence = 0;
     int next_output_index  = 0;
     int reasoning_index    = -1;
@@ -505,6 +535,48 @@ std::vector<std::string> OpenAIResponsesEventStream::content_delta(const std::st
     return events;
 }
 
+std::vector<std::string>
+OpenAIResponsesEventStream::tool_call_delta(const ninfer::OutputDelta& delta) {
+    if (!impl_->started || impl_->finish_built) {
+        throw std::logic_error("invalid tool-call delta event state");
+    }
+    std::vector<std::string> events;
+    const auto append = [&](std::vector<std::string> more) {
+        events.insert(events.end(), std::make_move_iterator(more.begin()),
+                      std::make_move_iterator(more.end()));
+    };
+    if (!delta.tool_name.empty()) {
+        append(impl_->close_reasoning(impl_->reasoning_text));
+        append(impl_->close_message(impl_->content_text));
+        if (impl_->open_call) { append(impl_->close_call(*impl_->open_call)); }
+        impl_->open_call.reset();
+        // finish() sends a custom call, and every call after it so that the items keep their order.
+        impl_->calls_held |= is_custom_tool(impl_->request, delta.tool_name);
+        if (impl_->calls_held) { return events; }
+        impl_->open_call = Impl::Call{.item_id      = new_openai_response_item_id("fc"),
+                                      .call_id      = new_openai_response_item_id("call"),
+                                      .output_index = impl_->next_output_index++,
+                                      .call         = {.name = delta.tool_name},
+                                      .position     = delta.tool_index};
+        ItemIds& ids     = impl_->ids;
+        ids.function_calls.resize(delta.tool_index + 1);
+        ids.call_ids.resize(delta.tool_index + 1);
+        ids.function_calls[delta.tool_index] = impl_->open_call->item_id;
+        ids.call_ids[delta.tool_index]       = impl_->open_call->call_id;
+        events.push_back(sse(impl_->event(
+            "response.output_item.added",
+            Json{{"output_index", impl_->open_call->output_index},
+                 {"item",
+                  tool_call_item(impl_->request, impl_->open_call->call, impl_->open_call->item_id,
+                                 impl_->open_call->call_id, "in_progress", true)}})));
+    }
+    if (!impl_->open_call) { return events; }
+    impl_->open_call->call.arguments_json += delta.text;
+    events.push_back(impl_->arguments_delta(impl_->open_call->item_id,
+                                            impl_->open_call->output_index, delta.text));
+    return events;
+}
+
 OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationOutcome& outcome) {
     if (!impl_->started || impl_->finish_built) {
         throw std::logic_error("invalid Responses stream finish state");
@@ -552,14 +624,21 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
         append(impl_->close_message(outcome.text, item_status));
     }
 
-    impl_->ids.function_calls.reserve(outcome.tool_calls.size());
-    impl_->ids.call_ids.reserve(outcome.tool_calls.size());
-    for (const ninfer::GeneratedToolCall& call : outcome.tool_calls) {
-        const bool custom         = is_custom_tool(impl_->request, call.name);
+    // A streamed call the token limit cut is not in the outcome. It gets no done event, so no
+    // client takes it for a call to run; the incomplete response says why it stops.
+    if (impl_->open_call && impl_->open_call->position < outcome.tool_calls.size()) {
+        append(impl_->close_call(*impl_->open_call));
+    }
+    impl_->ids.function_calls.resize(outcome.tool_calls.size());
+    impl_->ids.call_ids.resize(outcome.tool_calls.size());
+    for (std::size_t position = 0; position < outcome.tool_calls.size(); ++position) {
+        if (!impl_->ids.function_calls[position].empty()) { continue; } // streamed
+        const ninfer::GeneratedToolCall& call = outcome.tool_calls[position];
+        const bool custom                     = is_custom_tool(impl_->request, call.name);
         const std::string item_id = new_openai_response_item_id(custom ? "ctc" : "fc");
         const std::string call_id = new_openai_response_item_id("call");
-        impl_->ids.function_calls.push_back(item_id);
-        impl_->ids.call_ids.push_back(call_id);
+        impl_->ids.function_calls[position]   = item_id;
+        impl_->ids.call_ids[position]         = call_id;
         const int output_index = impl_->next_output_index++;
         finished.events_before_terminal.push_back(sse(impl_->event(
             "response.output_item.added",
@@ -586,26 +665,10 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
             continue;
         }
         if (!call.arguments_json.empty()) {
-            finished.events_before_terminal.push_back(sse(impl_->event(
-                "response.function_call_arguments.delta", Json{{"item_id", item_id},
-                                                               {"output_index", output_index},
-                                                               {"delta", call.arguments_json}})));
+            finished.events_before_terminal.push_back(
+                impl_->arguments_delta(item_id, output_index, call.arguments_json));
         }
-        Json arguments_done = {{"item_id", item_id},
-                               {"output_index", output_index},
-                               {"arguments", call.arguments_json}};
-        add_wire_function_identity(arguments_done, impl_->request, call.name);
-        finished.events_before_terminal.push_back(
-            sse(impl_->event("response.function_call_arguments.done", std::move(arguments_done))));
-        Json done_item = {{"id", item_id},
-                          {"type", "function_call"},
-                          {"status", "completed"},
-                          {"call_id", call_id},
-                          {"arguments", call.arguments_json}};
-        add_wire_function_identity(done_item, impl_->request, call.name);
-        finished.events_before_terminal.push_back(
-            sse(impl_->event("response.output_item.done",
-                             Json{{"output_index", output_index}, {"item", done_item}})));
+        append(impl_->close_call({item_id, call_id, output_index, call}));
     }
 
     finished.response = build_response(impl_->id, impl_->created_at, impl_->request, impl_->runtime,

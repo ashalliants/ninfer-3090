@@ -1083,6 +1083,7 @@ PublishedOutput OutputSession::commit_preview() {
         return output;
     }
 
+    std::vector<OutputDelta> tool_deltas;
     for (OutputDelta& delta : output) {
         if (delta.channel == OutputChannel::Content) {
             impl_->saw_content |= !delta.text.empty();
@@ -1092,6 +1093,9 @@ PublishedOutput OutputSession::commit_preview() {
                                                           : ConstraintOutputBranch::Content;
             if (!impl_->combined || impl_->branch == ConstraintOutputBranch::Tools)
                 delta.text = impl_->tool_call_output.feed(delta.text);
+            for (OutputDelta& call : impl_->tool_call_output.take_tool_deltas()) {
+                tool_deltas.push_back(std::move(call));
+            }
         } else if (delta.channel == OutputChannel::Reasoning && impl_->collect_open_reasoning) {
             impl_->open_reasoning.append(delta.text);
         }
@@ -1127,6 +1131,8 @@ PublishedOutput OutputSession::commit_preview() {
             }
         }
     }
+    // Nothing but further calls follows a streamed call, so its deltas end the round's output.
+    for (OutputDelta& call : tool_deltas) { output.push_back(std::move(call)); }
     return output;
 }
 

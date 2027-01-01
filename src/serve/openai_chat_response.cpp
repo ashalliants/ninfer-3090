@@ -140,8 +140,7 @@ const char* finish_reason(const GenerationOutcome& outcome) {
 }
 
 // The message's tool_calls, or with `include_index` the stream delta's: a function call carries its
-// JSON arguments, a custom tool call its free-form input. A stream sends every call whole in one
-// delta, so the delta and the aggregate entry carry the same text.
+// JSON arguments, a custom tool call its free-form input.
 Json tool_calls_json(const std::vector<ninfer::GeneratedToolCall>& calls,
                      const std::unordered_set<std::string>& custom_tools, bool include_index) {
     Json output = Json::array();
@@ -360,6 +359,26 @@ std::string OpenAIChatStream::content_delta(const std::string& text) {
     return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json());
 }
 
+std::vector<std::string> OpenAIChatStream::tool_call_delta(const ninfer::OutputDelta& delta) {
+    if (!started_ || finished_) {
+        throw std::logic_error("invalid OpenAI Chat tool-call delta state");
+    }
+    Json call{{"index", delta.tool_index}};
+    if (!delta.tool_name.empty()) {
+        if (custom_tools_.contains(delta.tool_name)) { return {}; }
+        streamed_calls_.insert(delta.tool_index);
+        call["id"]       = new_openai_chat_tool_call_id();
+        call["type"]     = "function";
+        call["function"] = Json{{"name", delta.tool_name}, {"arguments", delta.text}};
+    } else if (streamed_calls_.contains(delta.tool_index)) {
+        call["function"] = Json{{"arguments", delta.text}};
+    } else {
+        return {};
+    }
+    return {chunk(identity_, Json{{"tool_calls", Json::array({std::move(call)})}}, nullptr,
+                  include_usage_, live_timings_json())};
+}
+
 std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outcome) {
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat stream finish state");
@@ -387,10 +406,16 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     }
 
     if (!outcome.tool_calls.empty()) {
-        events.push_back(
-            chunk(identity_,
-                  Json{{"tool_calls", tool_calls_json(outcome.tool_calls, custom_tools_, true)}},
-                  nullptr, include_usage_, output_timings));
+        Json whole = Json::array();
+        for (Json& call : tool_calls_json(outcome.tool_calls, custom_tools_, true)) {
+            if (!streamed_calls_.contains(call["index"].get<std::uint32_t>())) {
+                whole.push_back(std::move(call));
+            }
+        }
+        if (!whole.empty()) {
+            events.push_back(chunk(identity_, Json{{"tool_calls", std::move(whole)}}, nullptr,
+                                   include_usage_, output_timings));
+        }
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome), include_usage_,
                                include_usage_ ? Json(nullptr) : final_timings,
                                include_usage_ ? Json(nullptr) : constraint));

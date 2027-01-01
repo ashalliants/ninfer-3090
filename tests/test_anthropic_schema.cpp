@@ -962,6 +962,69 @@ int test_omitted_thinking_restore() {
     return failures;
 }
 
+int test_streamed_tool_calls() {
+    const auto delta = [](std::uint32_t index, std::string name, std::string text) {
+        return ninfer::OutputDelta{.channel    = ninfer::OutputChannel::ToolCall,
+                                   .text       = std::move(text),
+                                   .tool_index = index,
+                                   .tool_name  = std::move(name)};
+    };
+    GenerationOutcome outcome;
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    outcome.tool_calls    = {{.name = "Write", .arguments_json = R"({"path":"a","text":"b"})"},
+                             {.name = "Read", .arguments_json = "{}"}};
+    const auto run        = [&](const GenerationOutcome& end) {
+        AnthropicMessagesStream stream(make_anthropic_response_identity("req", "m"), 0);
+        std::vector<std::string> events{stream.start()};
+        const auto add = [&](std::vector<std::string> more) {
+            events.insert(events.end(), more.begin(), more.end());
+        };
+        add(stream.content_delta("Writing."));
+        add(stream.tool_call_delta(delta(0, "Write", "{")));
+        add(stream.tool_call_delta(delta(0, "", R"("path":"a","text":"b"})")));
+        add(stream.tool_call_delta(delta(1, "Read", "{}")));
+        add(stream.finish(end));
+        // Blocks open and close one at a time, with consecutive indices.
+        Json blocks = Json::array();
+        bool open   = false;
+        std::string stop;
+        for (const std::string& wire : events) {
+            const Json event       = parse_event(wire);
+            const std::string type = event.at("type");
+            if (type == "content_block_start") {
+                if (open || event.at("index") != blocks.size()) { return std::pair(Json(), stop); }
+                open = true;
+                blocks.push_back(event.at("content_block"));
+                blocks.back()["json"] = "";
+            } else if (type == "content_block_stop") {
+                if (!open || event.at("index") != blocks.size() - 1) {
+                    return std::pair(Json(), stop);
+                }
+                open = false;
+            } else if (type == "content_block_delta" && event["delta"].contains("partial_json")) {
+                blocks.back()["json"] = blocks.back()["json"].get<std::string>() +
+                                        event["delta"]["partial_json"].get<std::string>();
+            } else if (type == "message_delta") {
+                stop = event["delta"]["stop_reason"];
+            }
+        }
+        return std::pair(open ? Json() : blocks, stop);
+    };
+    outcome.text              = "Writing.";
+    const auto [blocks, stop] = run(outcome);
+    int failures = check(blocks.size() == 3 && blocks[1]["type"] == "tool_use" &&
+                             blocks[1]["name"] == "Write" && blocks[1]["id"] != blocks[2]["id"] &&
+                             blocks[1]["json"] == outcome.tool_calls[0].arguments_json &&
+                             blocks[2]["json"] == "{}" && stop == "tool_use",
+                         "streamed Anthropic tool_use blocks do not join up to the calls");
+    outcome.finish_reason = ninfer::FinishReason::OutputLimit;
+    outcome.tool_calls.pop_back();
+    const auto [partial, cut] = run(outcome);
+    failures += check(partial.size() == 3 && cut == "max_tokens",
+                      "a cut streamed tool_use block was left open or lost its stop reason");
+    return failures;
+}
+
 int test_reasoning_store() {
     ninfer::serve::AnthropicReasoningStore store(2, 1 << 20);
     store.put("a", "one");
@@ -1277,6 +1340,7 @@ int main() {
     failures += test_thinking_and_count_tokens();
     failures += test_thinking_history_transport_metadata();
     failures += test_omitted_thinking_restore();
+    failures += test_streamed_tool_calls();
     failures += test_reasoning_store();
     failures += test_content_and_cache_hints();
     failures += test_aggregate_and_errors();

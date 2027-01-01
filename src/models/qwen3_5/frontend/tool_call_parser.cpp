@@ -1128,6 +1128,162 @@ ToolCallRepair tool_call_repair(bool tolerant, FinishReason reason) noexcept {
                                              : ToolCallRepair::CompleteCalls;
 }
 
+void ToolCallStreamer::feed(std::string_view text, const ToolCallOutputContract& contract,
+                            std::vector<OutputDelta>& out) {
+    constexpr std::string_view kCallOpen       = "<tool_call>\n<function=";
+    constexpr std::string_view kCallClose      = "</function>\n</tool_call>";
+    constexpr std::string_view kParameterOpen  = "<parameter=";
+    constexpr std::string_view kParameterClose = "\n</parameter>";
+    pending_.append(text);
+    std::size_t at  = 0;
+    const auto emit = [&](const std::string& json) {
+        if (json.empty()) { return; }
+        if (!out.empty() && out.back().tool_index == index_) {
+            out.back().text += json;
+        } else {
+            out.push_back({.channel = OutputChannel::ToolCall, .text = json, .tool_index = index_});
+        }
+    };
+    const auto key = [&] { return (std::exchange(first_, false) ? "" : ",") + key_; };
+    // Each state consumes what it can decide and returns false to wait for more text.
+    const auto step = [&]() -> bool {
+        const std::string_view rest = std::string_view(pending_).substr(at);
+        switch (state_) {
+        case State::Call: {
+            const std::size_t open = rest.find(kCallOpen);
+            if (open == std::string_view::npos) { return false; }
+            const std::size_t begin = open + kCallOpen.size();
+            const std::size_t end   = rest.find(">\n", begin);
+            if (end == std::string_view::npos) { return false; }
+            const std::string_view name = rest.substr(begin, end - begin);
+            tool_                       = find_tool_contract(contract, name);
+            if (tool_ == nullptr) {
+                state_ = State::Stopped;
+                return false;
+            }
+            out.push_back({.channel    = OutputChannel::ToolCall,
+                           .text       = "{",
+                           .tool_index = index_,
+                           .tool_name  = std::string(name)});
+            first_ = true;
+            at += end + 2;
+            state_ = State::Parameter;
+            return true;
+        }
+        case State::Parameter: {
+            if (rest.starts_with(kCallClose)) {
+                emit("}");
+                ++index_;
+                at += kCallClose.size();
+                state_ = State::Call;
+                return true;
+            }
+            const std::size_t end = rest.find(">\n");
+            if (!rest.starts_with(kParameterOpen) || end == std::string_view::npos) {
+                return false;
+            }
+            const std::string_view name =
+                rest.substr(kParameterOpen.size(), end - kParameterOpen.size());
+            parameter_ = find_parameter_contract(*tool_, name);
+            key_       = encode_json_string(name) + ":";
+            at += end + 2;
+            const bool is_text = parameter_ != nullptr &&
+                                 (parameter_->encoding == Contract::Encoding::RawString ||
+                                  (parameter_->encoding != Contract::Encoding::Json &&
+                                   parameter_->policy == NormalizationPolicy::DeclaredTypes &&
+                                   admits_type(parameter_->types, SchemaType::String)));
+            state_             = is_text ? State::Text : State::Value;
+            scanned_           = 0;
+            quoted_            = false;
+            return true;
+        }
+        case State::Text: {
+            const bool raw = parameter_->encoding == Contract::Encoding::RawString;
+            if (!quoted_ && !raw && admits_type(parameter_->types, SchemaType::Null)) {
+                for (const std::string_view null : {"null\n</parameter>", "null\r\n</parameter>"}) {
+                    if (rest.starts_with(null)) {
+                        emit(key() + "null");
+                        at += null.size();
+                        state_ = State::ValueEnd;
+                        return true;
+                    }
+                    if (null.starts_with(rest)) { return false; }
+                }
+            }
+            if (!std::exchange(quoted_, true)) { emit(key() + "\""); }
+            const std::size_t close = rest.find(kParameterClose);
+            std::string_view value  = rest.substr(0, close);
+            if (close == std::string_view::npos) {
+                // Hold what may turn out to be the closing tag and its line break.
+                std::size_t hold = 0;
+                for (const std::string_view tag : {"\n</parameter>", "\r\n</parameter>"}) {
+                    for (std::size_t n = std::min(tag.size(), value.size()); n > hold; --n) {
+                        if (value.ends_with(tag.substr(0, n))) { hold = n; }
+                    }
+                }
+                value.remove_suffix(hold);
+                // And a character whose last bytes are still to come.
+                std::size_t lead = value.size();
+                while (lead > 0 && value.size() - lead < 3 &&
+                       (static_cast<unsigned char>(value[lead - 1]) & 0xC0U) == 0x80U) {
+                    --lead;
+                }
+                if (lead > 0) {
+                    const auto byte          = static_cast<unsigned char>(value[lead - 1]);
+                    const std::size_t length = byte >= 0xF0U   ? 4
+                                               : byte >= 0xE0U ? 3
+                                               : byte >= 0xC0U ? 2
+                                                               : 1;
+                    if (value.size() - (lead - 1) < length) { value = value.substr(0, lead - 1); }
+                }
+            } else if (!raw && value.ends_with('\r')) {
+                value.remove_suffix(1);
+            }
+            const std::string json = encode_json_string(value);
+            emit(json.substr(1, json.size() - 2));
+            if (close == std::string_view::npos) {
+                at += value.size();
+                return false;
+            }
+            emit("\"");
+            at += close + kParameterClose.size();
+            state_ = State::ValueEnd;
+            return true;
+        }
+        case State::Value: {
+            const std::size_t close = rest.find(kParameterClose, scanned_);
+            if (close == std::string_view::npos) {
+                scanned_ = rest.size() - std::min(rest.size(), kParameterClose.size() - 1);
+                return false;
+            }
+            const std::string_view value = rest.substr(0, close);
+            if (parameter_ != nullptr && parameter_->encoding == Contract::Encoding::Json) {
+                emit(key() + std::string(value));
+            } else {
+                const NormalizedParameter normalized =
+                    normalize_parameter("\n" + std::string(value) + "\n", parameter_);
+                if (normalized.disposition != ParameterNormalization::Omitted) {
+                    emit(key() + normalized.json_value);
+                }
+            }
+            at += close + kParameterClose.size();
+            state_ = State::ValueEnd;
+            return true;
+        }
+        case State::ValueEnd:
+            if (rest.empty()) { return false; }
+            ++at; // the line break after the closing tag
+            state_ = State::Parameter;
+            return true;
+        case State::Stopped:
+            return false;
+        }
+        return false;
+    };
+    while (step()) {}
+    pending_.erase(0, at);
+}
+
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                                              std::size_t max_tool_name_length, bool tolerant)
     : contract_(std::move(contract)), max_tool_name_length_(max_tool_name_length),
@@ -1140,6 +1296,7 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     fed_content_ = true;
     if (saw_tool_marker_) {
         tool_region_.append(text);
+        if (streams_calls_) { streamer_.feed(text, *contract_, tool_deltas_); }
         return {};
     }
 
@@ -1173,6 +1330,9 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
                 pending_tag_.clear();
                 tool_region_.append(text.substr(index + 1));
                 saw_tool_marker_ = true;
+                // A region that finish() returns as quoted text must not have been streamed.
+                streams_calls_ = tool_call_only && (contract_->required || !region_quoted());
+                if (streams_calls_) { streamer_.feed(tool_region_, *contract_, tool_deltas_); }
                 break;
             }
             if (is_prefix_of_any_marker(pending_tag_, tool_call_only)) { continue; }
@@ -1200,8 +1360,17 @@ std::string ToolCallOutputDecoder::feed(std::string_view text) {
     return visible;
 }
 
+bool ToolCallOutputDecoder::region_quoted() const {
+    MarkdownCodeTracker before_marker = region_code_;
+    before_marker.feed(std::string_view(tool_region_).substr(0, tool_region_.find(kToolOpen)));
+    return before_marker.in_code();
+}
+
 void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
     (void)feed(prefix);
+    // The client wrote the start of this call, so it is published whole at the end.
+    streams_calls_ = false;
+    tool_deltas_.clear();
     if (contract_ && contract_->constrained && saw_tool_marker_) {
         std::vector<GeneratedToolCall> calls;
         ToolCallParseDiagnostics diagnostics;
@@ -1269,9 +1438,7 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
         // region is a quoted example: it becomes content, so a client never executes it. A
         // required or named choice must call, so its region stays structured.
         if (!contract_->required) {
-            MarkdownCodeTracker before_marker = region_code_;
-            before_marker.feed(std::string_view(tool_region_).substr(0, tool_region_.find(kToolOpen)));
-            if (before_marker.in_code()) {
+            if (region_quoted()) {
                 std::string text = std::move(tool_region_);
                 text.erase(0, std::min(continuation_withheld_bytes_, text.size()));
                 continuation_withheld_bytes_ = 0;

@@ -12,6 +12,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -674,6 +675,62 @@ int test_tools_and_effective_subset() {
             ordered_prompt.options.tool_jsons.front() ==
                 R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Responses changed tool-schema member order before PromptInput");
+    return failures;
+}
+
+int test_streamed_tool_calls() {
+    const auto delta = [](std::uint32_t index, std::string name, std::string text) {
+        return ninfer::OutputDelta{.channel    = ninfer::OutputChannel::ToolCall,
+                                   .text       = std::move(text),
+                                   .tool_index = index,
+                                   .tool_name  = std::move(name)};
+    };
+    GenerationOutcome outcome;
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    outcome.tool_calls    = {{.name = "Write", .arguments_json = R"({"path":"a","text":"b"})"},
+                             {.name = "Read", .arguments_json = "{}"}};
+    const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", "x"}, {"stream", true}}, limits());
+    const auto run = [&](const GenerationOutcome& end) {
+        OpenAIResponsesEventStream stream("resp", 1, request, {});
+        std::vector<std::string> events = stream.start();
+        const auto add                  = [&](std::vector<std::string> more) {
+            events.insert(events.end(), more.begin(), more.end());
+        };
+        add(stream.content_delta("Writing."));
+        add(stream.tool_call_delta(delta(0, "Write", "{")));
+        add(stream.tool_call_delta(delta(0, "", R"("path":"a","text":"b"})")));
+        add(stream.tool_call_delta(delta(1, "Read", "{}")));
+        OpenAIResponsesStreamFinish finished = stream.finish(end);
+        add(finished.events_before_terminal);
+        Json joined = Json::object(), done = Json::array();
+        for (const std::string& wire : events) {
+            const Json event = parse_event(wire);
+            if (event.at("type") == "response.function_call_arguments.delta") {
+                std::string& text =
+                    joined[event.at("item_id").get<std::string>()].is_null()
+                        ? (joined[event.at("item_id").get<std::string>()] = "")
+                              .get_ref<std::string&>()
+                        : joined[event.at("item_id").get<std::string>()].get_ref<std::string&>();
+                text += event.at("delta").get<std::string>();
+            } else if (event.at("type") == "response.output_item.done") {
+                done.push_back(event.at("item"));
+            }
+        }
+        return std::tuple(joined, done, finished.response.body.at("output"));
+    };
+    outcome.text                      = "Writing.";
+    const auto [joined, done, output] = run(outcome);
+    int failures          = check(done.size() == 3 && done == output && joined.size() == 2 &&
+                                      joined[done[1]["id"].get<std::string>()] ==
+                                          outcome.tool_calls[0].arguments_json &&
+                                      done[2]["arguments"] == "{}",
+                                  "streamed Responses calls differ from the response's output");
+    outcome.finish_reason = ninfer::FinishReason::OutputLimit;
+    outcome.tool_calls.pop_back();
+    const auto [cut_text, cut_done, cut_output] = run(outcome);
+    failures += check(cut_text.size() == 2 && cut_done.size() == 2 && cut_output.size() == 2,
+                      "a cut streamed call was reported as done");
     return failures;
 }
 
@@ -2124,6 +2181,7 @@ int main() {
     failures += test_response_output_history_round_trip();
     failures += test_assistant_item_boundaries_and_errors();
     failures += test_tools_and_effective_subset();
+    failures += test_streamed_tool_calls();
     failures += test_namespace_tools();
     failures += test_custom_tools();
     failures += test_explicit_rejections();

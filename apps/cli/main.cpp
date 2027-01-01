@@ -101,6 +101,7 @@ public:
     void timing(ninfer::GenerationTimingObservation) override {}
 
     void publish(ninfer::OutputDelta delta) override {
+        if (delta.channel == ninfer::OutputChannel::ToolCall) { return; }
         std::ostream& output =
             delta.channel == ninfer::OutputChannel::Reasoning ? std::cerr : std::cout;
         output << delta.text;

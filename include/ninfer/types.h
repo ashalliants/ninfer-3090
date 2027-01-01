@@ -1184,6 +1184,7 @@ struct ResolvedSamplingParameters {
 enum class OutputChannel : std::uint8_t {
     Content,
     Reasoning,
+    ToolCall, // streamed deltas only: a generated call's arguments, as JSON text
 };
 
 struct StopString {
@@ -1650,6 +1651,10 @@ enum class FinishReason : std::uint8_t {
 struct OutputDelta {
     OutputChannel channel = OutputChannel::Content;
     std::string text;
+    // ToolCall deltas: the call's position in GenerationResult::tool_calls, and its name on the
+    // call's first delta (empty on the others).
+    std::uint32_t tool_index = 0;
+    std::string tool_name;
 };
 
 // Where a submitted request stands before its consumer calls GenerationHandle::wait.
