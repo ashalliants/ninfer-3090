@@ -17,6 +17,7 @@
 
 #include "serve/history_store.h"
 #include "serve/http_security.h"
+#include "serve/idempotent_replies.h"
 #include "serve/model_registry.h"
 #include "serve/routed_model.h"
 #include "serve/serve_options.h"
@@ -156,6 +157,8 @@ private:
     std::shared_ptr<spdlog::logger> logger_;
     std::shared_ptr<HistoryStore> history_;
     ResponseOwners response_owners_;
+    // Destroyed after server_, whose connections read from it; listen() stops it.
+    IdempotentReplies replies_;
     httplib::Server server_;
 };
 

@@ -5,6 +5,7 @@
 #include "serve/generation_service.h"
 #include "serve/history_recorder.h"
 #include "serve/http_security.h"
+#include "serve/idempotent_replies.h"
 #include "serve/load_report.h"
 #include "serve/metrics.h"
 #include "serve/openai_common.h"
@@ -44,6 +45,12 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const ServeOptions
 
 // GET for each browser page (serve/dashboard_page.h), with its Content-Security-Policy and nosniff.
 void register_dashboard_routes(httplib::Server& server);
+
+// GET /v1/replies and POST /v1/replies/cancel, which collect and stop a reply by its
+// Idempotency-Key, and the error writer `replies` is made with.
+void register_reply_routes(httplib::Server& server, IdempotentReplies& replies);
+void refuse_reply(const httplib::Request& request, httplib::Response& response, int status,
+                  const std::string& code, const std::string& message);
 
 [[nodiscard]] bool matches_bearer_credential(std::string_view authorization,
                                              std::string_view api_key) noexcept;
@@ -208,6 +215,9 @@ private:
     std::shared_ptr<HistoryStore> history_;
     // Set by attach() with --history; it reads service_, so it stops before listen() returns.
     std::unique_ptr<HistoryRecorder> history_recorder_;
+    // Destroyed after server_ (its connections read from it); listen() stops it while service_ is
+    // still there.
+    IdempotentReplies replies_;
     httplib::Server server_;
     std::atomic<std::uint64_t> request_seq_{0};
     std::mutex stats_mutex_;

@@ -405,7 +405,7 @@ static_assert(std::ranges::is_sorted(kSettings));
 
 // Options about the address, keys, logs, request defaults and files: they say nothing about how the
 // engine is laid out.
-constexpr std::array<std::string_view, 40> kNeutral{"admin-key",
+constexpr std::array<std::string_view, 41> kNeutral{"admin-key",
                                                     "allowed-host",
                                                     "api-key",
                                                     "chat-template",
@@ -436,6 +436,7 @@ constexpr std::array<std::string_view, 40> kNeutral{"admin-key",
                                                     "preserve-thinking",
                                                     "reasoning-effort",
                                                     "reasoning-loop",
+                                                    "reply-replay-mib",
                                                     "request-log-jsonl",
                                                     "request-log-lossy-detail",
                                                     "response-store-max-mib",

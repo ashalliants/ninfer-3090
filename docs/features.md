@@ -46,6 +46,7 @@ The server supports:
 - a live dashboard page at `GET /dashboard`: throughput, draft acceptance, lanes, a request timeline, GPU
   readings, and the served models (loadable in router mode) with copy-paste client settings and a test message ([docs](serving.md#dashboard));
 - a chat page at `GET /chat`, with pictures, files and chats kept in the browser ([docs](serving.md#chat-page));
+- replies that survive a dropped connection: a request with an `Idempotency-Key` runs once, and can be collected again for 10 minutes ([docs](serving.md#lost-connections-and-repeated-requests));
 - an optional history of requests, tokens, speeds and energy that survives restarts, in one size-limited file,
   with its own page (`--history`, [docs](serving.md#history));
 - prompt-rendered function tools and parsed tool calls (returned to the client, not executed), with

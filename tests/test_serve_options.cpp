@@ -1877,7 +1877,7 @@ int main() {
     }
 
     for (const std::string option : {"--max-request-mib", "--media-cache-mib", "--media-live-mib",
-                                     "--response-store-max-mib"}) {
+                                     "--response-store-max-mib", "--reply-replay-mib"}) {
         bool fractional_mib_rejected = false;
         try {
             (void)parse({"ninfer-serve", "model.ninfer", option, "1.5"});
@@ -2189,6 +2189,10 @@ int main() {
     failures += check(response_store.response_store_max_records == 42 &&
                           response_store.response_store_max_bytes == (8ULL << 20),
                       "Responses store limits did not reach serving options");
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).reply_replay_bytes == (64ULL << 20) &&
+                          parse({"ninfer-serve", "model.ninfer", "--reply-replay-mib", "0"})
+                                  .reply_replay_bytes == 0,
+                      "the reply replay limit did not reach serving options");
 
     const ServeOptions sampling =
         parse({"ninfer-serve", "model.ninfer", "--temperature", "0", "--top-p", "0.9", "--top-k",

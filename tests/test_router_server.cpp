@@ -969,6 +969,69 @@ void client_disconnects() {
     expect(eventually([&] { return rig.leases("b") == 0; }), "and releases its lease");
 }
 
+// A keyed reply is the router's: its model stays leased after the client drops, sees one request
+// without the key, and hears of a cancel.
+void a_keyed_reply_outlives_its_client() {
+    std::atomic<bool> go{false}, model_saw_close{false};
+    Rig rig(kTwoModels, {}, false, [&](const std::string&, Upstream& upstream) {
+        upstream.server.Post("/v1/chat/completions", [&](const httplib::Request& req,
+                                                         httplib::Response& res) {
+            upstream.note(req);
+            res.set_chunked_content_provider(
+                "text/event-stream", [&, started = false](size_t, httplib::DataSink& sink) mutable {
+                    if (!started) {
+                        started = true;
+                        return sink.write("one ", 4);
+                    }
+                    if (!go) {
+                        std::this_thread::sleep_for(5ms);
+                        return true;
+                    }
+                    if (!sink.write("two", 3)) { return false; }
+                    sink.done();
+                    return true;
+                },
+                [&](bool complete) {
+                    if (!complete) { model_saw_close = true; }
+                });
+        });
+    });
+    const auto ask_and_drop = [&](const std::string& key) {
+        auto client = rig.client();
+        httplib::Request request;
+        request.method = "POST";
+        request.path   = "/v1/chat/completions";
+        request.body   = R"({"model":"a"})";
+        request.headers.emplace("Idempotency-Key", key);
+        request.content_receiver = [](const char*, size_t, size_t, size_t) { return false; };
+        httplib::Response response;
+        httplib::Error error;
+        (void)client.send(request, response, error);
+    };
+    ask_and_drop("k");
+    std::this_thread::sleep_for(700ms); // past the relay's check for a client that has gone
+    expect(rig.leases("a") == 1 && !model_saw_close, "the model goes on writing for nobody");
+    go = true;
+    const Reply collected = get(rig, "/v1/replies", {{"Idempotency-Key", "k"}});
+    expect(collected.status == 200 && collected.body == "one two", "the whole reply is collected");
+    expect(rig.up("a").count() == 1 && rig.up("a").last().headers.count("Idempotency-Key") == 0,
+           "the model saw one request, without the key");
+    expect(eventually([&] { return rig.leases("a") == 0; }), "and the lease ends with the reply");
+    expect(post(rig, "/v1/chat/completions", R"({"model":"b"})", {{"Idempotency-Key", "k"}})
+                   .error_code() == "idempotency_key_reused",
+           "a key names one request");
+
+    go = false;
+    ask_and_drop("stopped");
+    expect(post(rig, "/v1/replies/cancel", "", {{"Idempotency-Key", "stopped"}})
+               .json.value("cancelled", false),
+           "a cancel finds the reply");
+    expect(eventually([&] { return model_saw_close.load(); }), "and the model stops writing");
+    expect(get(rig, "/v1/replies", {{"Idempotency-Key", "stopped"}}).error_code() ==
+               "reply_not_found",
+           "a cancelled reply is forgotten");
+}
+
 void upstream_failures() {
     Rig rig(kTwoModels, {}, false, [](const std::string&, Upstream& upstream) {
         upstream.server.Get("/cut", [](const httplib::Request&, httplib::Response& res) {
@@ -1554,6 +1617,7 @@ int main() {
         headers_and_methods();
         streamed_relay();
         client_disconnects();
+        a_keyed_reply_outlives_its_client();
         upstream_failures();
         dead_listener_is_rebuilt();
         response_owner_bookkeeping();

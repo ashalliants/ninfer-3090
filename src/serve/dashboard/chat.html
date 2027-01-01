@@ -8,7 +8,8 @@
 <!--
   ninfer-serve's Chat page (GET /chat), embedded in the binary with ui.css, ui.js and markdown.js at
   build time: no external fetches, no libraries. It talks to /v1/models and /v1/chat/completions like
-  any other client. Chats live in this browser's IndexedDB and nowhere else. What a model writes
+  any other client. Chats live in this browser's IndexedDB and nowhere else, though the server holds
+  each reply in memory for a few minutes, for a page that lost its connection. What a model writes
   becomes text nodes, never markup (tests/test_dashboard_page.cpp checks it).
 -->
 <style>
@@ -257,7 +258,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
 /*@include markdown.js*/
 const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort', LORA_STORE = 'ninfer-chat-loras';
 const BEST_STORE = 'ninfer-chat-best';
-const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, THOUGHT_MS = 2500, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
+const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, THOUGHT_MS = 2500, QUIET_MS = 15000, GIVE_UP_MS = 30000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
 
 const IDEAS = [
   ['🎮', 'Write me a tiny game', 'Then play it right here', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
@@ -356,8 +357,7 @@ function openChat(id) {
 }
 
 async function removeChat(c) {
-  const stop = running.get(c.id);
-  if (stop) stop.abort.abort();
+  if (running.has(c.id)) stopReply(running.get(c.id));
   chats.delete(c.id);
   await db.del('chats', c.id);
   if (chat.id === c.id) openChat(null); else renderList();
@@ -581,7 +581,8 @@ const ROUND = [0, 0.125, 0.25, 0.875, 0.5, 0.375, 0.75, 0.625, 0.5], SCATTER = [
 function drawState(v, m, now) {
   const waited = Date.now() - now.from, p = now.progress, out = [];
   let mode = 'wait';
-  if (m.text) {
+  if (now.lostAt) out.push(el('span', '', 'Connection lost. Picking this up again…'));
+  else if (m.text) {
     mode = 'write';
     out.push(el('span', '', 'Writing' + (now.speed ? ' · ' + nf0.format(now.speed) + ' tokens/s' : '')));
     if (now.paces.length > 2) out.push(paceNode(now.paces));
@@ -685,14 +686,51 @@ async function ask(question) {
   c.leaf = question.id;
   const model = $('model').value, effort = $('effort').value, known = models.find((m) => m.id === model);
   const lora = known && known.loras.length ? $('lora').value : undefined;
-  const reply = { role: 'assistant', text: '', thinking: '', model, lora };
-  const now = { abort: new AbortController(), from: Date.now(), reply: null, progress: null, opened: false, speed: 0, newSpeed: 0, peek: '', peekAt: 0, thoughtFrom: 0, shown: 0, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: known && known.state && known.state !== 'loaded' };
-  const placed = now.reply = addMessage(c, question.id, reply);
+  // The server keeps the reply under this key, so a lost connection or a reload can go back for it.
+  const key = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const placed = addMessage(c, question.id, { role: 'assistant', text: '', thinking: '', model, lora, key, asked: Date.now() });
+  const now = follower(placed);
+  now.loads = known && known.state && known.state !== 'loaded';
   running.set(c.id, now);
   sent = question.id;
   renderList(); renderChat(true); save(c);
   sent = null;
-  let saved = Date.now(), finish = '', queued = false;
+  await hear(c, now, async () => {
+    // The question and what led to it; the reply just placed is empty, so it adds nothing.
+    const body = { model, messages: await wireMessages(c), stream: true, stream_options: { include_usage: true }, timings_per_token: true, return_progress: true };
+    if (effort) body.reasoning_effort = effort;
+    if (lora !== undefined && lora !== known.lora) body.lora = lora;   // '' asks for the model without one
+    if (c.mood) body.temperature = Number(c.mood);
+    return JSON.stringify(body);
+  });
+}
+
+// What the page knows about a reply while it is being written.
+function follower(reply) {
+  return { reply, from: reply.asked, line: null, stopped: false, lostAt: 0, heardAt: 0, wake: null, progress: null, opened: false, speed: 0, newSpeed: 0, peek: '', peekAt: 0, thoughtFrom: 0, shown: reply.text.length, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: false };
+}
+function replyHeaders(key) { return Object.assign({ 'Content-Type': 'application/json', 'Idempotency-Key': key }, apiKey ? { Authorization: 'Bearer ' + apiKey } : {}); }
+// Hanging up no longer stops the server, so it is told.
+function stopReply(now) {
+  now.stopped = true;
+  if (now.line) now.line.abort();
+  if (now.wake) now.wake();
+  fetch('/v1/replies/cancel', { method: 'POST', headers: replyHeaders(now.reply.key), credentials: 'omit', keepalive: true }).catch(() => {});
+}
+// Back on the page or back online: try at once rather than wait out the pause.
+function reconnectNow() {
+  if (document.hidden) return;
+  for (const now of running.values()) {
+    if (now.lostAt) now.lostAt = Date.now();   // time asleep does not count
+    if (now.wake) now.wake();
+  }
+}
+
+// Reads the reply `now` follows to its end, over as many connections as that takes. `question`
+// makes the request's body; without it only a reply the server already has can be read.
+async function hear(c, now, question) {
+  const placed = now.reply;
+  let saved = Date.now(), finish = '', queued = false, body = null;
   // Tokens arrive in bursts. The words are let out evenly, a third of a second behind at most.
   const draw = () => {
     const at = Date.now(), behind = placed.text.length - now.shown, dt = Math.min(2 * DRAW_MS, at - now.drawnAt);
@@ -708,38 +746,67 @@ async function ask(question) {
     const at = Date.now();
     now.speed = now.newSpeed;   // twice a second: a figure that changes with every word can't be read
     if (!placed.text || !now.tokens) return;
-    if (now.paceAt && now.tokens >= now.paceFrom) now.paces = [...now.paces, Math.round((now.tokens - now.paceFrom) * 1000 / (at - now.paceAt))].slice(-24);
+    // What was missed while the connection was gone arrives at once, and is not the model's pace.
+    if (now.paceAt && now.tokens >= now.paceFrom) now.paces = [...now.paces, Math.min(Math.round(2 * now.speed) || Infinity, Math.round((now.tokens - now.paceFrom) * 1000 / (at - now.paceAt)))].slice(-24);
     now.paceAt = at; now.paceFrom = now.tokens;
   };
   const changed = () => { if (!queued) { queued = true; setTimeout(draw, DRAW_MS); } if (Date.now() - saved > SAVE_MS) { saved = Date.now(); save(c); } };
-  const clock = setInterval(() => { keepPace(); if (!queued) draw(); }, 500);
-  try {
-    // The question and what led to it; the reply just placed is empty, so it adds nothing.
-    const body = { model, messages: await wireMessages(c), stream: true, stream_options: { include_usage: true }, timings_per_token: true, return_progress: true };
-    if (effort) body.reasoning_effort = effort;
-    if (lora !== undefined && lora !== known.lora) body.lora = lora;   // '' asks for the model without one
-    if (c.mood) body.temperature = Number(c.mood);
-    const res = await fetch('/v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal: now.abort.signal, cache: 'no-store', credentials: 'omit',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) });
+  const clock = setInterval(() => {
+    keepPace();
+    if (!queued) draw();
+    // The server sends something every five seconds. A phone that slept may never be told its
+    // connection is dead.
+    if (now.heardAt && Date.now() - now.heardAt > QUIET_MS) { now.heardAt = 0; now.line.abort(); }
+  }, 500);
+  // One connection: the question, or what the server has of the reply, from the start and then live.
+  const listen = async (asking) => {
+    now.line = new AbortController();
+    const res = await fetch(asking ? '/v1/chat/completions' : '/v1/replies', { method: asking ? 'POST' : 'GET', body: asking ? body : undefined, signal: now.line.signal, cache: 'no-store', credentials: 'omit', headers: replyHeaders(placed.key) }).catch(lost);
+    if (!asking && res.status === 404) return false;
     if (!res.ok) {
       let e = null;
       try { e = (await res.json()).error; } catch (x) { /* not JSON */ }
       throw Object.assign(new Error(res.status === 401 ? 'The server needs its API key. Type it at the top of the page, then try again.' : (e && e.message) || 'The server answered with error ' + res.status + '.'), { code: e && e.code, status: res.status });
     }
-    now.opened = true;
-    await readEvents(res.body, (d) => {
+    now.opened = true; now.heardAt = Date.now(); now.thoughtFrom = 0;
+    let thinking = '', words = '';
+    await readEvents(res.body, () => { now.heardAt = Date.now(); now.lostAt = 0; }, (d) => {
       if (d.error) throw Object.assign(new Error(d.error.message || 'The server stopped with an error.'), { code: d.error.code });
       if (d.prompt_progress) now.progress = d.prompt_progress;
       const choice = d.choices && d.choices[0], delta = (choice && choice.delta) || {}, thought = delta.reasoning_content || '', text = delta.content || '';
-      if ((thought || text) && !placed.firstMs) placed.firstMs = Date.now() - now.from;
-      if (thought) { if (!now.thoughtFrom) now.thoughtFrom = Date.now(); placed.thinking += thought; placed.thinkMs = Date.now() - now.thoughtFrom; }
-      if (text) placed.text += text;
+      if ((thought || text) && !placed.firstMs && question) placed.firstMs = Date.now() - now.from;
+      if (thought && !now.thoughtFrom) now.thoughtFrom = Date.now() - (placed.thinkMs || 0);
+      // What is on the page stays there until a new connection has caught up with it.
+      thinking += thought; words += text;
+      if (thinking.length > placed.thinking.length) { placed.thinking = thinking; placed.thinkMs = Date.now() - now.thoughtFrom; }
+      if (words.length > placed.text.length) placed.text = words;
       if (choice && choice.finish_reason) finish = choice.finish_reason;
       if (d.timings) { now.newSpeed = d.timings.predicted_per_second; now.speed = now.speed || now.newSpeed; now.tokens = d.timings.predicted_n; placed.stats = { speed: d.timings.predicted_per_second, written: d.timings.predicted_n, read: d.timings.prompt_n, reused: d.timings.cache_n }; }
       if (d.usage) placed.used = d.usage.prompt_tokens + d.usage.completion_tokens;
       changed();
     });
-    if (!finish) throw new Error('The connection ended before the reply did.');
+    if (!finish) lost();
+    return true;
+  };
+  try {
+    if (question) body = await question();
+    for (let asking = !!question, pause = 500; !now.stopped;) {
+      try {
+        if (await listen(asking)) break;
+        // The server does not have it: the question never arrived, or the reply was given up.
+        if (!question || now.opened) throw new Error('The connection was lost, and the server no longer has this reply.');
+        asking = true;
+      } catch (e) {
+        // Only a broken connection is worth another try, and not for ever.
+        if (now.stopped || !e.lost) throw e;
+        if (now.lostAt && Date.now() - now.lostAt > GIVE_UP_MS) throw new Error('Could not reach the server. Is it still running?');
+        if (!now.lostAt) { now.lostAt = Date.now(); pause = 500; }
+        now.heardAt = 0; asking = false; changed();
+        await new Promise((done) => { now.wake = done; setTimeout(done, pause); });
+        now.wake = null; pause = Math.min(4000, pause * 2);
+      }
+    }
+    if (now.stopped) throw new Error('stopped');
     placed.end = finish;
     if (placed.stats && placed.stats.written >= 100 && finish === 'stop') {
       const best = Number(store.get(BEST_STORE)) || 0;
@@ -749,11 +816,12 @@ async function ask(question) {
     placed.text = placed.text.trim();
     if (!placed.text) placed.problem = { text: finish === 'length' ? 'The model used all its room thinking and never got to the answer. Try again, or choose "Thinks a little".' : 'The model sent an empty reply.' };
   } catch (e) {
-    if (now.abort.signal.aborted) placed.end = 'stopped';
-    else placed.problem = { text: e instanceof TypeError ? 'Could not reach the server. Is it still running?' : e.message, code: e.code };
+    if (now.stopped) placed.end = 'stopped';
+    else placed.problem = { text: e.message, code: e.code };
     if (e.status === 401) needKey();
   } finally {
     clearInterval(clock);
+    delete placed.key;
     running.delete(c.id);
     c.updated = Date.now();
     save(c); renderList();
@@ -764,20 +832,22 @@ async function ask(question) {
   }
 }
 
-// Calls `on` with each JSON event of a server-sent event stream.
-async function readEvents(stream, on) {
+function lost() { throw Object.assign(new Error('The connection was lost.'), { lost: true }); }
+// Calls `heard` for every piece of a server-sent event stream, and `on` with each JSON event.
+async function readEvents(stream, heard, on) {
   const reader = stream.getReader(), decoder = new TextDecoder();
   let held = '';
   for (;;) {
-    const { done, value } = await reader.read();
-    held += done ? '\n' : decoder.decode(value, { stream: true });
+    const { done, value } = await reader.read().catch(lost);
+    if (done) return;   // whatever is held is half an event
+    heard();
+    held += decoder.decode(value, { stream: true });
     const lines = held.split('\n');
     held = lines.pop();
     for (const line of lines) {
       const data = line.startsWith('data:') ? line.slice(5).trim() : '';
       if (data && data !== '[DONE]') on(JSON.parse(data));
     }
-    if (done) return;
   }
 }
 
@@ -844,7 +914,7 @@ function renderControls() {
 function fitText() { const t = $('text'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, innerHeight * 0.4) + 'px'; }
 function submit() {
   const busy = running.get(chat.id);
-  if (busy) { busy.abort.abort(); return; }
+  if (busy) { stopReply(busy); return; }
   const text = $('text').value.trim();
   if (!text && !tray.length) return;
   if (send(text)) { $('text').value = ''; fitText(); renderControls(); }
@@ -861,7 +931,7 @@ $('text').addEventListener('keydown', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.defaultPrevented) return;
-  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if (!$('preview').hidden) closePreview(); else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) running.get(chat.id).abort.abort();
+  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if (!$('preview').hidden) closePreview(); else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) stopReply(running.get(chat.id));
 });
 
 // ---- Preview: runs a page the model wrote. ----------------------------------------------------
@@ -949,7 +1019,7 @@ $('wipe').addEventListener('click', async () => {
   const calm = () => { $('wipe').textContent = 'Delete all chats'; wipeArmed = 0; };
   if (Date.now() > wipeArmed) { wipeArmed = Date.now() + 5000; $('wipe').textContent = 'Click again to delete ' + (chats.size === 1 ? 'your chat' : 'all ' + chats.size + ' chats') + ' for good'; setTimeout(() => { if (Date.now() >= wipeArmed) calm(); }, 5100); return; }
   calm();
-  for (const r of running.values()) r.abort.abort();
+  for (const now of running.values()) stopReply(now);
   dismissToast();   // its Undo would bring one back
   const ids = [...chats.keys()];
   chats.clear();
@@ -1007,6 +1077,8 @@ $('btn-side').addEventListener('click', () => toggleSide(!$('side').classList.co
 $('shade').addEventListener('click', () => toggleSide(false));
 $('new').addEventListener('click', () => openChat(null));
 $('find').addEventListener('input', renderList);
+window.addEventListener('online', reconnectNow);
+document.addEventListener('visibilitychange', reconnectNow);
 window.addEventListener('beforeunload', () => { for (const id of running.keys()) save(chats.get(id)); });
 
 // Deletes pictures no chat has, left when the page was closed right after deleting one. One from the
@@ -1023,12 +1095,15 @@ async function start() {
   if (hash.has('key')) history.replaceState(null, '', location.pathname + (hash.get('c') ? '#c=' + encodeURIComponent(hash.get('c')) : ''));
   refreshModels();
   setInterval(() => { if (!document.hidden) refreshModels(); }, 10000);
+  const resumed = [];
   try {
     for (const c of await db.all('chats')) {
-      // A reply the page was closed on keeps what had arrived.
-      for (const m of Object.values(c.messages)) if (m.role === 'assistant' && !m.end && !m.problem) { if (m.text) m.end = 'stopped'; else m.problem = { text: 'The page was closed before this reply was finished.' }; }
+      // A reply the page was closed on is still being written, or waiting, for a while. After that
+      // it keeps what had arrived.
+      for (const m of Object.values(c.messages)) if (m.role === 'assistant' && !m.end && !m.problem) { if (m.key && !resumed.some(([x]) => x === c)) resumed.push([c, m]); else if (m.text) m.end = 'stopped'; else m.problem = { text: 'The page was closed before this reply was finished.' }; }
       chats.set(c.id, c);
     }
+    for (const [c, m] of resumed) { const now = follower(m); running.set(c.id, now); hear(c, now); }
     sweepPictures().catch(() => {});   // tried again next time
   } catch (e) { toast('This browser could not open your saved chats.'); }
   openChat(hash.get('c'));

@@ -482,6 +482,8 @@ about 0.5 s of encoding before the first token ([measurements](performance/measu
 | `GET /v1/responses/{id}/input_items` | list that Response's normalized input Items |
 | `POST /v1/messages` | Anthropic-style message generation |
 | `POST /v1/messages/count_tokens` | checkpoint-native expanded input-token count |
+| `GET /v1/replies` | the reply to an earlier request, by its `Idempotency-Key` (see [Lost connections](#lost-connections-and-repeated-requests)) |
+| `POST /v1/replies/cancel` | stop that reply and forget it |
 
 Every OpenAI-compatible response carries a unique `x-request-id` header, including streaming and
 error responses. Anthropic endpoints use their separate `request-id` contract.
@@ -501,6 +503,38 @@ worker per admissible request (`max_concurrency + max_pending_requests + 1`) and
 to 64 further workers for connections that are merely open; the extra workers retire once idle.
 Without that headroom a client-side connection pool of otherwise idle sockets occupies every worker
 and the server accepts real requests strictly one at a time.
+
+### Lost connections and repeated requests
+
+Normally a reply belongs to its connection: if that drops, the server stops writing, and sending the request again
+starts from nothing. Add an `Idempotency-Key` header, a new random value for each request, and the server runs that
+request once however often it arrives. It works on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`, streamed
+or not, and under the [router](#several-models-router). Requests without the header behave as before.
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: 5f0c8a1e-7f0e-4d6b-9a53-2c4b1f6f7a10' \
+  -d '{"model": "qwen3.8-27b", "stream": true, "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+- **Send the same request again** and it joins the reply being written, or gets the finished one. Either way the reply
+  comes from its first byte, with an `Idempotent-Replayed: true` header.
+- **`GET /v1/replies`** with the same header does that without sending the request body again. It answers
+  `404 reply_not_found` when the server has nothing under the key.
+- **If everyone hangs up**, the server goes on writing for two minutes, then cancels. The reply takes up a lane
+  meanwhile, so a client that no longer wants it should say so with **`POST /v1/replies/cancel`** and the same header.
+- A finished reply is kept for 10 minutes. Errors refused with an HTTP status are not kept, so those can be retried
+  under the same key. A stream that reports an error part-way is kept like any other; use a new key to try that again.
+- The same key with a different body or path is refused with `422 idempotency_key_reused`. Keys are 1 to 255 printable
+  ASCII characters.
+
+Replies are kept **in memory only**, never on disk. `--reply-replay-mib` bounds the memory of the finished ones together (64 MiB by
+default, oldest dropped first; `0` turns the feature off and ignores the header). A streamed reply takes a few hundred
+bytes per event, far more than its text. Replies still being written come on top of that limit. A restart forgets them all.
+
+A key is private to the API key it was sent with. Users who share one API key can collect each other's replies if they
+know the `Idempotency-Key`, so use random ones. A gateway that puts many users behind one API key should add the
+user to the key, or not pass the header on.
 
 ### Model discovery
 
@@ -851,6 +885,8 @@ installing anything. The [launchers](launchers.md) print the link and open the p
   buttons. While a long message is being read, the page shows how far the model has got.
 - Add pictures (when the server runs with `--vision`) and text files by button, paste or drag and drop.
   Other files, such as PDF, are refused with a hint.
+- If the connection drops, for example because a phone was locked or changed network, the page picks the reply up where
+  it was. It does the same after a reload. The server goes on writing for two minutes with nobody connected.
 - **Try again** and **Edit** keep the earlier version: the arrows under a message switch between them.
 - **Preview** on a finished block of HTML or SVG runs it beside the chat, with restart and full screen. If the page
   fails, **Ask for a fix** writes the question for you to send.
@@ -860,8 +896,9 @@ installing anything. The [launchers](launchers.md) print the link and open the p
 - Choose the model, how long it thinks and, under **Style**, standing instructions for the chat.
   Under the router the list includes every model and alias, and asking one that is not loaded loads it.
 
-**Where chats are kept.** Only in that browser, in its IndexedDB for this address: the server stores none of them, and
-another browser or device does not see them. Clearing the browser's site data deletes them; **Style > Save this chat
+**Where chats are kept.** Only in that browser, in its IndexedDB for this address: the server writes none of them to disk, and
+another browser or device does not see them. It keeps each new reply in memory for up to 10 minutes, so the page can
+[go back for it](#lost-connections-and-repeated-requests). Clearing the browser's site data deletes them; **Style > Save this chat
 as a file** writes one as Markdown. The server still sees each request, as from any client.
 
 While a reply is on its way, a small chip shows whether the model is waiting, reading, thinking or writing, with its
@@ -1492,7 +1529,7 @@ Everything else (chat completions, Responses, Messages and the rest) is forwarde
 names: each model runs the ordinary single-model server on a loopback port of its own, so every
 endpoint, request log and metric works per model unchanged. The router checks `--api-key`, runs the
 [Host and Origin checks](#host-and-origin-checks) and applies `--cors`; models need none of them.
-Streamed responses stream, and a client that disconnects cancels the generation, also while the
+Streamed responses stream, and a client that disconnects cancels the generation (unless it sent an [`Idempotency-Key`](#lost-connections-and-repeated-requests)), also while the
 model is still loading or working on the prompt. The router rewrites only the `"model"` member of a
 body it forwards (to the model's id), so every other value reaches the model as you wrote it.
 
@@ -3533,6 +3570,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--request-log-lossy-detail` | add `kept_runs` (the kept offsets) to `request_done.lossy_prefill`; experimental, for the lossy sweep | off |
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
+| `--reply-replay-mib N` | finished replies kept in memory for clients that sent an `Idempotency-Key` (see [Lost connections](#lost-connections-and-repeated-requests)); `0` turns this off | `64` |
 | `--kv-dtype bf16\|int8\|fp8\|rk8v4\|rk4v4\|nvfp4\|k8v4\|k8i4\|fp16\|fp32` | KV-cache storage. `rk8v4` is opt-in RotorQuant and `rk4v4` opt-in Lloyd-Max 4-bit keys; the lossy option `k8i4` requires the [128,32,2] attention profile and stores unrotated INT8 keys with FP16 scales per 64 elements and packed INT4 Hadamard-rotated values with FP16 scales per 32. It cannot be mixed in a per-layer spec. A **per-layer spec** (opt-in, lossy; Qwen3.5-family models) such as `rk4v4x12,int8x4` gives each full-attention layer its own INT8-family format, runs of `FORMATxCOUNT` (`int8`, `rk8v4`, `rk4v4`) in model order that must cover every full-attention layer, the MTP layer staying `int8`; on Qwen3.8-27B `rk4v4x12,int8x4` halves `rk4v4`'s perplexity penalty for 22% more KV and `rk4v4x4,int8x12` matches `int8` in 12% less (see [the README](kv-formats.md#per-layer-mixes---kv-dtype-rk4v4x12int8x4-opt-in)). Inkling-2 keeps its own KV rings and takes only `fp16` (the default: **lossy**, at the noise floor of an FP32 reordering, half the bytes of FP32 so 256K context fits on a 32 GB card at a prefill chunk of 1024 without `--spec dspark` and `--vision`; with both it fits at a chunk of 256, the drafter windowed to 16384 positions and reading the target's head, see [the Inkling-2 notes](maintainer/inkling2-model.md#context-with-dspark-and-vision)) or `fp32` (the exact FP32 program, for reproduction; about half the context: it also selects `--prefill-math fp32` unless `--prefill-math tc` is given, which is not exact); see [the Inkling-2 notes](maintainer/inkling2-model.md#fp16-kv-rings). Inkling-2 also takes `int8`, `rk8v4` and `rk4v4` as **lossy, opt-in** low-bit global rings (the sliding rings stay FP16; one request at a time): they free 3968, 4928 and 5952 MiB at 262,144, enough for DSpark's Q8 head and whole-context window beside `--vision`, and decode 11% faster at 100K and 17-18% at 200K, at a KLD from FP16 of 1.06x (`int8`), 2.0x and 2.8x (`rk4v4`) the FP32 noise floor; prefill past 100K is 5-8% slower. See [the Inkling-2 notes](maintainer/inkling2-model.md#low-bit-global-kv-rings-opt-in). `fp16` and `fp32` are Inkling-2 only | `bf16` (Inkling-2: `fp16`) |
 | `--dense-q8 head\|all` | Inkling-2 only. **Lossy**, opt-in: the output can differ from the default's, token for token. Re-encodes the BF16 LM head (`head`) or the head and every attention projection (`all`) to 8 bits at load (the artifact is unchanged). The default keeps the BF16 weights, exact; see [the Inkling-2 notes](maintainer/inkling2-model.md#dense-8-bit-re-encoding) for the measured KLD and speed | off (BF16) |
 | `--mxfp8-experts auto\|on\|off` | Inkling-2 only. **Exact**: the output is the same, bit for bit. The artifact keeps layers 20-23's experts in BF16 (7.6 GiB); they are the checkpoint's MXFP8 values, so `on` re-encodes them at load to MXFP8 (3.9 GiB), read from the file and never uploaded as BF16. `auto` does so when the BF16 weights would leave less than 4 GiB of the GPU free: on an RTX 3090 that is what lets DSpark, vision and long context fit. A Tesla V100 (`sm_70`) always re-encodes under `auto`: its MXFP8 kernels are faster (12 chats +1.5% plain, +1.8% DSpark at 262,144) and free 3.6 GiB. Startup refuses if a value is not exactly MXFP8. See [the Inkling-2 notes](maintainer/inkling2-model.md#mxfp8-experts) | `auto` |

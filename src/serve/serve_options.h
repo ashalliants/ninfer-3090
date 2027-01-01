@@ -18,6 +18,7 @@ namespace ninfer::serve {
 inline constexpr std::size_t kDefaultMaxRequestBytes      = 384ULL << 20;
 inline constexpr std::size_t kDefaultResponseStoreRecords = 1024;
 inline constexpr std::size_t kDefaultResponseStoreBytes   = 256ULL << 20;
+inline constexpr std::size_t kDefaultReplyReplayBytes     = 64ULL << 20;
 
 // Hidden reasoning is plain text, small next to the Responses store's envelopes and contexts, so
 // its byte budget is a fraction of the response store's rather than a second full copy of it.
@@ -75,6 +76,9 @@ struct ServeOptions {
     std::uint32_t media_preprocess_threads = 0;
     std::size_t response_store_max_records = kDefaultResponseStoreRecords;
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
+    // --reply-replay-mib: finished replies to requests with an Idempotency-Key, held in memory for
+    // a client that lost its connection (IdempotentReplies). 0 ignores the header.
+    std::size_t reply_replay_bytes         = kDefaultReplyReplayBytes;
     int device                             = 0;
     // Ordered CUDA devices, one pipeline stage each: primary first, also holding the embedding,
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually

@@ -95,6 +95,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_http_residency_routes_test
   ninfer_http_security_test
   ninfer_http_transport_test
+  ninfer_idempotent_replies_test
   ninfer_inkling2_lora_loader_test
   ninfer_inkling2_reference_test
   ninfer_nemochonk_moe_reference_test

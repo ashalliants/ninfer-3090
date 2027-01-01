@@ -253,7 +253,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--context-store-s3-prefix P] [--context-store-s3-region R] "
            "[--context-store-s3-upload-delay-seconds N]]] "
            "[--no-exit-on-engine-failure] "
-           "[--response-store-max-records N] [--response-store-max-mib N] "
+           "[--response-store-max-records N] [--response-store-max-mib N] [--reply-replay-mib N] "
            "[--kv-dtype " + kv_format_names() + "|<per-layer INT8-family runs, e.g. rk4v4x12,int8x4>|fp16|fp32 (Inkling-2: fp16|fp32, or lossy opt-in global rings int8|rk8v4|rk4v4)] [--kv-value-means auto|off|FILE] [--speed exact|fast (Inkling-2; fast is lossy)] [--dense-q8 head|all (lossy)] [--mxfp8-experts auto|on|off] [--no-split-attention] [--prefill-math tc|fp32] "
            "[--spec none | --spec mtp|dflash|dflash2 --draft-tokens N | --spec dspark [--draft-tokens N] [--dspark-window N] [--draft-min-p P] [--dspark-adaptive on|off] | --spec dflash2 --draft-model DIR (Inkling-2)] [--draft-tree auto|on|off] "
            "[--ngram-draft-tokens 0|2..7|15] [--ngram-min-match N] [--adaptive-draft-tokens 0|N] [--mtp-batch-drafts auto|off|N,N,...] "
@@ -321,6 +321,10 @@ std::string serve_usage_text(const char* argv0) {
            std::to_string(kDefaultHistoryMaxBytes >> 20) + ", at least " +
            std::to_string(kMinimumHistoryMaxBytes >> 20) +
            "); the oldest requests are dropped to stay under it\n"
+           "       --reply-replay-mib (default " +
+           std::to_string(kDefaultReplyReplayBytes >> 20) +
+           ") bounds the finished replies kept in memory for 10 minutes, so a client that sent an "
+           "Idempotency-Key and lost its connection can collect its reply; 0 turns this off\n"
            "       --model-id overrides the artifact metadata.name reported by the server\n"
            "       --allowed-host NAME is one more name the Host check of a server without "
            "--api-key accepts, besides localhost, IP addresses and the --host name (with --host "
@@ -1185,6 +1189,13 @@ ServeOptions parse_arguments(int argc, char** argv, const std::vector<WordOrigin
                 throw std::invalid_argument("--response-store-max-mib is out of range");
             }
             options.response_store_max_bytes = static_cast<std::size_t>(mib << 20);
+        } else if (arg == "--reply-replay-mib") {
+            const std::uint64_t mib =
+                parse_u64(require_value("--reply-replay-mib"), "reply-replay-mib");
+            if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
+                throw std::invalid_argument("--reply-replay-mib is out of range");
+            }
+            options.reply_replay_bytes = static_cast<std::size_t>(mib << 20);
         } else if (arg == "--device") {
             options.device = parse_nonnegative_int(require_value("--device"), "device");
             device_explicit = true;

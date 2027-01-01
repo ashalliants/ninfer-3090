@@ -441,7 +441,8 @@ RouterServer::RouterServer(ServeOptions options, ModelRegistry& registry,
           // the safe answer.
           return registry_.response_store_records(model)
               .value_or(options_.response_store_max_records);
-      }) {
+      }),
+      replies_({.max_bytes = options_.reply_replay_bytes}, refuse_reply) {
     // cpp-httplib is thread-per-connection, and a relayed request holds a router worker for as long
     // as its model holds the matching worker of its own server.
     constexpr std::size_t kBaseWorkers = 32;
@@ -469,11 +470,12 @@ bool RouterServer::bind() { return server_.bind_to_port(options_.host, options_.
 bool RouterServer::listen() {
     // Runs on a background thread: an escaping exception would terminate the process instead of
     // reaching the caller's listen-failure path.
+    bool listened = false;
     try {
-        return server_.listen_after_bind();
-    } catch (...) {
-        return false;
-    }
+        listened = server_.listen_after_bind();
+    } catch (...) {}
+    replies_.stop();
+    return listened;
 }
 
 void RouterServer::stop() {
@@ -485,10 +487,10 @@ void RouterServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id"},
+             {"Access-Control-Expose-Headers", "x-request-id, request-id, Idempotent-Replayed"},
              {"Access-Control-Allow-Headers",
               "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, "
-              "anthropic-user-profile-id"},
+              "anthropic-user-profile-id, Idempotency-Key"},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         server_.Options(R"(.*)",
                         [](const httplib::Request&, httplib::Response& res) { res.status = 204; });
@@ -556,6 +558,21 @@ void RouterServer::register_routes() {
     for (const char* path : {"/props", "/metrics", "/v1/load", "/slots"}) {
         server_.Get(path, [this](const httplib::Request& req, httplib::Response& res) {
             route_status(req, res);
+        });
+    }
+    register_reply_routes(server_, replies_);
+    // Here rather than in the models, so a model stays awake for a reply nobody is reading.
+    for (const char* path : {"/v1/chat/completions", "/v1/responses", "/v1/messages"}) {
+        server_.Post(path, [this](const httplib::Request& req, httplib::Response& res) {
+            replies_.answer(req, res,
+                            [this](const httplib::Request& request, httplib::Response& response) {
+                                try {
+                                    route(request, response);
+                                } catch (...) {
+                                    write_registry_error(request, response,
+                                                         std::current_exception());
+                                }
+                            });
         });
     }
     server_.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
