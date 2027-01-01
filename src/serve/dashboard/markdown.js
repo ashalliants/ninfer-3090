@@ -207,7 +207,15 @@ function codeNode(block) {
   copy.title = 'Copy this code'; save.title = 'Save this code as a file';
   copy.addEventListener('click', () => copyText(block.code, copy));
   save.addEventListener('click', () => saveFile('code.' + (EXTENSIONS[lang.toLowerCase()] || (/^\w{1,5}$/.test(lang) ? lang.toLowerCase() : 'txt')), block.code + '\n', 'text/plain'));
-  head.append(el('span', '', lang || 'text'), copy, save);
+  head.append(el('span', '', lang || 'text'));
+  // Only once it is whole: half a page would run as a broken one.
+  if (!block.open && (/^(x?html?|svg)$/i.test(lang) || (/^(xml|text|)$/i.test(lang) && /^\s*<(!doctype html|html|svg)\b/i.test(block.code)))) {
+    const play = el('button', 'copy play', '▶ Preview');
+    play.type = 'button'; play.title = 'Run this page here, shut off from your chats and the internet';
+    play.addEventListener('click', () => showPreview(block.code));
+    head.append(play);
+  }
+  head.append(copy, save);
   highlight(block.code, lang, code);
   pre.append(code); pre.tabIndex = 0;
   box.append(head, pre);

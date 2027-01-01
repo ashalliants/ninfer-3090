@@ -26,6 +26,7 @@ ninfer_embed_file(ninfer_serve_dashboard dashboard/history.html history_html
   INCLUDES dashboard/ui.css dashboard/ui.js)
 ninfer_embed_file(ninfer_serve_dashboard dashboard/chat.html chat_html
   INCLUDES dashboard/ui.css dashboard/ui.js dashboard/markdown.js)
+ninfer_embed_file(ninfer_serve_dashboard dashboard/preview.html preview_html)
 ninfer_internal_includes(ninfer_serve_dashboard)
 
 add_library(ninfer_serve STATIC

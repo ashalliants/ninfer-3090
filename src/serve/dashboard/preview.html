@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Preview</title>
+<!--
+  GET /chat/preview: an empty page that runs the HTML a model wrote. Chat shows it in a sandboxed
+  frame and posts the code to it. It is served with a policy of its own (preview_content_security_policy):
+  no address of its own, so no way into the chats or the API key, and no requests to anywhere.
+  document.write keeps that policy.
+-->
+<script>
+'use strict';
+(() => {
+  const chat = parent;
+  if (chat === window) return;
+  const tell = (kind, text) => chat.postMessage({ preview: kind, text: String(text).slice(0, 300) }, '*');
+
+  // A page without an address has no storage and no dialogs, and many small games use both.
+  const storage = () => {
+    const held = new Map();
+    const api = { getItem: (k) => held.get(String(k)) ?? null, setItem: (k, v) => { held.set(String(k), String(v)); }, removeItem: (k) => { held.delete(String(k)); }, clear: () => held.clear(), key: (i) => [...held.keys()][i] ?? null };
+    return new Proxy(api, {
+      get: (_, k) => (k === 'length' ? held.size : k in api ? api[k] : held.get(k)),
+      set: (_, k, v) => { held.set(k, String(v)); return true; },
+      deleteProperty: (_, k) => { held.delete(k); return true; },
+    });
+  };
+  for (const name of ['localStorage', 'sessionStorage']) Object.defineProperty(window, name, { value: storage(), configurable: true });
+  window.alert = (text) => tell('says', text);
+  window.confirm = () => true;
+  window.prompt = (_, usual) => usual ?? '';
+
+  // The one way out a policy cannot close. A page set on it could still get these back from a frame of
+  // its own, and would have nothing to send but itself and what was typed into it.
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'WebTransport']) Object.defineProperty(window, name, { value: undefined });
+
+  window.addEventListener('message', (e) => {
+    if (e.source !== chat || !e.data || typeof e.data.code !== 'string') return;
+    document.open();   // drops the listeners, so the ones that report trouble come after it
+    window.addEventListener('error', (x) => tell('error', x.message.replace(/^Uncaught |Failed to execute 'write' on 'Document': /g, '')));
+    window.addEventListener('unhandledrejection', (x) => tell('error', (x.reason && x.reason.message) || x.reason));
+    document.addEventListener('securitypolicyviolation', (x) => tell('blocked', x.blockedURI));
+    document.write(e.data.code);
+    document.close();
+  });
+  tell('ready', '');
+})();
+</script>

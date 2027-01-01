@@ -6,6 +6,7 @@
 //   * asking: what is sent, in which order, and what a stream split anywhere adds up to;
 //   * a second answer and an edited question keep the first ones, and the request follows the
 //     branch on show;
+//   * a page the model wrote: when it can be previewed, and what its frame may say back;
 //   * stopping, errors before and during the stream, and an answer that arrives while another chat
 //     is open.
 //
@@ -292,6 +293,28 @@ tests["a faster reply than any before says so, the first one does not"] = async 
   const at = (speed) => sse(words("ok"), { choices: [{ delta: {}, finish_reason: "stop" }] }, { choices: [], timings: { predicted_per_second: speed, predicted_n: 300 } }, "[DONE]");
   const speeds = [80, 90, 85], p = await open((_, n) => at(speeds[n - 1]));
   for (const want of [0, 1, 1]) { await p.say("go"); assert.equal(byClass(p.$("column"), "best").length, want); }
+};
+tests["a finished page can be previewed, and only its own frame is heard"] = async () => {
+  const p = await open();
+  const plays = (text) => { p.ctx.src = text; return p.run("markdownBlocks(src).map((b) => markdownNode(b))").some((n) => label(n, "▶ Preview").length); };
+  for (const [text, want] of [["```html\n<p>x\n```", true], ["```HTML\n<p>x\n```", true], ["```svg\n<svg/>\n```", true], ["```\n<!DOCTYPE html>\n```", true], ["```html\n<p>x", false], ["```js\nx\n```", false], ["```\n<p>x\n```", false]]) assert.equal(plays(text), want, text);
+  p.run("showPreview('<p>hi')");
+  const frame = p.$("preview-hold").childNodes[0], posted = [];
+  frame.contentWindow = { postMessage: (m) => posted.push(m) };
+  assert.equal(frame.attrs.sandbox, "allow-scripts allow-forms");
+  const say = (source, preview, text = "") => { p.ctx.e = { source, data: { preview, text } }; p.run("previewSaid(e)"); };
+  say({ postMessage: () => assert.fail("answered a stranger") }, "ready");
+  say({}, "error", "forged");
+  assert.equal(p.$("preview-note").hidden, true);
+  say(frame.contentWindow, "ready");
+  assert.equal(posted[0].code, "<p>hi");
+  say(frame.contentWindow, "error", "x is not defined");
+  say(frame.contentWindow, "error", "a later one");
+  assert.match(p.$("preview-note").textContent, /x is not defined/);
+  await label(p.$("preview-note"), "Ask for a fix")[0].click();
+  assert.match(p.$("text").value, /x is not defined[^]*whole file/);
+  assert.equal(p.$("preview").hidden, true);
+  assert.equal(p.asked.length, 0);
 };
 tests["pictures of deleted chats do not outlive the next visit"] = async () => {
   const p = await open(), old = (Date.now() - 3600000).toString(36), fresh = Date.now().toString(36);

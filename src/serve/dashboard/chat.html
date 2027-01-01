@@ -111,6 +111,14 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .tex-left mtd { text-align: left; } .tex-aligned mtd:nth-child(odd) { text-align: right; } .tex-aligned mtd:nth-child(even) { text-align: left; }
 .code { margin: 0 0 14px; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--surface); }
 .code-head { display: flex; align-items: center; gap: 6px; padding: 4px 6px 4px 12px; background: var(--raised); color: var(--text-2); font-size: 12px; }
+.code-head .play { color: var(--accent); border-color: var(--accent); font-weight: 600; }
+/* A page the model wrote, running beside the chat, or over it where there is no room. */
+.preview { flex: 1.3 1 0; min-width: 0; display: flex; flex-direction: column; border-left: 1px solid var(--border); background: var(--surface); animation: slide 0.25s ease-out; }
+.preview[hidden] { display: none; } @keyframes slide { from { opacity: 0; transform: translateX(40px); } }
+.preview .bar { display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--border); } .preview .bar strong { margin-right: auto; }
+.preview .hold { flex: 1; min-height: 0; } .preview iframe { display: block; width: 100%; height: 100%; border: 0; background: #fff; color-scheme: light; }
+.preview .note { margin: 10px 12px; overflow-wrap: anywhere; max-height: 40%; overflow-y: auto; }
+@media (max-width: 1100px) { .preview { position: absolute; inset: 0; z-index: 30; border-left: 0; } }
 .code-head span { margin-right: auto; font-family: var(--mono); }
 .code pre { margin: 0; padding: 12px 14px; overflow-x: auto; } .code pre:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .code code { background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
@@ -234,6 +242,11 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
     </div>
     <div class="drop-here" id="drop-here" hidden>Drop it here to add it to your message</div>
   </main>
+  <section class="preview" id="preview" aria-label="Preview" hidden>
+    <div class="bar"><strong>Preview</strong><button type="button" id="preview-again">Restart</button><button type="button" id="preview-full">Full screen</button><button type="button" id="preview-close">Close</button></div>
+    <div class="note" id="preview-note" role="status" hidden></div>
+    <div class="hold" id="preview-hold"></div>
+  </section>
 </div>
 <div class="sr" id="say" role="status"></div>
 
@@ -246,7 +259,7 @@ const BEST_STORE = 'ninfer-chat-best';
 const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
 
 const IDEAS = [
-  ['🎮', 'Write me a tiny game', 'One HTML file I can save and play', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
+  ['🎮', 'Write me a tiny game', 'Then play it right here', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
   ['🌭', 'Settle an argument', 'Is a hot dog a sandwich?', 'Is a hot dog a sandwich? Argue both sides with total conviction, then give a final ruling as a very serious judge.'],
   ['🕳️', 'Explain black holes', 'As if I were ten', 'Explain black holes as if I were ten years old, with one comparison I will remember tomorrow.'],
   ['🍝', 'Plan dinners for the week', 'Quick, cheap and not boring', 'Plan five weekday dinners that take under 30 minutes, are cheap and are not boring. Put them in a table and add a shopping list.'],
@@ -334,7 +347,7 @@ function goTo(c, m) {
 
 function openChat(id) {
   chat = chats.get(id) || blankChat();
-  editing = null;
+  editing = null; closePreview();
   history.replaceState(null, '', location.pathname + (chats.has(chat.id) ? '#c=' + chat.id : ''));
   showStyle(false); toggleSide(false);
   renderList(); renderChat(true);
@@ -841,8 +854,53 @@ $('text').addEventListener('keydown', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape' || e.defaultPrevented) return;
-  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) running.get(chat.id).abort.abort();
+  if (!$('style-panel').hidden) { showStyle(false); $('btn-style').focus(); } else if (!$('preview').hidden) closePreview(); else if ($('side').classList.contains('open')) toggleSide(false); else if (running.has(chat.id)) running.get(chat.id).abort.abort();
 });
+
+// ---- Preview: runs a page the model wrote. ----------------------------------------------------
+// The code goes to /chat/preview in a frame that has no address of its own and no network, so it can
+// reach neither the chats, the API key nor the server. All that comes back is a line of text.
+let preview = null;   // { code, frame }
+function showPreview(code) {
+  const frame = el('iframe');
+  frame.setAttribute('sandbox', 'allow-scripts allow-forms');
+  frame.title = 'The page the model wrote';
+  frame.src = '/chat/preview';
+  preview = { code: /^\s*(<\?xml[^>]*>\s*)?<svg\b/i.test(code) ? '<!doctype html><body style="margin:0;min-height:100vh;display:grid;place-items:center">' + code : code, frame };
+  previewNote();
+  $('preview-hold').replaceChildren(frame);
+  $('preview').hidden = false;
+}
+function closePreview() {
+  if (!preview) return;
+  preview = null;
+  $('preview-hold').replaceChildren(); $('preview').hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen();
+}
+function previewNote(text, ask) {
+  const note = $('preview-note');
+  note.hidden = !text; note.replaceChildren(...(text ? [el('div', '', text)] : []));
+  if (ask) note.append(button('Ask for a fix', 'Writes the question for you. You send it.', () => {
+    closePreview();
+    $('text').value = [$('text').value.trim(), ask].filter(Boolean).join('\n\n');
+    fitText(); renderControls(); $('text').focus();
+  }));
+}
+function previewSaid(e) {
+  if (!preview || e.source !== preview.frame.contentWindow || !e.data) return;
+  const kind = e.data.preview, text = String(e.data.text).slice(0, 300);
+  // Also after the page reloads itself, as some games do to start over.
+  if (kind === 'ready') { previewNote(); e.source.postMessage({ code: preview.code }, '*'); preview.frame.focus(); return; }
+  if (kind === 'says') { if ($('preview-note').childNodes.length < 2) previewNote(text); return; }
+  if ($('preview-note').childNodes.length > 1) return;   // the first problem is usually the cause
+  if (kind === 'blocked') previewNote('This page needs something from outside (' + text + '). Previews are shut off from the internet, so parts of it may not work.', 'The page you wrote loads ' + text + ', but it has to work offline. Please put everything in one HTML file that loads nothing, and send the whole file again.');
+  if (kind === 'error') previewNote('The page ran into an error: ' + text, 'The page you wrote fails with this error: ' + text + '\nPlease fix it and send the whole file again.');
+}
+window.addEventListener('message', previewSaid);
+$('preview-again').addEventListener('click', () => { if (preview) showPreview(preview.code); });
+$('preview-close').addEventListener('click', () => { closePreview(); $('text').focus(); });
+$('preview-full').addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); else $('preview').requestFullscreen(); });
+document.addEventListener('fullscreenchange', () => { $('preview-full').textContent = document.fullscreenElement ? 'Leave full screen' : 'Full screen'; });
 
 // ---- Style: instructions and how adventurous. --------------------------------------------------
 function showStyle(on) { $('style-panel').hidden = !on; $('btn-style').setAttribute('aria-expanded', String(on)); if (on) $('system').focus(); }
