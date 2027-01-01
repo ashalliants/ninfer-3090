@@ -250,6 +250,8 @@ tests["files the model cannot read are refused"] = async () => {
   p.run('tray = [{ id: "p", name: "c.png", url: "data:image/png;base64,AA" }]'); p.$("text").value = "what is it?";
   p.run("submit()"); await tick();
   assert.deepEqual([p.run("chats.size"), p.run("tray.length"), p.$("text").value], [0, 1, "what is it?"], "nothing is sent or lost");
+  p.run('send("Quiz me")'); await tick();
+  assert.deepEqual([p.run("chats.size"), p.run("tray.length")], [0, 1], "nor from an idea card");
 };
 tests["an older model list does not replace a newer one, and a saved key can be forgotten"] = async () => {
   const p = await open(undefined, "#key=abc");
@@ -263,6 +265,12 @@ tests["an older model list does not replace a newer one, and a saved key can be 
   assert.equal(p.$("keybox").classList.contains("needed"), false);
   p.$("forget-key").click(); held[2]({ data: [ALPHA] }); await tick();
   assert.equal(p.$("keybox").hidden, true);
+};
+tests["a list may start at any number after a blank line, but only at 1 inside a paragraph"] = async () => {
+  const p = await open(), types = (t) => { p.ctx.t = t; return [...p.run("markdownBlocks(t).map((b) => b.type)")]; };
+  assert.equal(types("intro\n\n3. item").length, 2);
+  assert.equal(types("The year was\n1984. A cold day.").length, 1);
+  assert.equal(types("intro\n1. item").length, 2);
 };
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {

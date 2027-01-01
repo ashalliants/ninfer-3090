@@ -563,16 +563,20 @@ function fenced(text) {
   return ticks + '\n' + text + '\n' + ticks;
 }
 
+// False when nothing was sent, so what was typed stays.
 function send(text) {
-  if (running.has(chat.id)) return;
+  if (running.has(chat.id)) return false;
   const pictures = tray.filter((t) => t.url), files = tray.filter((t) => t.text !== undefined).map((t) => ({ name: t.name, text: t.text }));
-  if (!text && !pictures.length && !files.length) return;
-  if (!models.length) { toast(modelsOk ? 'The server has no model to answer.' : 'The server is not answering yet.'); return; }
+  if (!text && !pictures.length && !files.length) return false;
+  if (!models.length) { toast(modelsOk ? 'The server has no model to answer.' : 'The server is not answering yet.'); return false; }
+  // The model may have been changed since the picture was added.
+  if (tray.some((t) => t.url) && !seesPictures()) { toast('This model cannot see pictures. Remove the picture, or pick a model with vision.'); return false; }
   if (!chats.has(chat.id)) { chats.set(chat.id, chat); history.replaceState(null, '', location.pathname + '#c=' + chat.id); }
   if (!chat.title) chat.title = (text || (files[0] && files[0].name) || 'A picture').replace(/\s+/g, ' ').slice(0, 60);
   for (const p of pictures) db.put('pictures', { id: p.id, url: p.url }).catch(() => toast('This browser has no room left to save that picture.'));
   tray = []; renderTray(); showStyle(false);
   ask(addMessage(chat, chat.leaf, { role: 'user', text, pictures: pictures.map((p) => p.id), files }));
+  return true;
 }
 
 // Asks for an answer to `question`, next to any it already has.
@@ -717,10 +721,7 @@ function submit() {
   if (busy) { busy.abort.abort(); return; }
   const text = $('text').value.trim();
   if (!text && !tray.length) return;
-  // The model may have been changed since the picture was added.
-  if (tray.some((t) => t.url) && !seesPictures()) { toast('This model cannot see pictures. Remove the picture, or pick a model with vision.'); return; }
-  if (models.length) { $('text').value = ''; fitText(); }
-  send(text);
+  if (send(text)) { $('text').value = ''; fitText(); renderControls(); }
 }
 $('composer').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
 $('text').addEventListener('input', () => { fitText(); renderControls(); });
