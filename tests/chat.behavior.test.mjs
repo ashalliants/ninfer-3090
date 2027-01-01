@@ -321,6 +321,18 @@ tests["a finished page can be previewed, and only its own frame is heard"] = asy
   assert.equal(p.$("preview").hidden, true);
   assert.equal(p.asked.length, 0);
 };
+tests["long code is folded until asked for, short code is not"] = async () => {
+  const p = await open(), made = (n, tail = "\n```") => { p.ctx.src = "```js\n" + Array.from({ length: n }, (_, i) => "line " + i).join("\n") + tail; return p.run("markdownNode(markdownBlocks(src)[0])"); };
+  const short = made(24), long = made(1200), folded = () => long.classList.contains("folded");
+  assert.deepEqual([short.classList.contains("folded"), byClass(short, "more").length], [false, 0]);
+  const more = byClass(long, "more")[0];
+  let back = 0; long.scrollIntoView = () => back++;
+  assert.deepEqual([folded(), more.textContent, more.attrs["aria-expanded"]], [true, "Show all 1,200 lines", "false"]);
+  more.click(); assert.deepEqual([folded(), more.textContent, more.attrs["aria-expanded"], back], [false, "Show less", "true", 0]);
+  more.click(); assert.deepEqual([folded(), back], [true, 1]);
+  assert.match(long.textContent, /line 1199/, "folding hides nothing from Copy or a search");
+  assert.equal(made(30, "").classList.contains("open"), true);
+};
 tests["a finished reply with a page offers it at the end, where the reader is"] = async () => {
   const foot = async (text) => { const p = await open(() => plainReply(text)); await p.say("q"); return [p, byClass(p.$("column"), "under").at(-1)]; };
   const [p, row] = await foot("```html\n<p>old\n```\nor\n```html\n<p>new\n```\nEnjoy.");

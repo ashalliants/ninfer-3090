@@ -205,6 +205,7 @@ function highlight(code, lang, into) {
 function runnable(block) {
   return block.type === 'code' && !block.open && (/^(x?html?|svg)$/i.test(block.lang) || /^\s*<(!doctype html|html|svg)\b/i.test(block.code));
 }
+const FOLD_LINES = 24;
 function playButton(code) {
   const play = el('button', 'play', '▶ Preview');
   play.type = 'button'; play.title = 'Run this page here, shut off from your chats and the internet';
@@ -218,7 +219,11 @@ function codeNode(block) {
   copy.title = 'Copy this code'; save.title = 'Save this code as a file';
   copy.addEventListener('click', () => copyText(block.code, copy));
   save.addEventListener('click', () => saveFile('code.' + (EXTENSIONS[lang.toLowerCase()] || (/^\w{1,5}$/.test(lang) ? lang.toLowerCase() : 'txt')), block.code + '\n', 'text/plain'));
-  head.append(el('span', '', lang || 'text'));
+  // Long code is folded to its first lines, so the words around it stay in reach. While it is being
+  // written the same space shows its newest lines instead (.writing in chat.html).
+  const lines = block.code.split('\n').length, long = lines > FOLD_LINES;
+  box.classList.toggle('open', block.open); box.classList.toggle('folded', long);
+  head.append(el('span', '', (lang || 'text') + (long ? ' · ' + nf0.format(lines) + ' lines' : '')));
   if (runnable(block)) {
     const play = playButton(block.code);
     play.classList.add('copy'); head.append(play);
@@ -227,6 +232,15 @@ function codeNode(block) {
   highlight(block.code, lang, code);
   pre.append(code); pre.tabIndex = 0;
   box.append(head, pre);
+  if (long) {
+    const more = el('button', 'more'), label = () => { const folded = box.classList.contains('folded'); more.textContent = folded ? 'Show all ' + nf0.format(lines) + ' lines' : 'Show less'; more.setAttribute('aria-expanded', String(!folded)); };
+    more.type = 'button'; label();
+    more.addEventListener('click', () => {
+      box.classList.toggle('folded'); label();
+      if (box.classList.contains('folded')) box.scrollIntoView({ block: 'nearest' });   // or the page is left far below it
+    });
+    box.append(more);
+  }
   return box;
 }
 

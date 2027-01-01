@@ -883,6 +883,8 @@ installing anything. The [launchers](launchers.md) print the link and open the p
 
 - Replies appear as they are written, with their thinking folded away, tables, formulas and code with copy and save
   buttons. While a long message is being read, the page shows how far the model has got.
+- Code longer than 24 lines is folded to its first lines once it is written; **Show all** opens it. While it is being written you
+  see its newest lines and a count.
 - Add pictures (when the server runs with `--vision`) and text files by button, paste or drag and drop.
   Other files, such as PDF, are refused with a hint.
 - If the connection drops, for example because a phone was locked or changed network, the page picks the reply up where
