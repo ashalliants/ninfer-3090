@@ -9,6 +9,7 @@ int run_softmax_attention_int8_prompt_tests();
 int run_softmax_attention_nvfp4_tests();
 int run_softmax_attention_k8v4_tests();
 int run_softmax_attention_long_split_page_tests();
+int run_softmax_attention_rk4v4_long_tests();
 int run_softmax_attention_plain_and_packed_tests();
 int run_softmax_attention_context_tests();
 
@@ -54,10 +55,13 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--long-split-pages-only") {
         return run_guarded("long split pages", run_softmax_attention_long_split_page_tests);
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--rk4v4-long-only") {
+        return run_guarded("rk4v4 long windows", run_softmax_attention_rk4v4_long_tests);
+    }
     if (argc != 1) {
         std::cerr
             << "usage: ninfer_softmax_attention_test "
-               "[--sm70-wave-cap-only|--dflash2-only|--int8-prompt-only|--nvfp4-only|--k8v4-only|--packed-only|"
+               "[--rk4v4-long-only|--sm70-wave-cap-only|--dflash2-only|--int8-prompt-only|--nvfp4-only|--k8v4-only|--packed-only|"
                "--long-split-pages-only]\n";
         return 2;
     }

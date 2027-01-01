@@ -74,6 +74,12 @@ bool causal_sm70_verify_hmma_enabled() noexcept;
 bool causal_sm70_verify_hmma(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage,
                              std::uint32_t keys) noexcept;
 
+// Whether a small-T call runs the rk4v4 long-window partial kernel (small_t_rk4.cuh): the 27B
+// geometry over an rk4v4 cache, for envelopes reaching past kCausalRk4LongWindowKeys keys.
+inline constexpr std::uint32_t kCausalRk4LongWindowKeys = 2054;
+bool causal_rk4_long_window(std::int32_t q_heads, KvCacheStorage storage,
+                            std::uint32_t keys) noexcept;
+
 // Whether the small-T route has draft-tree masks for this call: the 27B's rk4v4 cache at 4 to 8
 // columns. An envelope with `tree` set always takes that route.
 bool causal_tree_small_t(std::int32_t q_heads, std::int32_t width, KvCacheStorage storage) noexcept;

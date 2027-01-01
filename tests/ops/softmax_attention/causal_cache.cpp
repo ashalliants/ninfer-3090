@@ -159,6 +159,16 @@ constexpr ReductionCriterion kAttentionRk8v4Criterion{
 // oracle consumes those decoded keys, so every remaining error term is rk8v4's.
 constexpr ReductionCriterion kAttentionRk4v4Criterion = kAttentionRk8v4Criterion;
 
+// Peaked attention (AttentionCase::q_amplitude above its default). The INT8 queries' rounding, which
+// the oracle doesn't have, moves scores in proportion to their size, and a handful of keys no longer
+// average it out. Measured for both rk4v4 kernels (small_t_i8.cuh, small_t_rk4.cuh) at amplitudes 16
+// and 64: relative L2 up to 1.8e-2 and single errors up to 4.3e-2 of outputs near 1.
+constexpr ReductionCriterion kAttentionPeakedCriterion{
+    /*relative_l2*/ 2.5e-2,
+    /*gross_absolute*/ 1.0e-2,
+    /*gross_relative_to_max_reference*/ 6.0e-2,
+};
+
 constexpr ReductionCriterion kAttentionFp8Criterion{
     /*relative_l2*/ 1.2e-2,
     /*gross_absolute*/ 4.0e-3,
@@ -247,6 +257,9 @@ struct AttentionCase {
     // Cached V rows from this key on are scaled by v_step_gain (0: no step).
     std::int32_t v_step_key = 0;
     float v_step_gain       = 1.0f;
+    // Half-width of the uniform Q distribution (append cases). The default gives nearly flat
+    // attention; 64 spreads the scores over tens of nats, so few keys hold most of the weight.
+    float q_amplitude = 0.25f;
 };
 
 enum class MappingPattern { Identity, Offset, Fragmented };
@@ -2439,7 +2452,8 @@ int run_a1_case(const Geometry& geometry, const CachePlan& plan, const Attention
     const std::size_t kv_elements = static_cast<std::size_t>(kHeadDim) *
                                     static_cast<std::size_t>(geometry.kv_heads) *
                                     static_cast<std::size_t>(test_case.tokens);
-    std::vector<float> q = make_bf16_values(q_elements, test_case.seed, -0.25f, 0.25f);
+    std::vector<float> q = make_bf16_values(q_elements, test_case.seed, -test_case.q_amplitude,
+                                            test_case.q_amplitude);
     if (test_case.zero_q) std::fill(q.begin(), q.end(), 0.0f);
     std::vector<float> k = make_bf16_values(kv_elements, test_case.seed + 1u, -0.25f, 0.25f);
     std::vector<float> v = make_bf16_values(kv_elements, test_case.seed + 2u, -1.0f, 1.0f);
@@ -2501,7 +2515,9 @@ int run_a1_case(const Geometry& geometry, const CachePlan& plan, const Attention
     const std::vector<std::uint16_t> output_bits =
         copy_from_guarded<std::uint16_t>(dout, q_bits.size());
     int failures = verify_attention(label, bf16_bits_to_double(output_bits), reference,
-                                    attention_criterion(plan, test_case.tokens));
+                                    test_case.q_amplitude > 0.25f
+                                        ? kAttentionPeakedCriterion
+                                        : attention_criterion(plan, test_case.tokens));
     failures += verify_cache(label, cache.snapshot(), expected, plan.dtype == DType::BF16);
     failures += verify_input(label + " q unchanged", dq, q_bits);
     failures += verify_input(label + " k unchanged", dk, k_bits);
@@ -3453,6 +3469,42 @@ int run_long_split_page_cases() {
     return failures;
 }
 
+// The rk4v4 long-window kernel (small_t_rk4.cuh), past 8,198 keys on the 27B geometry: every width,
+// windows that end anywhere in a 32-key tile and a 64-key page, envelopes wider than the window,
+// splits past 64 pages, batch rows of very different lengths, and peaked attention, where the
+// running softmax reference has to move and a split's weights span the whole FP16 range.
+int run_rk4v4_long_window_cases() {
+    int failures             = 0;
+    const Geometry& geometry = kGeometries[0];
+    for (std::int32_t tokens = 1; tokens <= 8; ++tokens) {
+        const auto seed = 1300u + 10u * static_cast<std::uint32_t>(tokens);
+        const std::int32_t base = 8300 + 29 * tokens;
+        for (const float q_amplitude : {0.25f, 16.0f, 64.0f}) {
+            AttentionCase test_case{tokens, base, static_cast<std::uint32_t>(base + tokens), seed};
+            test_case.q_amplitude = q_amplitude;
+            failures += run_a1_case(geometry, kPlanRk4v4, test_case, MappingPattern::Fragmented);
+        }
+        failures += run_a3_case(geometry, kPlanRk4v4, {tokens, base, 16384, seed + 1u},
+                                MappingPattern::Offset);
+    }
+    // A short window under a long envelope, a replayed graph, a tail of one key, and page tables
+    // past one wave's splits.
+    AttentionCase peaked{4, 40955, 65536, 1401u, false, true};
+    peaked.q_amplitude = 64.0f;
+    failures += run_a1_case(geometry, kPlanRk4v4, peaked, MappingPattern::Fragmented);
+    failures += run_a1_case(geometry, kPlanRk4v4, {4, 40, 20000, 1402u}, MappingPattern::Fragmented);
+    failures += run_a1_case(geometry, kPlanRk4v4, {1, 12288, 12289, 1403u}, MappingPattern::Offset);
+    failures += run_a1_case(geometry, kPlanRk4v4, {8, 120000, 131072, 1404u},
+                            MappingPattern::Fragmented);
+    failures += run_batch_case(geometry, kPlanRk4v4,
+                               {4, {79872, 30000, 81000, 9000}, {4, 4, 3, 4}, {2, 0, 3, 1},
+                                MappingPattern::Fragmented, 1405u});
+    failures += run_batch_case(geometry, kPlanRk4v4,
+                               {8, {20011, 300, 12000}, {8, 5, 0}, {2, 0, 1},
+                                MappingPattern::Fragmented, 1406u});
+    return failures;
+}
+
 // The 27B INT8 G64 shapes around the sm_70 tensor-core small-T kernel (small_t_i8_hmma.cuh), which
 // takes one column from 20,480 keys, two from 6,144, three and four from 1,024 and five to eight at
 // any count: each width above its threshold and the CUDA-core route just below one, with loose and
@@ -4388,6 +4440,17 @@ int run_softmax_attention_dflash2_tests() {
     failures += run_case_allowing_arch_skip("causal_softmax_attention DFlash2 verification",
                                             [] { return run_dflash2_cases(); });
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention DFlash2\n";
+    return failures == 0 ? 0 : 1;
+}
+
+// The rk4v4 long-window cases alone (--rk4v4-long-only), about a minute.
+int run_softmax_attention_rk4v4_long_tests() {
+    if (cuda_unavailable()) {
+        std::cout << "SKIP: no usable CUDA device\n";
+        return 77;
+    }
+    const int failures = run_rk4v4_long_window_cases();
+    std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention rk4v4 long windows\n";
     return failures == 0 ? 0 : 1;
 }
 

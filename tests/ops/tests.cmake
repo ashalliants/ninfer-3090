@@ -332,6 +332,10 @@ if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70" AND NOT NINFER_HOST_ONLY)
     ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=0;NINFER_SM70_HMMA_SPLITS=13")
 endif()
 
+# The rk4v4 long-window kernel (small_t_rk4.cuh) against the FP64 oracle.
+ninfer_add_test_variant(ninfer_softmax_attention_rk4v4_long_test
+  ninfer_softmax_attention_test --rk4v4-long-only)
+
 # INT8-family (INT8-G64, rk8v4, rk4v4) FA2 prompt route: full prefill chunks, short launches and
 # key splits over 4K-40K histories against the FP64 oracle at sampled query rows. ~530 s with the
 # oracle on 12 threads (546 cases; 45-60 min single-threaded). TIMEOUT leaves room for a busy host.
@@ -344,6 +348,7 @@ set_tests_properties(
   ninfer_softmax_attention_k8v4_test
   ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_int8_prompt_test
+  ninfer_softmax_attention_rk4v4_long_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 # causal_softmax_attention's [128,32,2] profile (Muse Glimmer 1.5): BF16 cache, caller scale,
