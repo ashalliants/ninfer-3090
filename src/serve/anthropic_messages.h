@@ -76,6 +76,7 @@ public:
 
     std::vector<std::string> reasoning_delta(const std::string& text);
     std::vector<std::string> content_delta(const std::string& text);
+    std::vector<std::string> tool_call_delta(const ninfer::OutputDelta& delta);
     std::vector<std::string> finish(const GenerationOutcome& outcome);
     std::string error(const ApiError& api_error) const;
 
@@ -83,6 +84,7 @@ private:
     std::string start_with_cache(std::optional<int> cache_read_input_tokens);
     std::vector<std::string> close_thinking();
     std::vector<std::string> close_text();
+    std::vector<std::string> close_tool();
 
     AnthropicResponseIdentity identity_;
     std::string reasoning_;
@@ -92,6 +94,8 @@ private:
     int next_index_     = 0;
     int thinking_index_ = -1;
     int text_index_     = -1;
+    int tool_index_             = -1; // the open tool_use block
+    std::size_t streamed_calls_ = 0;
     bool started_       = false;
     bool finished_      = false;
     bool thinking_open_ = false;

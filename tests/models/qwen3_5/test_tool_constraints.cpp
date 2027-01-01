@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -463,7 +464,132 @@ void fenced_calls(ninfer::text::GrammarCompiler& compiled) {
     }
 }
 
+// Whatever pieces the text arrives in, the streamed deltas are the final calls, and text arguments
+// do not wait for their end.
+void streamed_arguments() {
+    const Json source{{"type", "object"},
+                      {"properties",
+                       {{"text", {{"type", "string"}}},
+                        {"maybe", {{"type", {"string", "null"}}}},
+                        {"count", {{"type", "integer"}}},
+                        {"flag", {{"type", "boolean"}}},
+                        {"list", {{"type", "array"}}},
+                        {"any", Json::object()}}},
+                      {"additionalProperties", false}};
+    const Json strict_source{{"type", "object"},
+                             {"properties",
+                              {{"text", {{"type", "string"}}},
+                               {"count", {{"type", "integer"}}},
+                               {"list", {{"type", "array"}, {"items", {{"type", "string"}}}}}}},
+                             {"required", {"text", "count", "list"}},
+                             {"additionalProperties", false}};
+    const auto argument = [](std::string_view name, std::string_view value) {
+        return "<parameter=" + std::string(name) + ">\n" + std::string(value) + "\n</parameter>\n";
+    };
+    const auto framed = [](const std::string& body) {
+        return "<tool_call>\n<function=call>\n" + body + "</function>\n</tool_call>";
+    };
+
+    struct Delta {
+        std::string name, arguments;
+    };
+
+    const auto stream = [](const auto& bound, std::string_view text, auto next_size,
+                           frontend::ToolCallOutputDecoder::Terminal* terminal) {
+        frontend::ToolCallOutputDecoder decoder(bound, 64);
+        std::vector<Delta> calls;
+        while (!text.empty()) {
+            const std::size_t size = std::min<std::size_t>(next_size(), text.size());
+            (void)decoder.feed(text.substr(0, size));
+            text.remove_prefix(size);
+            for (const auto& delta : decoder.take_tool_deltas()) {
+                require(delta.channel == ninfer::OutputChannel::ToolCall, "wrong delta channel");
+                if (!delta.tool_name.empty()) calls.push_back({delta.tool_name, {}});
+                require(delta.tool_index + 1 == calls.size(), "a delta named the wrong call");
+                calls.back().arguments += delta.text;
+            }
+        }
+        if (terminal) *terminal = decoder.finish();
+        return calls;
+    };
+    const auto loose  = contract(source, false);
+    const auto strict = contract(strict_source, true);
+    const std::vector<std::string> values{"",
+                                          "null",
+                                          "null\r",
+                                          "nul",
+                                          "nullable",
+                                          "a\r\nb\r",
+                                          "\n</param",
+                                          "你好 😀",
+                                          "\"\\",
+                                          "7",
+                                          "true",
+                                          "[1, \"x\"]",
+                                          "<parameter=x>\n\n",
+                                          "</function>\n</tool_call>",
+                                          "\r"};
+    std::mt19937 random(7);
+    for (int round = 0; round < 3000; ++round) {
+        const bool use_strict = round % 3 == 0;
+        std::string text      = round % 2 ? "Calling.\n\n" : "";
+        for (int call = 0, count = 1 + static_cast<int>(random() % 3); call < count; ++call) {
+            if (call) text += "\n";
+            const auto any = [&] { return values[random() % values.size()]; };
+            std::string body;
+            if (use_strict) {
+                body = argument("text", any()) + argument("count", "42") +
+                       argument("list", R"(["a\n", "]"])");
+            } else {
+                for (const char* name : {"text", "maybe", "count", "flag", "list", "any", "extra"})
+                    if (random() % 2) body += argument(name, any());
+            }
+            text += framed(body);
+        }
+        frontend::ToolCallOutputDecoder::Terminal terminal;
+        const std::size_t largest = 1 + random() % 40;
+        const auto calls          = stream(
+            use_strict ? strict : loose, text, [&] { return 1 + random() % largest; }, &terminal);
+        require(calls.size() == terminal.tool_calls.size(), "a completed call was not streamed");
+        for (std::size_t i = 0; i < calls.size(); ++i) {
+            require(calls[i].name == terminal.tool_calls[i].name &&
+                        calls[i].arguments == terminal.tool_calls[i].arguments_json,
+                    "streamed arguments differ from the final ones");
+        }
+    }
+
+    const auto one = [] { return std::size_t{1}; };
+    auto cut = stream(loose, "<tool_call>\n<function=call>\n<parameter=text>\nline one\nline tw",
+                      one, nullptr);
+    require(cut.size() == 1 && cut[0].arguments == R"({"text":"line one\nline tw)",
+            "a text argument waited for its end");
+    cut = stream(loose, "<tool_call>\n<function=call>\n<parameter=count>\n12", one, nullptr);
+    require(cut.size() == 1 && cut[0].arguments == "{", "an unfinished number was published");
+    // A repeated name keeps both values in the JSON text; its readers take the last, as the result
+    // does.
+    const auto repeated =
+        framed(argument("text", "a") + argument("count", "1") + argument("text", "b"));
+    frontend::ToolCallOutputDecoder::Terminal terminal;
+    cut = stream(loose, repeated, one, &terminal);
+    require(Json::parse(cut[0].arguments) == Json::parse(terminal.tool_calls.at(0).arguments_json),
+            "a repeated argument streams another value");
+    // Calls the turn ends up returning as text, or the client started itself, are never streamed.
+    require(stream(loose, "```\n" + framed(argument("text", "a")) + "\n```", one, nullptr).empty(),
+            "a call quoted in Markdown code was streamed");
+    ninfer::ToolChoice free;
+    free.constraints = ninfer::ToolConstraintMode::Automatic;
+    require(
+        stream(contract(source, false, free), framed(argument("text", "a")), one, nullptr).empty(),
+        "an unconstrained call was streamed");
+    frontend::ToolCallOutputDecoder continued(loose, 64);
+    continued.initialize_continuation("<tool_call>\n<function=call>\n");
+    (void)continued.feed(argument("text", "a") + "</function>\n</tool_call>");
+    require(continued.take_tool_deltas().empty() && continued.finish().tool_calls.size() == 1,
+            "a call the client started was streamed");
+}
+
 void run() {
+    streamed_arguments();
     auto compiled = compiler();
     basic_contracts(compiled);
     selected_contracts(compiled);

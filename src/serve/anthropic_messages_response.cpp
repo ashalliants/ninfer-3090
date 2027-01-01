@@ -323,6 +323,38 @@ std::vector<std::string> AnthropicMessagesStream::close_text() {
         event("content_block_stop", Json{{"type", "content_block_stop"}, {"index", text_index_}})};
 }
 
+std::vector<std::string> AnthropicMessagesStream::close_tool() {
+    if (tool_index_ < 0) { return {}; }
+    return {event("content_block_stop",
+                  Json{{"type", "content_block_stop"}, {"index", std::exchange(tool_index_, -1)}})};
+}
+
+std::vector<std::string>
+AnthropicMessagesStream::tool_call_delta(const ninfer::OutputDelta& delta) {
+    if (!started_ || finished_) { throw std::logic_error("invalid Anthropic tool delta state"); }
+    std::vector<std::string> events;
+    if (!delta.tool_name.empty()) {
+        append(events, close_thinking());
+        append(events, close_text());
+        append(events, close_tool());
+        tool_index_ = next_index_++;
+        ++streamed_calls_;
+        events.push_back(event("content_block_start",
+                               Json{{"type", "content_block_start"},
+                                    {"index", tool_index_},
+                                    {"content_block", Json{{"type", "tool_use"},
+                                                           {"id", random_identifier("toolu_")},
+                                                           {"name", delta.tool_name},
+                                                           {"input", Json::object()}}}}));
+    }
+    events.push_back(
+        event("content_block_delta",
+              Json{{"type", "content_block_delta"},
+                   {"index", tool_index_},
+                   {"delta", Json{{"type", "input_json_delta"}, {"partial_json", delta.text}}}}));
+    return events;
+}
+
 std::vector<std::string> AnthropicMessagesStream::finish(const GenerationOutcome& outcome) {
     if (!started_ || finished_) { throw std::logic_error("invalid Anthropic stream finish state"); }
     require_prefix(outcome.reasoning, reasoning_, "reasoning");
@@ -340,9 +372,13 @@ std::vector<std::string> AnthropicMessagesStream::finish(const GenerationOutcome
     if (!content_suffix.empty()) { append(events, content_delta(content_suffix)); }
     append(events, close_thinking());
     append(events, close_text());
+    // A call the token limit cut stays as far as it was written; the stop reason says so.
+    append(events, close_tool());
 
+    std::size_t position = 0;
     for (const ToolCall& call : materialize_tool_calls(outcome)) {
         (void)parse_tool_input(call);
+        if (position++ < streamed_calls_) { continue; }
         const int index = next_index_++;
         events.push_back(
             event("content_block_start", Json{{"type", "content_block_start"},
