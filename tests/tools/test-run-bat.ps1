@@ -102,6 +102,12 @@ class Server { static int Main(string[] args) {
     if (-not (Invoke-Launcher @{ NINFER_HOST = '0.0.0.0'; NINFER_API_KEY = 'a b/c' }).Output.Contains('Chat: http://127.0.0.1:8080/chat#key=a%20b%2Fc')) {
         throw 'FAIL: no chat link that carries the key'
     }
+    foreach ($pair in @('::1', '[::1]'), @('[::1]', '[::1]'), @('::', '127.0.0.1'), @('192.168.1.20', '192.168.1.20')) {
+        $output = (Invoke-Launcher @{ NINFER_HOST = $pair[0] }).Output
+        if (-not $output.Contains("Chat: http://$($pair[1]):8080/chat") -or -not $output.Contains("Dashboard: http://$($pair[1]):8080/dashboard")) {
+            throw "FAIL: links that do not open for host $($pair[0])`n$output"
+        }
+    }
 
     # Every listed option reaches the server when its variable is set.
     $variables = @{}

@@ -340,17 +340,22 @@ if defined UNCENSORED_LORA echo Uncensored: requests use the "uncensored" adapte
 if not "%NINFER_ALLOWED_HOST%"=="" echo Allowed host names: %NINFER_ALLOWED_HOST%
 rem The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).
 echo Command: "%SERVER%" "%MODEL%" %ARGS%
-echo API: http://%HOST%:%PORT%/v1
+rem An IPv6 address takes brackets in a link.
+set "URL_HOST=%HOST%"
+echo(%HOST%| findstr /b /v "\[" | findstr ":" >nul
+if not errorlevel 1 set "URL_HOST=[%HOST%]"
+echo API: http://%URL_HOST%:%PORT%/v1
 rem The browser pages: chat, and the live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
 rem the browser never sends to the server, so the page opens already signed in. PowerShell percent-encodes
 rem the key, so any character in it is safe in a link.
-set "DASH_HOST=%HOST%"
-if "%HOST%"=="0.0.0.0" set "DASH_HOST=127.0.0.1"
+set "DASH_HOST=%URL_HOST%"
+if "%URL_HOST%"=="0.0.0.0" set "DASH_HOST=127.0.0.1"
+if "%URL_HOST%"=="[::]" set "DASH_HOST=127.0.0.1"
 set "DASH_KEY="
 if defined NINFER_API_KEY for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "[uri]::EscapeDataString($env:NINFER_API_KEY)"`) do set "DASH_KEY=#key=%%K"
 echo Chat: http://%DASH_HOST%:%PORT%/chat%DASH_KEY%
 echo Dashboard: http://%DASH_HOST%:%PORT%/dashboard%DASH_KEY%
-if not "%DASH_HOST%"=="%HOST%" echo            (on another computer, use this machine's address instead of %DASH_HOST%)
+if not "%DASH_HOST%"=="%URL_HOST%" echo            (on another computer, use this machine's address instead of %DASH_HOST%)
 echo.
 
 if /i "%PROFILE%"=="tuned" goto :launch_logged

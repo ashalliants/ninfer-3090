@@ -231,6 +231,12 @@ banner="$(run_sh NINFER_HOST=0.0.0.0 NINFER_API_KEY='a b/c' -- qwen38-27b)"
    "$banner" == *'Dashboard: http://127.0.0.1:8080/dashboard#key=a%20b%2Fc'* && "$banner" == *'--profile tuned'* ]] || {
   printf 'run.sh banner lacks the chat link, the dashboard link or the command:\n%s\n' "$banner" >&2; exit 1
 }
+for pair in '::1 [::1]' '[::1] [::1]' ':: 127.0.0.1' '192.168.1.20 192.168.1.20'; do
+  banner="$(run_sh NINFER_HOST="${pair% *}" -- qwen38-27b)"
+  [[ "$banner" == *"Chat: http://${pair#* }:8080/chat"* && "$banner" == *"Dashboard: http://${pair#* }:8080/dashboard"* ]] || {
+    printf 'run.sh printed links that do not open for host %s:\n%s\n' "${pair% *}" "$banner" >&2; exit 1
+  }
+done
 
 # Host retry. A machine short of RAM can fail to pin the tuned 8 GiB host cache; run.sh then halves it, down to none.
 # The stub refuses with the engine's own message until the size fits, and logs the size of every attempt.

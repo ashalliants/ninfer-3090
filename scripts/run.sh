@@ -271,11 +271,14 @@ fi
 printf 'Command:'
 printf ' %q' "$server" "$MODEL" "${args[@]}"
 printf '\n'
-printf 'API: http://%s:%s/v1\n' "$HOST" "$PORT"
+# An IPv6 address takes brackets in a link.
+url_host="$HOST"
+case "$url_host" in '['*) ;; *:*) url_host="[$url_host]" ;; esac
+printf 'API: http://%s:%s/v1\n' "$url_host" "$PORT"
 # The browser pages: chat, and the live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
 # the browser never sends to the server, so the page opens already signed in.
-dash_host="$HOST"
-case "$dash_host" in 0.0.0.0|'::'|'[::]') dash_host=127.0.0.1 ;; esac
+dash_host="$url_host"
+case "$dash_host" in 0.0.0.0|'[::]') dash_host=127.0.0.1 ;; esac
 dash_key=''
 if [[ -n "${NINFER_API_KEY:-}" ]]; then
   dash_key="#key=$(
@@ -289,7 +292,7 @@ if [[ -n "${NINFER_API_KEY:-}" ]]; then
 fi
 printf 'Chat: http://%s:%s/chat%s\n' "$dash_host" "$PORT" "$dash_key"
 printf 'Dashboard: http://%s:%s/dashboard%s\n' "$dash_host" "$PORT" "$dash_key"
-[[ "$dash_host" == "$HOST" ]] || printf '           (on another computer, use this machine'"'"'s address instead of %s)\n' "$dash_host"
+[[ "$dash_host" == "$url_host" ]] || printf '           (on another computer, use this machine'"'"'s address instead of %s)\n' "$dash_host"
 printf '\n'
 
 # The server's own default for these models' host cache (serving_profile.cpp), which a retry halves.

@@ -20,7 +20,7 @@ machine. A newer, tuned llama.cpp narrows the gap to about 1.5x: [comparison](do
 
 ![Recording of the live page: a graphics card with fans for eyes sleeps, wakes when four requests arrive, and streams of dots show it reading a prompt and writing four replies, with each one's speed.](docs/assets/live-gpu.gif)
 
-*The live page that comes with the server, recorded in real time: Qwen3.8-27B answering four people at once on one RTX 3090.*
+*The live page that comes with the server, recorded in real time: Qwen3.8-27B answering four requests at once on one RTX 3090.*
 
 ## Why people use it
 
