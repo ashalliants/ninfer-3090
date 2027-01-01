@@ -27,9 +27,9 @@ using Json = nlohmann::json;
 
 constexpr int kSchemaVersion = 1;
 // 'NInH': marks the file as this store's, so another program's database is refused, not written to.
+constexpr std::int64_t kApplicationId = 0x4E496E48;
 // How long a write waits for another process that is using the file.
 constexpr int kBusyMs = 5000;
-constexpr std::int64_t kApplicationId = 0x4E496E48;
 
 // The detail totals are kept at, in seconds, and for how long (0: for good).
 struct Detail {
