@@ -124,11 +124,14 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 @media (max-width: 1100px) { .preview { position: absolute; inset: 0; z-index: 30; border-left: 0; } }
 .code-head span { margin-right: auto; font-family: var(--mono); }
 .code pre { margin: 0; padding: 12px 14px; overflow-x: auto; } .code pre:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.code.folded pre, .writing .code.open pre { max-height: 290px; overflow: hidden; }
+.code.folded pre, .writing .code.open pre { max-height: 290px; overflow: auto hidden; }
 .code.folded pre { mask-image: linear-gradient(#000 70%, transparent); }
 .code .more { display: block; width: 100%; border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 9px; background: var(--raised); color: var(--accent); font-size: 13px; }
-/* Laid out from the end up, so the newest lines show. */
-.writing .code.open pre { display: flex; flex-direction: column-reverse; mask-image: none; } .writing .code.open pre code { flex: none; } .writing .code.open .more { display: none; }
+.writing .code.open pre { mask-image: none; } .writing .code.open .more { display: none; }
+.writing > .code.open pre { overflow-y: auto; overflow-anchor: none; }
+/* Code inside a list is drawn anew each time, which would lose the reader's place. It does not scroll;
+   laying it out from the end up puts its newest lines in view and its overflow off the top. */
+.writing > :not(.code) .code.open pre { display: flex; flex-direction: column-reverse; } .writing > :not(.code) .code.open pre code { flex: none; }
 .code code { display: block; background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
 :root { --hl-k: #7c3fc4; --hl-s: #1a7a3c; --hl-n: #a84b00; --hl-f: #0a6c9c; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; } }
@@ -518,6 +521,8 @@ function drawMarkdown(view, into, text) {
   const before = view.drawn.get(into) || [], blocks = markdownBlocks(text);
   let same = 0;
   while (same < before.length && same < blocks.length && before[same].src === blocks[same].src && before[same].type === blocks[same].type && before[same].open === blocks[same].open) same++;
+  // Code still being written grows where it is, so it can be scrolled meanwhile.
+  if (same < before.length && same < blocks.length && before[same].open && blocks[same].type === 'code') into.childNodes[same].redraw(blocks[same++]);
   while (into.childNodes.length > same) into.lastChild.remove();
   for (const b of blocks.slice(same)) into.append(markdownNode(b));
   view.drawn.set(into, blocks);
@@ -536,6 +541,8 @@ function drawReply(m) {
   const text = m.text || '';
   drawMarkdown(v, v.body, now ? text.slice(0, now.shown) : text);
   v.body.classList.toggle('writing', !!(now && now.shown));
+  const last = v.drawn.get(v.body).at(-1);
+  if (last && last.type === 'code' && last.open) v.body.lastChild.follow(!!now);
   wetInk(now && moving() ? v.body : null);
   v.state.hidden = !now;
   if (now) drawState(v, m, now);

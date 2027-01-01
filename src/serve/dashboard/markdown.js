@@ -212,35 +212,57 @@ function playButton(code) {
   play.addEventListener('click', () => showPreview(code));
   return play;
 }
+// The node stays while its code is being written, and redraw() gives it more: a new one each time
+// would drop the reader's place and end their drag.
 function codeNode(block) {
-  const box = el('div', 'code'), head = el('div', 'code-head'), pre = el('pre'), code = el('code'), lang = block.lang.replace(/[^\w+#.-]/g, '').slice(0, 20);
+  const box = el('div', 'code'), head = el('div', 'code-head'), pre = el('pre'), more = el('button', 'more');
   const copy = el('button', 'copy', 'Copy'), save = el('button', 'copy', 'Save');
-  copy.type = save.type = 'button';
+  let lang = '', lines = 0, was = 0, held = false, goal = 0, moved = 0;
+  copy.type = save.type = more.type = 'button';
   copy.title = 'Copy this code'; save.title = 'Save this code as a file';
   copy.addEventListener('click', () => copyText(block.code, copy));
   save.addEventListener('click', () => saveFile('code.' + (EXTENSIONS[lang.toLowerCase()] || (/^\w{1,5}$/.test(lang) ? lang.toLowerCase() : 'txt')), block.code + '\n', 'text/plain'));
-  // Long code is folded to its first lines, so the words around it stay in reach. While it is being
-  // written the same space shows its newest lines instead (.writing in chat.html).
-  const lines = block.code.split('\n').length, long = lines > FOLD_LINES;
-  box.classList.toggle('open', block.open); box.classList.toggle('folded', long);
-  head.append(el('span', '', (lang || 'text') + (long ? ' · ' + nf0.format(lines) + ' lines' : '')));
-  if (runnable(block)) {
-    const play = playButton(block.code);
-    play.classList.add('copy'); head.append(play);
-  }
-  head.append(copy, save);
-  highlight(block.code, lang, code);
-  pre.append(code); pre.tabIndex = 0;
+  const fold = (on) => { box.classList.toggle('folded', on); more.textContent = on ? 'Show all ' + nf0.format(lines) + ' lines' : 'Show less'; more.setAttribute('aria-expanded', String(!on)); };
+  more.addEventListener('click', () => {
+    fold(!box.classList.contains('folded'));
+    if (box.classList.contains('folded')) box.scrollIntoView({ block: 'nearest' });   // or the page is left far below it
+  });
+  // Any move up lets go of the newest line; coming back to the end follows it again. The end moves
+  // off while a flick is on its way there, so what counts is where it was when that move began.
+  pre.addEventListener('scroll', () => {
+    const at = pre.scrollTop, end = pre.scrollHeight - pre.clientHeight, now = Date.now();
+    if (at < was) { held = end - at > 1; moved = 0; }
+    else if (at > was) { if (now - moved > 200) goal = end; moved = now; if (at > goal - 60) held = false; }
+    was = at;
+  });
+  pre.tabIndex = 0;
   box.append(head, pre);
-  if (long) {
-    const more = el('button', 'more'), label = () => { const folded = box.classList.contains('folded'); more.textContent = folded ? 'Show all ' + nf0.format(lines) + ' lines' : 'Show less'; more.setAttribute('aria-expanded', String(!folded)); };
-    more.type = 'button'; label();
-    more.addEventListener('click', () => {
-      box.classList.toggle('folded'); label();
-      if (box.classList.contains('folded')) box.scrollIntoView({ block: 'nearest' });   // or the page is left far below it
-    });
-    box.append(more);
-  }
+  box.redraw = (next) => {
+    const code = el('code');
+    block = next; lang = block.lang.replace(/[^\w+#.-]/g, '').slice(0, 20); lines = block.code.split('\n').length;
+    // Long code is folded to its first lines, so the words around it stay in reach.
+    const long = lines > FOLD_LINES;
+    box.classList.toggle('open', block.open);
+    fold(long);
+    head.replaceChildren(el('span', '', (lang || 'text') + (long ? ' · ' + nf0.format(lines) + ' lines' : '')));
+    if (runnable(block)) {
+      const play = playButton(block.code);
+      play.classList.add('copy'); head.append(play);
+    }
+    head.append(copy, save);
+    highlight(block.code, lang, code);
+    pre.replaceChildren(code);
+    if (long && box.lastChild !== more) box.append(more);
+    if (!block.open) box.follow(false);
+  };
+  // Shows the newest line, or the first ones once nothing more is coming. While the reader is
+  // elsewhere the position is left alone: setting it, even to what it is, ends a scroll under way.
+  box.follow = (live) => {
+    if (live && held) return;
+    pre.scrollTop = live ? pre.scrollHeight : 0;
+    was = pre.scrollTop; held = false;
+  };
+  box.redraw(block);
   return box;
 }
 

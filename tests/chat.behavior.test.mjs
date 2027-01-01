@@ -333,6 +333,25 @@ tests["long code is folded until asked for, short code is not"] = async () => {
   assert.match(long.textContent, /line 1199/, "folding hides nothing from Copy or a search");
   assert.equal(made(30, "").classList.contains("open"), true);
 };
+tests["code being written can be scrolled, and follows again from its end"] = async () => {
+  const p = await open();
+  p.run("into = el('div'), view = { drawn: new Map() }");
+  const draw = (n, tail = "") => { p.ctx.src = "Here:\n\n```js\n" + Array.from({ length: n }, (_, i) => "line " + i).join("\n") + tail; p.run("drawMarkdown(view, into, src)"); return p.run("into.childNodes[1]"); };
+  const box = draw(30), pre = box.all((x) => x.tag === "pre")[0];
+  // A stand-in for layout: 20 px a line in a box of 200, and a count of the times the page moves it.
+  let at = 0, moved = 0;
+  const tall = () => 20 * pre.textContent.split("\n").length;
+  Object.defineProperties(pre, { scrollHeight: { get: tall }, clientHeight: { get: () => 200 }, scrollTop: { get: () => at, set: (v) => { moved++; at = Math.max(0, Math.min(v, tall() - 200)); } } });
+  const more = (n) => { assert.equal(draw(n), box); moved = 0; box.follow(true); return [at, moved]; }, scroll = (to) => { at = to; return pre.fire("scroll"); };
+  assert.deepEqual(more(31), [420, 1], "follows the newest line");
+  await scroll(410); assert.deepEqual(more(36), [410, 0], "a small move up is not fought");
+  await scroll(200); await scroll(300); assert.deepEqual(more(37), [300, 0], "part of the way back still holds");
+  await scroll(250); await scroll(260); draw(60); await scroll(530);
+  assert.deepEqual(more(61), [1020, 1], "reaching where the end was when the move began follows again");
+  await scroll(100); draw(41, "\n```\n\nDone.");
+  assert.equal(box.all((x) => x.tag === "pre")[0], pre);
+  assert.deepEqual([at, box.classList.contains("open"), byClass(box, "more").map((b) => b.textContent)], [0, false, ["Show all 41 lines"]]);
+};
 tests["a finished reply with a page offers it at the end, where the reader is"] = async () => {
   const foot = async (text) => { const p = await open(() => plainReply(text)); await p.say("q"); return [p, byClass(p.$("column"), "under").at(-1)]; };
   const [p, row] = await foot("```html\n<p>old\n```\nor\n```html\n<p>new\n```\nEnjoy.");
