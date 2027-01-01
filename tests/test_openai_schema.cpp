@@ -1386,9 +1386,10 @@ int test_streamed_tool_calls() {
     GenerationOutcome input                          = outcome;
     input.tool_calls[0].arguments_json               = R"({"input":"raw"})";
     const auto [mixed, mixed_reason, mixed_streamed] = run(input, {"Write"});
-    failures += check(mixed_streamed == 2 && mixed.size() == 2 && mixed[0]["type"] == "custom" &&
-                          mixed[0]["ids"] == 1 && mixed[1]["text"] == "{}",
-                      "a custom tool beside a streamed function was lost or sent twice");
+    failures +=
+        check(mixed_streamed == 1 && mixed.size() == 2 && mixed[0]["type"] == "custom" &&
+                  mixed[0]["ids"] == 1 && mixed[1]["text"] == "{}",
+              "a custom tool and the function after it were not sent once, in order, at the end");
     GenerationOutcome cut = outcome;
     cut.finish_reason     = ninfer::FinishReason::OutputLimit;
     cut.tool_calls.clear();

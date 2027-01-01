@@ -365,7 +365,9 @@ std::vector<std::string> OpenAIChatStream::tool_call_delta(const ninfer::OutputD
     }
     Json call{{"index", delta.tool_index}};
     if (!delta.tool_name.empty()) {
-        if (custom_tools_.contains(delta.tool_name)) { return {}; }
+        // finish() sends a custom call, and every call after it so that the calls keep their order.
+        calls_held_ |= custom_tools_.contains(delta.tool_name);
+        if (calls_held_) { return {}; }
         streamed_calls_.insert(delta.tool_index);
         call["id"]       = new_openai_chat_tool_call_id();
         call["type"]     = "function";

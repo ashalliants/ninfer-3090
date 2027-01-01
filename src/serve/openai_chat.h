@@ -70,6 +70,7 @@ private:
     OpenAIChatResponseIdentity identity_;
     std::unordered_set<std::string> custom_tools_;
     std::unordered_set<std::uint32_t> streamed_calls_; // by index
+    bool calls_held_ = false;
     std::string reasoning_;
     std::string content_;
     std::optional<ninfer::GenerationTimingObservation> live_timing_;

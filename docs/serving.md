@@ -1966,7 +1966,7 @@ booleans, objects and arrays arrive whole. If the token limit cuts a call, the c
 of its arguments and the terminal status says so (`length`, `max_tokens`, or Responses
 `incomplete` with no `done` event for that call): do not run it. If a model repeats a parameter, the
 streamed JSON repeats the key, and the last value counts. Calls are sent whole at the end of the turn for free
-generation (`tool_constraints:"auto"`), `custom` tools, a call the client's own assistant message
+generation (`tool_constraints:"auto"`), `custom` tools and any call after one, a call the client's own assistant message
 started, and the models whose tool calls have their own token format (Muse Glimmer, Mistral 5,
 Inkling-2).
 Assistant continuation may finish a partial call; a prefix containing a completed call is rejected.
