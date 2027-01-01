@@ -101,11 +101,6 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
-std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_context) {
-    return "prepared prompt has " + std::to_string(prompt_tokens) +
-           " tokens, exceeding Engine max_context " + std::to_string(max_context);
-}
-
 // The summary strategy's reuse probe waits at most this long for the worker to answer it between
 // cycles: a decode cycle is far shorter, a prefill step (about 1.5 s at chunk 4096) longer. An
 // unanswered probe counts as warm and as a timeout (docs/maintainer/lossy-long-prefill.md,
@@ -1478,7 +1473,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (token_ids.size() > impl_->capacity()) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           context_capacity_error(token_ids.size(), impl_->capacity()));
+                           runtime::context_length_message(token_ids.size(), impl_->capacity()));
     }
     if (impl_->inkling2 != nullptr) {
         return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
@@ -1604,9 +1599,9 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             "after the graft");
     }
     if (prompt_summary.prompt_tokens > impl_->options.max_context) {
-        throw RequestError(
-            RequestErrorKind::ContextLengthExceeded,
-            context_capacity_error(prompt_summary.prompt_tokens, impl_->options.max_context));
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           runtime::context_length_message(prompt_summary.prompt_tokens,
+                                                           impl_->options.max_context));
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (impl_->inkling2 != nullptr) { impl_->inkling2->check_request(resolved_options); }
