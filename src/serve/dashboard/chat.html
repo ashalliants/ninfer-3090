@@ -158,7 +158,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .tray .drop { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; padding: 0; line-height: 1; border-radius: 50%; background: var(--text); color: var(--bg); border: 0; }
 .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .controls select, .controls button { border-radius: 8px; font-size: 13px; }
-.controls select { max-width: 240px; text-overflow: ellipsis; }
+.controls select { max-width: 210px; text-overflow: ellipsis; }
 .controls .go { margin-left: auto; min-width: 76px; padding: 6px 14px; font-size: 14px; }
 .controls .set { border-color: var(--accent); }
 .fine { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; margin: 7px 4px 0; font-size: 12px; color: var(--text-2); }
@@ -231,6 +231,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
           <button type="button" id="attach" title="Add pictures or text files. You can also paste or drop them here.">+ Add file</button>
           <input type="file" id="file" multiple hidden>
           <select id="model" aria-label="Model" title="Which model answers"></select>
+          <select id="lora" aria-label="LoRA" title="A LoRA is an add-on that changes how the model answers. You can switch at any time, even in the middle of a chat." hidden></select>
           <select id="effort" aria-label="Thinking" title="Thinking first gives better answers to hard questions, but takes longer">
             <option value="">Thinks as usual</option><option value="none">Answers right away</option><option value="low">Thinks a little</option><option value="high">Thinks hard</option>
           </select>
@@ -254,7 +255,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
 'use strict';
 /*@include ui.js*/
 /*@include markdown.js*/
-const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort';
+const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort', LORA_STORE = 'ninfer-chat-loras';
 const BEST_STORE = 'ninfer-chat-best';
 const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
 
@@ -546,6 +547,7 @@ function drawReply(m) {
   if (s && s.written) parts.push(nf0.format(s.written) + ' tokens');
   if (m.firstMs && !m.problem) parts.push('first word after ' + seconds(m.firstMs));
   if (m.model && models.length > 1) parts.push(m.model);
+  if (m.lora !== undefined) parts.push(m.lora ? 'LoRA ' + m.lora : 'no LoRA');
   if (parts.length) row.append(el('span', 'stats', parts.join(' · ')));
   if (m.best) row.append(el('span', 'best', '🏆 Your fastest reply yet'));
   v.under.append(row);
@@ -680,7 +682,8 @@ async function ask(question) {
   if (running.has(c.id)) return;
   c.leaf = question.id;
   const model = $('model').value, effort = $('effort').value, known = models.find((m) => m.id === model);
-  const reply = { role: 'assistant', text: '', thinking: '', model };
+  const lora = known && known.loras.length ? $('lora').value : undefined;
+  const reply = { role: 'assistant', text: '', thinking: '', model, lora };
   const now = { abort: new AbortController(), from: Date.now(), reply: null, progress: null, opened: false, speed: 0, thoughtFrom: 0, shown: 0, drawnAt: 0, tokens: 0, paces: [], paceAt: 0, paceFrom: 0, loads: known && known.state && known.state !== 'loaded' };
   const placed = now.reply = addMessage(c, question.id, reply);
   running.set(c.id, now);
@@ -711,6 +714,7 @@ async function ask(question) {
     // The question and what led to it; the reply just placed is empty, so it adds nothing.
     const body = { model, messages: await wireMessages(c), stream: true, stream_options: { include_usage: true }, timings_per_token: true, return_progress: true };
     if (effort) body.reasoning_effort = effort;
+    if (lora !== undefined && lora !== known.lora) body.lora = lora;   // '' asks for the model without one
     if (c.mood) body.temperature = Number(c.mood);
     const res = await fetch('/v1/chat/completions', { method: 'POST', body: JSON.stringify(body), signal: now.abort.signal, cache: 'no-store', credentials: 'omit',
       headers: Object.assign({ 'Content-Type': 'application/json' }, apiKey ? { Authorization: 'Bearer ' + apiKey } : {}) });
@@ -965,7 +969,11 @@ async function refreshModels() {
   const next = [];
   for (const m of r.body.data) {
     const about = { state: m.status && m.status.value, context: m.context_length || 0, pictures: !!(m.architecture && (m.architecture.input_modalities || []).includes('image')) };
-    for (const id of [m.id, ...(Array.isArray(m.aliases) ? m.aliases : [])]) next.push({ id: String(id), ...about });
+    const v = variantsOf(m);
+    for (const id of [m.id, ...(Array.isArray(m.aliases) ? m.aliases : [])]) {
+      const alias = (m.alias_fields && m.alias_fields[id]) || {};   // an alias may stand for a LoRA
+      next.push({ id: String(id), ...about, loras: v.lora, lora: alias.lora === undefined ? v.defaultLora : String(alias.lora) });
+    }
   }
   const before = JSON.stringify(models);
   models = next;
@@ -973,9 +981,20 @@ async function refreshModels() {
   const select = $('model'), want = select.value || store.get(MODEL_STORE), ready = next.find((m) => m.state === 'loaded') || next[0];
   select.replaceChildren(...next.map((m) => { const o = el('option', '', m.id + (m.state && m.state !== 'loaded' ? ' (' + (m.state === 'unloaded' ? 'loads when asked' : m.state) + ')' : '')); o.value = m.id; return o; }));
   if (next.length) select.value = next.some((m) => m.id === want) ? want : ready.id;
-  renderControls();
+  renderLoras(); renderControls();
 }
-$('model').addEventListener('change', () => { store.set(MODEL_STORE, $('model').value); renderControls(); });
+// The LoRA last picked is kept for each model. `lora` is what the server uses when a request names none.
+function loraPicks() { try { return JSON.parse(store.get(LORA_STORE)) || {}; } catch (e) { return {}; } }
+function renderLoras() {
+  const select = $('lora'), m = models.find((x) => x.id === $('model').value), names = m ? m.loras : [];
+  select.hidden = !names.length;
+  select.replaceChildren(...(names.length ? ['', ...names] : []).map((n) => { const o = el('option', '', n ? 'LoRA: ' + n : 'No LoRA'); o.value = n; return o; }));
+  if (!names.length) return;
+  const pick = loraPicks()[m.id];
+  select.value = pick === '' || names.includes(pick) ? pick : m.lora;
+}
+$('lora').addEventListener('change', () => store.set(LORA_STORE, JSON.stringify({ ...loraPicks(), [$('model').value]: $('lora').value })));
+$('model').addEventListener('change', () => { store.set(MODEL_STORE, $('model').value); renderLoras(); renderControls(); });
 $('effort').addEventListener('change', () => store.set(EFFORT_STORE, $('effort').value));
 if (['none', 'low', 'high'].includes(store.get(EFFORT_STORE))) $('effort').value = store.get(EFFORT_STORE);
 function onKeyChange() { refreshModels(); }

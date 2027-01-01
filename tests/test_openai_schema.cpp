@@ -1704,6 +1704,19 @@ int test_common_objects() {
                                                                     ["input_modalities"] ==
                               vision_input,
                       "a --vision server did not advertise image and video input");
+    const ModelDescription adapted{.id            = "glimmer",
+                                   .max_model_len = 8192,
+                                   .loras         = {"uncensored", "pirate"},
+                                   .default_lora  = "uncensored",
+                                   .grafts        = {"calm"}};
+    const Json adapted_model = Json::parse(make_model_object(adapted, 7));
+    failures += check(adapted_model["loras"] == Json::array({"uncensored", "pirate"}) &&
+                          adapted_model["default_lora"] == "uncensored" &&
+                          adapted_model["grafts"] == Json::array({"calm"}) &&
+                          adapted_model["default_graft"] == "",
+                      "the model object does not name its adapters and their defaults");
+    failures += check(!model.contains("loras") && !model.contains("grafts"),
+                      "a model without adapters listed some");
     const ModelDescription images_only{.id = "inkling", .max_model_len = 8192, .vision = true, .video = false};
     failures += check(Json::parse(make_model_object(images_only, 7))["architecture"]["input_modalities"] ==
                           Json::array({"text", "image"}),

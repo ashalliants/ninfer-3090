@@ -661,10 +661,15 @@ void HttpServer::handle_props(const httplib::Request&, httplib::Response& res) c
 }
 
 ModelDescription HttpServer::model_description() const {
-    return ModelDescription{.id            = public_model_id_,
-                            .max_model_len = options_.max_context,
-                            .vision        = service_->engine_options().enable_vision,
-                            .video         = service_->load_summary().takes_video};
+    ModelDescription out{.id            = public_model_id_,
+                         .max_model_len = options_.max_context,
+                         .vision        = service_->engine_options().enable_vision,
+                         .video         = service_->load_summary().takes_video,
+                         .default_lora  = options_.default_lora,
+                         .default_graft = options_.default_graft};
+    for (const auto& lora : options_.loras) { out.loras.push_back(lora.name); }
+    for (const auto& graft : options_.grafts) { out.grafts.push_back(graft.name); }
+    return out;
 }
 
 namespace {

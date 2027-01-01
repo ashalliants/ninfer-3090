@@ -517,6 +517,10 @@ OpenRouter/Ollama field names. `architecture` uses the OpenRouter shape that lla
 `/models` also emits; `input_modalities` lists `image` and `video` only when the server runs with
 `--vision`, and is `["text"]` otherwise.
 
+A server started with [LoRA adapters](#lora-adapters) or grafts also names them, so that an app can offer them: `loras` with
+`default_lora`, and `grafts` with `default_graft` (an empty default means none). File paths are not shown. A router's entries carry
+the same information in `status.args` and `alias_fields`.
+
 `GET /props` serves clients that discover a llama.cpp server. It is read-only and fills only the
 llama.cpp fields NInfer can state truthfully:
 
@@ -751,8 +755,7 @@ same server and shows:
   - **Models on this server**, from `GET /v1/models` (re-read every five seconds): each model's
     name, context length, input modalities and, in router mode, its state (`loaded`, `loading`,
     `sleeping`, `unloaded`), its other names (**Also called**) and its **Variants**: the LoRA
-    adapters and grafts it was started with (`--lora`, `--graft`; a single-model server does not
-    list them). An alias that stands for a variant (`alias-lora`, `alias-graft`) is shown on that
+    adapters and grafts it was started with (`--lora`, `--graft`). An alias that stands for a variant (`alias-lora`, `alias-graft`) is shown on that
     variant's chip rather than as a plain alias, so nothing appears twice. Click a name or alias to
     copy it; click a variant to pick that model with it below. A snippet for a client that cannot
     send `lora` or `graft` uses the variant's alias as the model name when there is one. In router mode each row
@@ -851,6 +854,9 @@ installing anything. The [launchers](launchers.md) print the link and open the p
 - **Try again** and **Edit** keep the earlier version: the arrows under a message switch between them.
 - **Preview** on a finished block of HTML or SVG runs it beside the chat, with restart and full screen. If the page
   fails, **Ask for a fix** writes the question for you to send.
+- On a server with [LoRA adapters](#lora-adapters), pick one, or none, beside the model. You can switch in the middle of a
+  chat, or press **Try again** after switching to compare the two answers. Each reply says which it used. The first message
+  after a switch takes longer in a long chat, because the model has to read it again.
 - Choose the model, how long it thinks and, under **Style**, standing instructions for the chat.
   Under the router the list includes every model and alias, and asking one that is not loaded loads it.
 
