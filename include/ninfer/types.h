@@ -1652,6 +1652,13 @@ struct OutputDelta {
     std::string text;
 };
 
+// Where a submitted request stands before its consumer calls GenerationHandle::wait.
+enum class GenerationStartState : std::uint8_t {
+    Waiting, // still queued when the limit passed or the caller cancelled
+    Started, // admitted, or finished without an error
+    Refused, // ended with an error before it was admitted; wait() throws it
+};
+
 // Exact prompt accounting selected at admission. Streaming consumers receive this once before any
 // OutputDelta, after the prefix choice and materialization reservation are committed and before
 // transfer/prefill execution.

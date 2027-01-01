@@ -4254,6 +4254,53 @@ void test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request() {
 
 // Runs every test, those whose name contains the argument, or the parts "i/n" of them (so that the
 // parts can run side by side).
+class DiscardSink final : public OutputSink {
+public:
+    void start(GenerationStart) override {}
+    void progress(PromptProgress) override {}
+    void timing(GenerationTimingObservation) override {}
+    void publish(OutputDelta) override {}
+};
+
+// wait_for_start tells a request that started from one still queued and one refused in the queue,
+// and leaves every outcome to wait().
+void test_a_streaming_request_reports_its_start() {
+    DiscardSink sink;
+    Rig rig({.chunk = 1024, .lanes = 1, .pending_timeout_ms = 300});
+    const auto submit = [&](std::uint64_t id, std::uint32_t output) {
+        ResolvedRequestOptions request;
+        request.execution.requested_output_tokens = output;
+        PromptSummary summary;
+        summary.prompt_tokens = 100;
+        return rig.core().submit(fake::PreparedPrompt{100, id}, summary, 0.0, std::move(request),
+                                 OutputConsumerMode::Streaming, {}, {}, std::nullopt);
+    };
+    const auto second = std::chrono::seconds(10);
+    rig.hold_at([](const Event& event) { return event.kind == Event::Kind::Decode; });
+    auto running = submit(1, 4);
+    require(running.wait_for_start(second, {}) == GenerationStartState::Started,
+            "an admitted request did not report its start");
+    auto queued = submit(2, 1);
+    require(queued.wait_for_start(std::chrono::milliseconds(20), {}) == GenerationStartState::Waiting,
+            "a queued request did not report that it waits");
+    require(queued.wait_for_start(second, CancellationView([] { return true; })) ==
+                GenerationStartState::Waiting,
+            "a cancelled wait did not end at once");
+    std::this_thread::sleep_for(std::chrono::milliseconds(350));
+    rig.release();
+    require(queued.wait_for_start(second, {}) == GenerationStartState::Refused,
+            "a request that expired in the queue was not reported as refused");
+    bool expired = false;
+    try {
+        (void)queued.wait(&sink, {});
+    } catch (const RequestError& error) {
+        expired = error.kind() == RequestErrorKind::QueueTimeout;
+    }
+    require(expired, "wait() did not deliver the refusal");
+    require(running.wait(&sink, {}).finish_reason == FinishReason::OutputLimit,
+            "the running request did not finish");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     // The fake Program sleeps 1 ms per decode step and the scenarios budget seconds of wall time on
@@ -4279,6 +4326,7 @@ int main(int argc, char** argv) {
         }
     };
     run("a request runs to completion", test_a_request_runs_to_completion);
+    run("a streaming request reports its start", test_a_streaming_request_reports_its_start);
     run("a suspend of a suspended model waits for a reserved request",
         test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request);
     run("prefill batch runs waiting prompts together",

@@ -2,6 +2,7 @@
 #include "text/json_input.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "serve/translate.h"
 
 #include <algorithm>
 #include <iterator>
@@ -889,6 +890,7 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
     }
 
     parsed.definition.input_schema_json = parameters.dump();
+    parsed.definition.prompt_fields     = received_tool_fields(item);
     parsed.canonical                    = {{"type", "function"},
                                            {"name", identity.name},
                                            {"parameters", parameters},

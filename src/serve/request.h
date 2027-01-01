@@ -81,6 +81,9 @@ struct ContentPart {
     std::optional<CacheBoundary> cache_boundary_after;
 };
 
+// The members of a tool declaration the model reads, named as its prompt names them.
+enum class ToolPromptField : std::uint8_t { Name, Description, Parameters, Strict, InputExamples };
+
 struct ToolDefinition {
     std::string name;
     std::string description;
@@ -88,6 +91,9 @@ struct ToolDefinition {
     std::string schema_param; // Original protocol path; never included in the model prompt.
     bool strict = false;
     std::optional<std::string> input_examples_json;
+    // The members the client sent, in its order, so the prompt is the one the model's own template
+    // makes of the same tools. Empty for a tool NInfer lowered itself.
+    std::vector<ToolPromptField> prompt_fields;
     std::optional<CacheBoundary> cache_boundary_after;
     // Declared with defer_loading and discovered later through a tool_reference in the history.
     // The model can call it, but it stays out of the system-prompt tool block: its definition is in

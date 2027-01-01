@@ -137,7 +137,11 @@ Normalized normalize(std::string_view value, const Contract::Parameter* paramete
         if (!json.empty() && Json::accept(json)) return {.json = std::string(json)};
         return {.json = json_string(value)};
     }
-    if (admits(parameter->types, SchemaType::String)) return {.json = json_string(value)};
+    if (admits(parameter->types, SchemaType::String)) {
+        // Strings are written bare, so a string-or-null parameter's null is the bare word.
+        if (value == "null" && admits(parameter->types, SchemaType::Null)) return {.json = "null"};
+        return {.json = json_string(value)};
+    }
     const std::string_view json = trim(value);
     if (json.empty()) return {.disposition = Disposition::Omitted};
     if (Json::accept(json)) {

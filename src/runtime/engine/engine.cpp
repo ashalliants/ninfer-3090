@@ -189,6 +189,8 @@ public:
     public:
         virtual ~Concept() = default;
         virtual GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) = 0;
+        virtual GenerationStartState wait_for_start(std::chrono::milliseconds limit,
+                                                    const CancellationView& cancellation) const = 0;
         virtual std::optional<std::uint32_t> effective_thinking_budget() const noexcept       = 0;
     };
 
@@ -200,6 +202,11 @@ public:
 
         GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) override {
             return submission_.wait(sink, cancellation);
+        }
+
+        GenerationStartState wait_for_start(std::chrono::milliseconds limit,
+                                            const CancellationView& cancellation) const override {
+            return submission_.wait_for_start(limit, cancellation);
         }
 
         std::optional<std::uint32_t> effective_thinking_budget() const noexcept override {
@@ -219,6 +226,11 @@ public:
 
     GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
         return state_->wait(sink, cancellation);
+    }
+
+    GenerationStartState wait_for_start(std::chrono::milliseconds limit,
+                                        const CancellationView& cancellation) const {
+        return state_->wait_for_start(limit, cancellation);
     }
 
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept {
@@ -250,6 +262,13 @@ const ResolvedSamplingParameters& GenerationHandle::resolved_sampling() const no
 
 std::optional<std::uint32_t> GenerationHandle::effective_thinking_budget() const noexcept {
     return impl_ != nullptr ? impl_->effective_thinking_budget() : std::nullopt;
+}
+
+GenerationStartState
+GenerationHandle::wait_for_start(std::chrono::milliseconds limit,
+                                 const CancellationView& cancellation) const {
+    if (impl_ == nullptr) { throw std::logic_error("GenerationHandle is empty"); }
+    return impl_->wait_for_start(limit, cancellation);
 }
 
 GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView& cancellation) {
@@ -1606,6 +1625,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                 return std::move(result);
             }
 
+            [[nodiscard]] GenerationStartState wait_for_start(std::chrono::milliseconds,
+                                                              const CancellationView&) const {
+                return GenerationStartState::Started;
+            }
+
             [[nodiscard]] std::optional<std::uint32_t> effective_thinking_budget() const noexcept {
                 return result.thinking.effective_budget;
             }
@@ -1654,6 +1678,11 @@ GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options,
         sink != nullptr ? OutputConsumerMode::Streaming : OutputConsumerMode::Aggregate;
     return submit(std::move(prompt), std::move(options), consumer_mode, {})
         .wait(sink, cancellation);
+}
+
+void Engine::warm_tool_grammar() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->inkling2 == nullptr) { impl_->frontend().warm_tool_grammar(); }
 }
 
 const EngineOptions& Engine::options() const {

@@ -2987,6 +2987,36 @@ int test_terminal_flush(const Frontend& frontend) {
     return failures;
 }
 
+int test_tool_history_arguments() {
+    const Frontend frontend = make_frontend(
+        resources("{{ messages[1].tool_calls[0].function.arguments|tojson }}"), false);
+    ninfer::PromptInput input;
+    input.messages = {
+        {.role = ninfer::ChatRole::User, .parts = {{.text = "x"}}},
+        {.role       = ninfer::ChatRole::Assistant,
+         .tool_calls = {{.id = "call_7", .name = "bash"}}},
+        {.role = ninfer::ChatRole::Tool, .parts = {{.text = "done"}}, .tool_call_id = "call_7"}};
+    std::string& arguments = input.messages[1].tool_calls[0].arguments_json;
+    int failures           = 0;
+    for (const char* bad : {R"({"x": nope})", R"({"x":)", "[]", "3", R"({"x":1e99999})"}) {
+        arguments = bad;
+        std::string message;
+        try {
+            (void)frontend.prepare(input);
+        } catch (const std::invalid_argument& error) { message = error.what(); }
+        failures += check(message.find("call_7") != message.npos && message.find("bash") != message.npos,
+                          "bad tool-call arguments in the history were not refused by name");
+    }
+    for (const auto& [good, expected] : std::vector<std::pair<std::string, std::string>>{
+             {"", "{}"}, {"null", "{}"}, {"{}", "{}"}, {R"({"z":[1,null],"a":"b"})", R"({"z": [1, null], "a": "b"})"}}) {
+        arguments           = good;
+        const auto prepared = frontend.prepare(input);
+        const auto text = fixture_tokenizer().decode(FrontendFactory::inspect(prepared).token_ids);
+        failures += check(text == expected, "valid tool-call arguments changed in the prompt");
+    }
+    return failures;
+}
+
 int test_tools_and_json_output() {
     const Frontend frontend = make_frontend(resources());
     ninfer::PromptInput input;
@@ -4646,6 +4676,7 @@ int main() {
     failures += test_same_token_stop_priority(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_structured_tool_output();
+    failures += test_tool_history_arguments();
     failures += test_tools_and_json_output();
     failures += test_open_reasoning_tool_recovery();
     failures += test_tolerant_tool_calls_session();

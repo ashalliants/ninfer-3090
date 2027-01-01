@@ -99,6 +99,23 @@ void basic_contracts(ninfer::text::GrammarCompiler& compiled) {
                                  "<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>";
     require(accepts(compiled, *integer, repeated),
             "generic argument syntax rejected repeated keys");
+    // A string-or-null parameter's null is the bare word; every other text stays a string.
+    const auto argument = [&](const Json& type, std::string_view text) {
+        frontend::ToolCallOutputDecoder decoder(contract(schema(type), false), 64);
+        (void)decoder.feed(call(text));
+        return decoder.finish().tool_calls.at(0).arguments_json;
+    };
+    for (const Json& optional :
+         {Json{{"type", {"string", "null"}}},
+          Json{{"anyOf", {{{"type", "string"}}, {{"type", "null"}}}}}}) {
+        require(argument(optional, "null") == R"({"x":null})", "an optional string lost its null");
+        require(argument(optional, "nullable") == R"({"x":"nullable"})" &&
+                    argument(optional, "\"null\"") == R"({"x":"\"null\""})",
+                "text that only contains null became null");
+    }
+    require(argument({{"type", "string"}}, "null") == R"({"x":"null"})",
+            "a plain string parameter became null");
+
     frontend::ToolCallOutputDecoder duplicate(integer, 64);
     (void)duplicate.feed(repeated);
     const auto resolved = duplicate.finish();

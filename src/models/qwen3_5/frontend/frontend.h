@@ -100,6 +100,10 @@ public:
                         const ThinkingControlOptions& thinking            = {},
                         const std::optional<OutputConstraint>& constraint = {},
                         const ToolChoice& tool_choice                     = {}) const;
+    // Compiles the tool grammar's shared rules, which the first constrained tool request otherwise
+    // waits about two seconds for; later tool lists reuse them. Safe beside requests. Does
+    // nothing for the token-framed formats, whose free tool calls use no grammar.
+    void warm_tool_grammar() const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     [[nodiscard]] const std::vector<PromptGraft>& grafts() const noexcept;

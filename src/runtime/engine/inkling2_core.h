@@ -56,6 +56,8 @@ public:
         Submission(const Submission&)                = delete;
         Submission& operator=(const Submission&)     = delete;
         GenerationResult wait(OutputSink* sink, const CancellationView& cancellation);
+        [[nodiscard]] GenerationStartState wait_for_start(std::chrono::milliseconds limit,
+                                                          const CancellationView& cancellation) const;
         [[nodiscard]] std::optional<std::uint32_t> effective_thinking_budget() const noexcept;
 
     private:

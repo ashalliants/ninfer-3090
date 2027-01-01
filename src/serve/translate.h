@@ -4,6 +4,7 @@
 
 #include "ninfer/types.h"
 #include "serve/request.h"
+#include "serve/request_json.h"
 #include "serve/serve_options.h"
 
 #include <functional>
@@ -36,6 +37,9 @@ struct ResolvedPromptSemantics {
 // The JSON declaration the model sees for one tool: the entry of the system-prompt tool block, and
 // the text a tool_reference expands to. One function so the two can never drift apart.
 std::string render_tool_definition(const ToolDefinition& tool);
+
+// The prompt members of a received declaration, in its order. Null members count as absent.
+std::vector<ToolPromptField> received_tool_fields(const RequestJson& declaration);
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,
                                                  const ServeOptions& server);

@@ -773,6 +773,7 @@ std::vector<ParsedTool> parse_tool_definitions(const Json& body) {
             }
             parsed.definition.strict = item.at("strict").get<bool>();
         }
+        parsed.definition.prompt_fields = received_tool_fields(item);
         if (item.contains("defer_loading") && !item.at("defer_loading").is_null()) {
             if (!item.at("defer_loading").is_boolean()) {
                 bad_request("tool defer_loading must be a boolean", "tools");

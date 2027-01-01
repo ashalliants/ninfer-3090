@@ -379,6 +379,10 @@ std::string encode_json_string(std::string_view value) { return Json(std::string
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
+        // The format has no quoting, so a string-or-null parameter's null is the bare word.
+        if (framed == "null" && admits_type(types, SchemaType::Null)) {
+            return {.json_value = "null"};
+        }
         return {.json_value = encode_json_string(framed)};
     }
 

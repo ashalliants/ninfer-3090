@@ -280,6 +280,35 @@ public:
             return owner->wait_for_request(std::exchange(request_, nullptr), sink, cancellation);
         }
 
+        // Reads the request's state and consumes none of it, so wait() still delivers everything.
+        [[nodiscard]] GenerationStartState
+        wait_for_start(std::chrono::milliseconds limit, const CancellationView& cancellation) const {
+            if (owner_ == nullptr || request_ == nullptr) {
+                throw std::logic_error("concurrent submission is empty");
+            }
+            if (request_->consumer_mode != OutputConsumerMode::Streaming) {
+                throw std::logic_error("only a streaming request reports its start");
+            }
+            const auto deadline = Clock::now() + limit;
+            std::unique_lock lock(request_->mutex);
+            for (;;) {
+                if (request_->stream_start) { return GenerationStartState::Started; }
+                if (request_->response_done) {
+                    return request_->error ? GenerationStartState::Refused
+                                           : GenerationStartState::Started;
+                }
+                if (Clock::now() >= deadline) { return GenerationStartState::Waiting; }
+                // The caller's check may touch a socket, so it runs without the worker's lock.
+                lock.unlock();
+                const bool cancelled = cancellation.requested();
+                lock.lock();
+                if (cancelled) { return GenerationStartState::Waiting; }
+                request_->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
+                    return request_->response_done || request_->stream_start.has_value();
+                });
+            }
+        }
+
         // Fixed when the request was submitted; never reads the session the worker mutates.
         [[nodiscard]] std::optional<std::uint32_t> effective_thinking_budget() const noexcept {
             return effective_thinking_budget_;

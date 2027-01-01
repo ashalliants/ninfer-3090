@@ -525,6 +525,24 @@ GenerationResult Inkling2Core::Submission::wait(OutputSink* sink, const Cancella
     }
 }
 
+GenerationStartState Inkling2Core::Submission::wait_for_start(std::chrono::milliseconds limit,
+                                                              const CancellationView& cancellation) const {
+    if (!job_) { throw std::logic_error("inkling2 submission already waited"); }
+    const auto deadline = Clock::now() + limit;
+    std::unique_lock lock(job_->mutex);
+    for (;;) {
+        // Nothing is posted before admission, whose GenerationStart is the first event.
+        if (!job_->events.empty()) { return GenerationStartState::Started; }
+        if (job_->done) { return job_->error ? GenerationStartState::Refused : GenerationStartState::Started; }
+        if (Clock::now() >= deadline) { return GenerationStartState::Waiting; }
+        lock.unlock();
+        const bool cancelled = cancellation.requested();
+        lock.lock();
+        if (cancelled) { return GenerationStartState::Waiting; }
+        job_->changed.wait_for(lock, std::chrono::milliseconds(10), [&] { return job_->done || !job_->events.empty(); });
+    }
+}
+
 std::optional<std::uint32_t> Inkling2Core::Submission::effective_thinking_budget() const noexcept {
     return job_ ? job_->options.execution.thinking.effective_budget : std::nullopt;
 }
