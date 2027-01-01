@@ -25,7 +25,13 @@ constexpr auto kEveryKvFormat = [] {
     return out;
 }();
 constexpr std::array kBf16Kv{KvCacheStorage::BFloat16};
-constexpr std::array kInt8Kv{KvCacheStorage::Int8Group64};
+// What its attention reads (ops::qsa_attention_reads): Volta's tensor-core routes take INT8 rows only.
+#if defined(NINFER_SM70)
+constexpr std::array kQwen4Kv{KvCacheStorage::Int8Group64};
+#else
+constexpr std::array kQwen4Kv{KvCacheStorage::Int8Group64, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+                              KvCacheStorage::RotatedLloyd4KeyInt4Value};
+#endif
 // Lossy codings of its global rings, beside the rings' own FP16 and FP32 forms (KvRings).
 constexpr std::array kInkling2Kv{KvCacheStorage::Int8Group64, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
                                  KvCacheStorage::RotatedLloyd4KeyInt4Value};
@@ -50,7 +56,7 @@ constexpr ModelTraits kQwen4Exp{
     .kv_value_means      = false,
     .graft_checkpoints   = false,
     .suspends            = false,
-    .kv_formats          = kInt8Kv,
+    .kv_formats          = kQwen4Kv,
 };
 // A graft is a per-visit ablation (models/inkling2/program/adapters.h): no KV to install.
 constexpr ModelTraits kInkling2{

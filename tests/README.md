@@ -299,6 +299,11 @@ build-ninja\tests\ninfer_tests.exe ninfer_qwen4_exp_forward_real_test "@DIR\code
 python -m tools.flash_next.strata_compare --texts DIR
 ```
 
+`NINFER_TEST_QWEN4EXP_KV=int8|rk8v4|rk4v4` (default `int8`) sets the KV cache format of the forward,
+MTP, lanes and Engine real tests. `ninfer_qwen4_exp_lanes_real_test --exact --byte-ids` draws its prompts from
+the 256 byte tokens, so it also runs on a synthetic checkpoint (`tests.convert.qwen4_exp_synthetic`); add
+`--generate 1600` there, or the small model finishes before the staggered request arrives.
+
 The side-stream identity gates (the forward harness's `--shared-expert-stream` and
 `--hc-fused-read-side-stream` modes, `ninfer_qwen4_exp_mtp_real_test`'s shared-expert check and
 the engine's `--gdn-async-commit-exact`) compare an option that forks work onto a second stream

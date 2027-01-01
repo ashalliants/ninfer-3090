@@ -153,7 +153,7 @@ scripts\run.bat qwen38-flash-next
 
 That launcher profile runs `ninfer-serve <model> --max-concurrency 1 (N with NINFER_CONCURRENCY=N) --max-context 32768
 --kv-capacity 32768 --kv-dtype int8 --prefill-chunk 1024`, the only serving shape this release
-supports, adding `--spec mtp --draft-tokens 3` when the model is `qwen4exp-iq2xs-mtp.ninfer` or
+has been measured with, adding `--spec mtp --draft-tokens 3` when the model is `qwen4exp-iq2xs-mtp.ninfer` or
 `qwen4exp-iq2xs-mtp-vision.ninfer` (the artifacts with the MTP drafter) and `--vision` when it is a
 `-vision` artifact (converted with the vision tower, `--mmproj`). Without `NINFER_MODEL` the launcher
 prefers `-mtp-vision`, then `-mtp`, when they sit beside the plain one; `NINFER_SPEC=none` turns
@@ -168,7 +168,8 @@ this build, so the launcher keeps them off and `NINFER_VISION=on` is an error th
 [Which build to choose](launchers.md#which-flash-next-build) has the measured differences. What is
 different from the Qwen3.5 models:
 
-- **One request at a time by default; up to eight opt-in** (`--max-concurrency N`, `NINFER_CONCURRENCY=N` in the launcher; only two have been measured on Flash-Next). `--max-concurrency` above 8, `--kv-dtype` other than `int8`,
+- **One request at a time by default; up to eight opt-in** (`--max-concurrency N`, `NINFER_CONCURRENCY=N` in the launcher; only two have been measured on Flash-Next). `--max-concurrency` above 8, `--kv-dtype` other than `int8`, `rk8v4` or `rk4v4`
+  ([4-bit KV on the Qwen4 models](kv-formats.md#qwen4-models)),
   `--spec dflash|dflash2`, `--ngram-draft-tokens`, `--draft-context-rows`, `--graft`, `--auto-host-cache` and the load-time
   weight flags are refused at startup with the flag to change.
 - **Images** (`--vision`, an artifact converted with `--mmproj`; otherwise startup refuses with that

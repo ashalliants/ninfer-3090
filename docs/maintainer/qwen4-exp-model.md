@@ -772,7 +772,7 @@ figures are in the section above.
   column GEMV for T <= 8 (`test_bf16_a16.cpp`), and the GGML decode route is checked for every
   registered format and shape (`test_ggml.cpp`).
 - **Serving.** `ninfer-serve` starts both synthetic models (27B with and without `--spec mtp`;
-  `--kv-dtype int8` is required, as for Flash-Next), names them Qwen4-27B and Qwen4-35B-A3B, tags their
+  on `int8` KV, the only format at the time), names them Qwen4-27B and Qwen4-35B-A3B, tags their
   log lines with those names, and answers chat requests with identical text with and without MTP.
 - **Flash-Next is unchanged.** On the shipped IQ2_XS artifact, prefill (300 tokens) and decode logits
   are bit-identical to master, `ninfer_qwen4_exp_mtp_real_test` passes (46 checks), and serving with

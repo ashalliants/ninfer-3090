@@ -431,6 +431,8 @@ struct ProgramOptions {
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 1024;
+    // The format of every attention layer's KV, the MTP drafter's included (ops::qsa_attention_reads).
+    KvCacheStorage kv_cache       = KvCacheStorage::Int8Group64;
     bool use_cuda_graph           = true;
     std::filesystem::path ngram_volume;
     // The n-gram volume's keep-alive period in milliseconds (0: off); see FlashNextOptions.

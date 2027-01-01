@@ -38,6 +38,17 @@ inline constexpr QsaHeadPair kQsaHeadPairs[] = {{24, 2}, {24, 4}, {16, 2}};
     }
     return false;
 }
+// The KV-cache formats the attention reads: INT8, and on sm_80 and later the packed rk8v4 (INT8 keys, 4-bit values)
+// and rk4v4 (both 4-bit). Volta's tensor-core routes read INT8 rows only, so an sm_70 build compiles no others.
+[[nodiscard]] constexpr bool qsa_kv_storage_registered(KvCacheStorage storage) {
+#if defined(NINFER_SM70)
+    return storage == KvCacheStorage::Int8Group64;
+#else
+    return storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
+           storage == KvCacheStorage::RotatedLloyd4KeyInt4Value;
+#endif
+}
+
 // The longest attended list: top blocks plus the open tail.
 inline constexpr std::int32_t kQsaMaxAttended   = kQsaBudgetTokens + kQsaBlockTokens - 1;
 

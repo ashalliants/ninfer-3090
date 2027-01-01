@@ -35,6 +35,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/side_stream_delay.h"
 #include "models/qwen4_exp/execution/forward.h"
+#include "test_kv_cache.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/model.h"
@@ -183,10 +184,9 @@ struct Harness {
 
         const std::int32_t pages = (context + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::int32_t D = dim(c.attention.head_dim), Hkv = dim(c.attention.kv_heads);
-        const std::size_t codes  = std::size_t(D) * kPagedKVPageSize * Hkv * pages;
-        const std::size_t scales = std::size_t(D / 64) * kPagedKVPageSize * Hkv * pages * 2;
+        const ninfer::test::Qwen4KvPlanes planes = ninfer::test::qwen4_kv_planes(D, Hkv, pages);
         const std::size_t pooled = std::size_t(di / r) * kPagedKVPageSize * pages * 2;
-        const std::size_t layer_bytes = align256(2 * codes + 2 * scales + pooled);
+        const std::size_t layer_bytes = align256(planes.bytes() + pooled);
         kv_bytes = (c.attention_layers + 1) * layer_bytes + 4096;
         kv       = DeviceBuffer(kv_bytes);
         kv.fill(0);
@@ -200,16 +200,10 @@ struct Harness {
         fkv.max_visible_keys = static_cast<std::uint32_t>(context);
         std::optional<ex::ForwardMtp> drafter;
         for (std::uint32_t l = 0; l <= c.attention_layers; ++l) {
-            PagedKVLayerView view;
-            view.k_pages       = Tensor(kvp, DType::I8, {D, kPagedKVPageSize, Hkv, pages});
-            view.v_pages       = Tensor(kvp + codes, DType::I8, {D, kPagedKVPageSize, Hkv, pages});
-            view.k_scale_pages = Tensor(kvp + 2 * codes, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pages});
-            view.v_scale_pages = Tensor(kvp + 2 * codes + scales, DType::FP16, {D / 64, kPagedKVPageSize, Hkv, pages});
-            view.block_table   = fkv.block_table;
-            view.head_dim      = D;
-            view.num_kv_heads  = Hkv;
-            view.storage       = KvCacheStorage::Int8Group64;
-            const Tensor pool(kvp + 2 * codes + 2 * scales, DType::BF16, {di / r, kPagedKVPageSize, 1, pages});
+            std::byte* at         = kvp;
+            PagedKVLayerView view = planes.take(at);
+            view.block_table      = fkv.block_table;
+            const Tensor pool(at, DType::BF16, {di / r, kPagedKVPageSize, 1, pages});
             kvp += layer_bytes;
             if (l < c.attention_layers) {
                 fkv.layers.push_back(view);

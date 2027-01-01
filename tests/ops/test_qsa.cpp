@@ -24,6 +24,7 @@
 //                    Graph replay with new positions, output guards and an unchanged cache; an
 //                    empty token set gives zero on both routes.
 
+#include "ninfer/kv_format.h"
 #include "ninfer/ops/qsa.h"
 
 #include "core/arena.h"
@@ -100,7 +101,7 @@ constexpr t::ReductionCriterion kIndexVectorCriterion{
     /*gross_relative_to_max_reference*/ t::kBf16GrossRelativeFloor,
 };
 
-// QSA attention over the Int8Group64 cache, both routes: FP16 rounding of the Hadamard-prepared
+// QSA attention over each cache format, both routes: FP16 rounding of the Hadamard-prepared
 // query, exact FP16 key codes against FP32 key-scale products, one FP16 rounding in P x V (the split
 // route rounds probability x value scale, the wide route value code x scale and the probability),
 // FP32 accumulation, BF16 output. These are the same terms at the same precisions, so one criterion
@@ -689,12 +690,29 @@ void hadamard(std::vector<double>& x) {
     for (auto& v : x) { v /= 16.0; }
 }
 
-// A paged Int8Group64 cache with random codes and FP16 scales. Logical pages map onto a smaller
-// physical pool (pages may repeat), so long contexts stay small; the Op only reads.
+// The cache format under test.
+KvCacheStorage g_storage = KvCacheStorage::Int8Group64;
+bool packed_keys() { return g_storage == KvCacheStorage::RotatedLloyd4KeyInt4Value; }
+bool packed_values() { return g_storage != KvCacheStorage::Int8Group64; }
+
+// Two 4-bit codes a byte, the even dimension in the low nibble.
+std::vector<std::int8_t> pack(const std::vector<std::uint8_t>& nibbles) {
+    std::vector<std::int8_t> out(nibbles.size() / 2);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        out[i] = static_cast<std::int8_t>(nibbles[2 * i] | (nibbles[2 * i + 1] << 4));
+    }
+    return out;
+}
+
+// A paged cache of g_storage with random codes and FP16 scales. Logical pages map onto a smaller
+// physical pool (pages may repeat), so long contexts stay small; the Op only reads. `k` and `v` hold
+// the decoded integer codes, one a dimension; `stored_k` and `stored_v` the planes as the cache holds them.
 struct Cache {
     int physical_pages = 0, logical_pages = 0;
+    int value_groups = 4;
     std::vector<std::int8_t> k, v;          // [pages][Hkv][64][256]
-    std::vector<std::uint16_t> ks, vs;      // [pages][Hkv][64][4]
+    std::vector<std::int8_t> stored_k, stored_v;
+    std::vector<std::uint16_t> ks, vs;      // [pages][Hkv][64][4 | value_groups]
     std::vector<std::int32_t> table;
     DeviceBuffer dk, dv, dks, dvs, dtable;
 
@@ -705,13 +723,38 @@ struct Cache {
         k.resize(rows * kD);
         v.resize(rows * kD);
         ks.resize(rows * 4);
-        vs.resize(rows * 4);
+        value_groups = packed_values() ? 8 : 4;
+        vs.resize(rows * value_groups);
         std::uniform_int_distribution<int> code(-127, 127);
         std::uniform_real_distribution<float> scale(0.004F, 0.012F);
-        for (auto& x : k) { x = static_cast<std::int8_t>(code(rng)); }
-        for (auto& x : v) { x = static_cast<std::int8_t>(code(rng)); }
+        if (packed_keys()) {
+            // The codec's levels (include/ninfer/ops/kv_cache_append.h): index = sign << 3 | magnitude.
+            constexpr int levels[8] = {6, 18, 31, 44, 58, 75, 96, 127};
+            std::vector<std::uint8_t> index(k.size());
+            for (std::size_t i = 0; i < k.size(); ++i) {
+                index[i] = static_cast<std::uint8_t>(rng() & 15U);
+                k[i]     = static_cast<std::int8_t>((index[i] & 8) != 0 ? -levels[index[i] & 7] : levels[index[i] & 7]);
+            }
+            stored_k = pack(index);
+        } else {
+            for (auto& x : k) { x = static_cast<std::int8_t>(code(rng)); }
+            stored_k = k;
+        }
+        if (packed_values()) {
+            std::vector<std::uint8_t> nibble(v.size());
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                v[i]      = static_cast<std::int8_t>(static_cast<int>(rng() % 15U) - 7);
+                nibble[i] = static_cast<std::uint8_t>(v[i] & 15);
+            }
+            stored_v = pack(nibble);
+        } else {
+            for (auto& x : v) { x = static_cast<std::int8_t>(code(rng)); }
+            stored_v = v;
+        }
         for (auto& x : ks) { x = to_fp16(scale(rng)); }
-        for (auto& x : vs) { x = to_fp16(scale(rng)); }
+        // Packed values: the same magnitudes, so steps 127/7 as large.
+        const float step = packed_values() ? 127.0F / 7.0F : 1.0F;
+        for (auto& x : vs) { x = to_fp16(step * scale(rng)); }
         table.resize(logical_pages);
         std::vector<std::int32_t> ids(physical_pages);
         std::iota(ids.begin(), ids.end(), 0);
@@ -719,19 +762,22 @@ struct Cache {
         for (int i = 0; i < logical_pages; ++i) {
             table[i] = i < physical_pages ? ids[i] : static_cast<std::int32_t>(rng() % physical_pages);
         }
-        dk = upload(k), dv = upload(v), dks = upload(ks), dvs = upload(vs), dtable = upload(table);
+        dk = upload(stored_k), dv = upload(stored_v), dks = upload(ks), dvs = upload(vs), dtable = upload(table);
     }
 
     PagedKVLayerView view() const {
         PagedKVLayerView view;
-        view.k_pages       = Tensor(dk.p, DType::I8, {kD, kPage, kHkv, physical_pages});
-        view.v_pages       = Tensor(dv.p, DType::I8, {kD, kPage, kHkv, physical_pages});
+        const auto codes = [&](void* p, bool packed) {
+            return Tensor(p, packed ? DType::U8 : DType::I8, {packed ? kD / 2 : kD, kPage, kHkv, physical_pages});
+        };
+        view.k_pages       = codes(dk.p, packed_keys());
+        view.v_pages       = codes(dv.p, packed_values());
         view.k_scale_pages = Tensor(dks.p, DType::FP16, {4, kPage, kHkv, physical_pages});
-        view.v_scale_pages = Tensor(dvs.p, DType::FP16, {4, kPage, kHkv, physical_pages});
+        view.v_scale_pages = Tensor(dvs.p, DType::FP16, {value_groups, kPage, kHkv, physical_pages});
         view.block_table   = Tensor(dtable.p, DType::I32, {logical_pages});
         view.head_dim      = kD;
         view.num_kv_heads  = kHkv;
-        view.storage       = KvCacheStorage::Int8Group64;
+        view.storage       = g_storage;
         return view;
     }
 
@@ -751,7 +797,7 @@ struct Cache {
     std::vector<double> value(int position, int head) const {
         const std::size_t r = row(position, head);
         std::vector<double> x(kD);
-        for (int d = 0; d < kD; ++d) { x[d] = v[r * kD + d] * from_fp16(vs[r * 4 + d / 64]); }
+        for (int d = 0; d < kD; ++d) { x[d] = v[r * kD + d] * from_fp16(vs[r * value_groups + d / (kD / value_groups)]); }
         return x;
     }
 };
@@ -815,7 +861,7 @@ AttentionRun run_attention(const Cache& cache, const std::vector<std::uint16_t>&
     const int columns = static_cast<int>(positions.size());
     const auto exec   = execution();
     const std::size_t scratch = ops::qsa_attention_workspace_capacity_bytes(
-        heads(), geometry(true), KvCacheStorage::Int8Group64, columns, columns, exec);
+        heads(), geometry(true), columns, columns, exec);
     WorkspaceArena arena(scratch + 256);
     t::cuda_check(cudaMemset(arena.base(), 0x5A, arena.capacity()), "garbage scratch");
     DeviceBuffer dq = upload(q), dp = upload(positions), ds = upload(selected), dc = upload(counts);
@@ -881,12 +927,12 @@ void test_attention(const AttentionCase& c, std::uint32_t seed) {
         counts[i] = count;
     }
     const double scale = 1.0 / 16.0;
-    const auto k_before = download<std::int8_t>(cache.dk, cache.k.size());
+    const auto k_before = download<std::int8_t>(cache.dk, cache.stored_k.size());
     const AttentionRun run = run_attention(cache, q, positions, selected, counts, scale);
     const auto ref         = oracle_all(cache, q, positions, selected, counts, scale);
     g_failures += t::verify_reduction("qsa_attention " + c.name, run.out, ref, kAttentionCriterion);
     expect(run.guards_ok, c.name + ": output guards intact");
-    expect(download<std::int8_t>(cache.dk, cache.k.size()) == k_before, c.name + ": key plane unchanged");
+    expect(download<std::int8_t>(cache.dk, cache.stored_k.size()) == k_before, c.name + ": key plane unchanged");
 }
 
 // An empty token set (count 0 at a block-aligned position: no selected block and no tail) gives a
@@ -1021,8 +1067,7 @@ void test_attention_graph() {
     cudaStream_t stream = nullptr;
     t::cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     const auto exec = execution(stream);
-    WorkspaceArena arena(ops::qsa_attention_workspace_capacity_bytes(heads(), geometry(true),
-                                                                     KvCacheStorage::Int8Group64, 1, 1, exec) + 256);
+    WorkspaceArena arena(ops::qsa_attention_workspace_capacity_bytes(heads(), geometry(true), 1, 1, exec) + 256);
     DeviceBuffer dq = upload(q), dp(4), ds(4 * kTop), dc(4), dout(2 * kD * kHq);
     Tensor out(dout.p, DType::BF16, {kD, kHq, 1});
     cudaGraph_t graph = nullptr;
@@ -1070,15 +1115,12 @@ void test_rejections() {
         (void)ops::qsa_select_blocks_workspace_capacity_bytes(bad, {4096}, 1, 1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "an unregistered indexer geometry is rejected");
+    for (const KvCacheStorage storage : {KvCacheStorage::BFloat16, KvCacheStorage::Nvfp4Group16, KvCacheStorage::Int8KeyInt4Value}) {
+        expect(!ops::qsa_attention_reads(storage), "a cache format outside the INT8 family is not read");
+    }
     threw = false;
     try {
-        (void)ops::qsa_attention_workspace_capacity_bytes(heads(), geometry(true), KvCacheStorage::BFloat16, 1, 1, exec);
-    } catch (const std::invalid_argument&) { threw = true; }
-    expect(threw, "a cache storage other than Int8Group64 is rejected");
-    threw = false;
-    try {
-        (void)ops::qsa_attention_workspace_capacity_bytes({256, 32, 4}, geometry(true), KvCacheStorage::Int8Group64, 1,
-                                                          1, exec);
+        (void)ops::qsa_attention_workspace_capacity_bytes({256, 32, 4}, geometry(true), 1, 1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
     expect(threw, "an unregistered head geometry is rejected");
     threw = false;
@@ -1236,8 +1278,39 @@ int run(bool small) {
         test_end_to_end("decode p=5000" + pair, 5000, 1, seed++);
         if (!small) { test_attention_graph(); }
     }
-    kHq  = 24;
-    kHkv = 2;
+
+    // The packed formats, where the build reads them: every route, both query-group sizes and the widest lists.
+    for (const KvCacheStorage storage : {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::RotatedLloyd4KeyInt4Value}) {
+        if (!ops::qsa_attention_reads(storage)) { continue; }
+        g_storage = storage;
+        for (const auto& [hq, hkv] : {std::pair{24, 2}, std::pair{24, 4}, std::pair{16, 2}}) {
+            kHq  = hq;
+            kHkv = hkv;
+            const std::string id = std::string(" (") + kv_format_name(storage) + ", Hq " + std::to_string(hq) + ", Hkv " +
+                                   std::to_string(hkv) + ")";
+            std::vector<AttentionCase> cases = {
+                {"decode p=0 dense" + id, 0, 1, Selection::Dense},
+                {"decode p=2050 dense (2051 keys)" + id, 2050, 1, Selection::Dense},
+                {"decode p=32767 selected" + id, 32767, 1},
+                {"decode p=9000 short counts" + id, 9000, 1, Selection::Short},
+                {"prefill 64 from 0 dense (= causal)" + id, 0, 64, Selection::Dense},
+            };
+            if (!small) {
+                for (const int columns : {12, 20, 40, 41, 160}) {
+                    cases.push_back({std::to_string(columns) + " columns at 6000" + id, 6000, columns});
+                }
+                cases.push_back({"prefill 48 short counts" + id, 30000, 48, Selection::Short});
+            }
+            for (const auto& c : cases) { test_attention(c, seed++); }
+            for (const int columns : {2, 8}) { test_attention_column_invariance(9000 + columns, columns, seed++); }
+            test_attention_empty(1, seed++);
+            test_attention_empty(41, seed++);
+            if (!small) { test_attention_graph(); }
+        }
+    }
+    g_storage = KvCacheStorage::Int8Group64;
+    kHq       = 24;
+    kHkv      = 2;
 
     if (g_failures != 0) {
         std::fprintf(stderr, "qsa: %d check(s) failed\n", g_failures);

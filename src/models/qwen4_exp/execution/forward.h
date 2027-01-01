@@ -49,7 +49,7 @@ struct ForwardState {
 
 // Paged KV of the attention blocks, through one single-sequence block table.
 struct ForwardKV {
-    std::vector<PagedKVLayerView> layers; // per attention block (Int8Group64), block_table set
+    std::vector<PagedKVLayerView> layers; // per attention block (a format of ops::qsa_attention_reads), block_table set
     std::vector<Tensor> pooled;           // per attention block: BF16 [Di / R, 64, 1, pages]
     Tensor block_table;                   // I32 [pages]
     std::uint32_t max_visible_keys = 0;   // the context the KV and selection are sized for
@@ -259,7 +259,7 @@ struct ForwardRowsState {
 
 // Paged KV of the attention blocks: one page pool, one block table per slot.
 struct ForwardRowsKV {
-    std::vector<PagedKVLayerView> layers; // per attention block (Int8Group64); block_table unused
+    std::vector<PagedKVLayerView> layers; // per attention block (a format of ops::qsa_attention_reads); block_table unused
     std::vector<Tensor> pooled;           // per attention block: BF16 [Di / R, 64, 1, pool pages]
     Tensor block_tables;                  // device I32 [pages, slots]: slot s's table is column s
     std::uint32_t max_visible_keys = 0;   // the context each slot's KV and selection are sized for

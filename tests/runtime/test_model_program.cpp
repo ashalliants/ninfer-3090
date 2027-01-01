@@ -102,7 +102,12 @@ void kv_formats_follow_the_program() {
         ModelProgram program;
         std::string takes; // the formats, as the refusal lists them
     };
-    for (const Row& row : {Row{ModelProgram::Qwen3_5, "bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4"}, Row{ModelProgram::Qwen4Exp, "int8"},
+#if defined(NINFER_SM70)
+    const std::string qwen4 = "int8";
+#else
+    const std::string qwen4 = "int8|rk8v4|rk4v4";
+#endif
+    for (const Row& row : {Row{ModelProgram::Qwen3_5, "bf16|int8|fp8|rk8v4|rk4v4|nvfp4|k8v4|k8i4"}, Row{ModelProgram::Qwen4Exp, qwen4},
                            Row{ModelProgram::Inkling2, "int8|rk8v4|rk4v4"}, Row{ModelProgram::Dsv4, "bf16"},
                            Row{ModelProgram::NemoChonk, "bf16"}, Row{ModelProgram::Nanbeige, "bf16"}}) {
         const bool has_rings = row.program == ModelProgram::Inkling2;

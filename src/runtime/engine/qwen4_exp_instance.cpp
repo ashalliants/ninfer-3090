@@ -144,7 +144,7 @@ PlannedNvmeTier plan_nvme_tier(const EngineOptions& options) {
 }
 
 // What this release of the model serves: one request at a time by default, up to eight on request (text, or text and images with
-// --vision), plain or MTP decode, INT8 KV, prefix reuse from a Host and NVMe context cache that the
+// --vision), plain or MTP decode, INT8, rk8v4 or rk4v4 KV, prefix reuse from a Host and NVMe context cache that the
 // context store can persist. Every option
 // a user can set otherwise is refused with what to change.
 void validate(const EngineOptions& options) {
@@ -491,6 +491,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.device          = device.device;
     program_options.max_context     = options.max_context;
     program_options.max_concurrency = options.max_concurrency;
+    program_options.kv_cache        = options.kv_cache;
     program_options.prefill_chunk   = options.prefill_chunk;
     program_options.use_cuda_graph  = options.use_cuda_graph;
     program_options.vram_headroom   = next.vram_headroom_bytes;

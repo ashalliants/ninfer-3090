@@ -143,3 +143,29 @@ decodes like `int8` at 40K (48.4 against 47.9 tok/s) and 5% slower at 162K (24.4
 prefills 30% slower at 40K. The 12 short chats are level (62.7-63.7 tok/s). The RTX 3090 has not been
 measured with a mix; its sizes are the same, so a mix trades context for perplexity there. Details
 in [quality-trade-experiments.md](maintainer/quality-trade-experiments.md#per-layer-kv-precision---kv-dtype-mixes).
+
+### Qwen4 models
+
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen4-27B take `int8` (what the launchers use), `rk8v4` or
+`rk4v4`. Builds for the Tesla V100 (`sm_70`) take `int8` only and refuse the other two at startup.
+These models keep a small search index beside the KV cache, which stays the same size in every format:
+
+| KV | Bytes per token and attention layer, index included | vs `int8` |
+|---|---:|---:|
+| `int8` | 1,120 | — |
+| `rk8v4` | 880 | −21% |
+| `rk4v4` | 624 | −44% |
+
+(Two KV heads, as on Qwen4-35B-A3B.) Saved conversations in the context cache shrink with the format
+too. **The effect on answer quality has not been measured**, so both 4-bit formats are opt-in here.
+[KV value centring](maintainer/kv-value-centring.md) and per-layer mixes don't apply to these models.
+
+One attention call on an RTX 3090 (2027-01-01, `ninfer_qsa_bench` at a 32,768-token cache, 24 query and 2
+KV heads, median of 60; an Op measurement, not a model speed):
+
+| Tokens in the call | `int8` | `rk8v4` | `rk4v4` |
+|---|---:|---:|---:|
+| 1 | 21.5-23.6 us | 20.5 us | 19.5-20.5 us |
+| 4 | 55-56 us | 54 us | 38 us |
+| 8 | 89-90 us | 88-89 us | 62-63 us |
+| 1,024 | 1.79-1.80 ms | 1.69-1.71 ms | 1.68 ms |

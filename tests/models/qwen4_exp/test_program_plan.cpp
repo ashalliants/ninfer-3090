@@ -46,6 +46,7 @@
 namespace q4 = ninfer::models::qwen4_exp;
 namespace ex = ninfer::models::qwen4_exp::execution;
 namespace ops = ninfer::ops;
+using ninfer::KvCacheStorage;
 using ninfer::QType;
 
 namespace {
@@ -253,6 +254,14 @@ void dense_and_ple_free_plans() {
     refused("--expert-state", [](q4::ProgramOptions& x) { x.expert_state = "state.bin"; });
     refused("--vision", [](q4::ProgramOptions& x) { x.vision = true; });
     refused("kv_base_tokens", [](q4::ProgramOptions& x) { x.kv_base_tokens = 4096; });
+    // The KV formats the attention reads, and the one to use instead of any other.
+    for (const KvCacheStorage storage : {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::RotatedLloyd4KeyInt4Value}) {
+        q4::ProgramOptions packed = o;
+        packed.kv_cache           = storage;
+        check(ops::qsa_attention_reads(storage) ? plan_passes_host_checks(packed, dense) : plan_refuses(packed, dense, "--kv-dtype int8"),
+              "a packed KV cache is planned where the attention reads it, and refused elsewhere");
+    }
+    refused("--kv-dtype int8", [](q4::ProgramOptions& x) { x.kv_cache = KvCacheStorage::BFloat16; });
     // No PLE layer: the n-gram volume's options.
     refused("--ngram-volume", [](q4::ProgramOptions& x) { x.ngram_volume = "volume.ngram"; });
     refused("--ngram-ram-mib", [](q4::ProgramOptions& x) { x.ngram_ram_bytes = 1ULL << 30; });
