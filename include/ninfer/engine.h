@@ -49,6 +49,11 @@ public:
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept;
     [[nodiscard]] std::optional<std::uint32_t> effective_thinking_budget() const noexcept;
 
+    // Blocks until a Streaming request starts or is refused, for at most `limit`. Consumes nothing:
+    // wait() still delivers every event, or the refusal.
+    [[nodiscard]] GenerationStartState
+    wait_for_start(std::chrono::milliseconds limit, const CancellationView& cancellation = {}) const;
+
     GenerationResult wait(OutputSink* sink = nullptr, const CancellationView& cancellation = {});
 
 private:
@@ -138,6 +143,9 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const;
     [[nodiscard]] RuntimeStats runtime_stats() const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    // Prepares what the first constrained tool call would otherwise wait about two seconds for.
+    // Host work only, safe beside requests; a model whose tool calls use no grammar returns at once.
+    void warm_tool_grammar() const;
     [[nodiscard]] bool is_available() const;
     // The Engine failed Engine-wide and never recovers: only constructing it again serves requests.
     [[nodiscard]] bool has_failed() const;

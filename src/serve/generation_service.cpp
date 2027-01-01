@@ -788,6 +788,13 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     }
 }
 
+bool GenerationService::refused_before_start(const PreparedRequest& prepared,
+                                             std::function<bool()> is_cancelled) const {
+    return prepared.generation.wait_for_start(
+               kStreamStartHold, ninfer::CancellationView(std::move(is_cancelled))) ==
+           ninfer::GenerationStartState::Refused;
+}
+
 GenerationOutcome GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
                                          std::function<bool()> is_cancelled) {
     std::unique_ptr<ServiceOutputSink> output_sink;
@@ -870,6 +877,10 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
 }
 
 void GenerationService::warmup() {
+    // On its own thread, so it does not delay readiness. An error is not reported here: the first
+    // request that needs the grammar compiles it again and answers with that error.
+    tool_grammar_warmup_ =
+        std::async(std::launch::async, [engine = engine_.get()] { engine->warm_tool_grammar(); });
     GenerationRequest request;
     ChatTurn turn;
     turn.role = ChatRole::User;

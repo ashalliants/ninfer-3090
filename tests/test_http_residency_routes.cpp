@@ -150,6 +150,7 @@ public:
                             ninfer::GenerationObservationOptions, std::function<bool()>,
                             ninfer::ContextCacheHints) const override {
         ++prepare_calls;
+        if (refuses_streams) { return {}; }
         std::lock_guard lock(mutex_);
         if (status_.state == ninfer::ModelResidency::Suspended && !status_.auto_resume) {
             // As GenerationService::prepare reports an Engine request error.
@@ -158,6 +159,17 @@ public:
                 "the model is suspended and auto_resume is off")));
         }
         throw std::runtime_error("the fake service does not generate");
+    }
+
+    // A streaming request the Engine refuses while it is still queued.
+    std::atomic<bool> refuses_streams{false};
+    bool refused_before_start(const PreparedRequest&, std::function<bool()>) const override {
+        return refuses_streams;
+    }
+    GenerationOutcome run(PreparedRequest&, const StreamSink* sink, std::function<bool()>) override {
+        if (sink == nullptr) { throw std::logic_error("a streaming request needs a sink"); }
+        throw ApiException(request_error_to_api_error(
+            ninfer::RequestError(ninfer::RequestErrorKind::QueueTimeout, "expired in the queue")));
     }
 
 private:
@@ -499,8 +511,25 @@ void sleeper_is_off_by_default() {
 
 } // namespace
 
+// A stream refused before it starts carries the error's status, not a 200 with an error inside.
+void refused_streams_keep_their_status() {
+    Rig rig;
+    rig.service.refuses_streams = true;
+    const std::string chat = R"({"model":"fake-model","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]})";
+    const Reply completions = post(rig, "/v1/chat/completions", chat);
+    expect(completions.status == 503 && completions.error_code() == "request_queue_timeout",
+           "Chat Completions answers a refused stream with 503, got " + std::to_string(completions.status));
+    const Reply responses = post(rig, "/v1/responses", R"({"model":"fake-model","stream":true,"input":"hi"})");
+    expect(responses.status == 503 && responses.error_code() == "request_queue_timeout",
+           "Responses answers a refused stream with 503, got " + std::to_string(responses.status));
+    const Reply messages = post(rig, "/v1/messages", chat);
+    expect(messages.status >= 500 && messages.json.value("type", "") == "error",
+           "Messages answers a refused stream with an error status, got " + std::to_string(messages.status));
+}
+
 int main() {
     try {
+        refused_streams_keep_their_status();
         residency_shape();
         unknown_model_ids();
         suspend_body_validation();

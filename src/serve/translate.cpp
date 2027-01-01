@@ -121,14 +121,54 @@ ninfer::ReasoningEffort template_reasoning_effort(RequestedReasoningEffort effor
 
 } // namespace
 
-std::string render_tool_definition(const ToolDefinition& tool) {
-    using Json  = RequestJson;
-    Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
-    if (!tool.description.empty()) { function["description"] = tool.description; }
-    if (tool.input_examples_json) {
-        function["input_examples"] = Json::parse(*tool.input_examples_json);
+std::vector<ToolPromptField> received_tool_fields(const RequestJson& declaration) {
+    std::vector<ToolPromptField> fields;
+    for (const auto& [key, value] : declaration.items()) {
+        if (value.is_null()) { continue; }
+        if (key == "name") { fields.push_back(ToolPromptField::Name); }
+        if (key == "description") { fields.push_back(ToolPromptField::Description); }
+        if (key == "parameters" || key == "input_schema") {
+            fields.push_back(ToolPromptField::Parameters);
+        }
+        if (key == "strict") { fields.push_back(ToolPromptField::Strict); }
+        if (key == "input_examples") { fields.push_back(ToolPromptField::InputExamples); }
     }
+    return fields;
+}
+
+std::string render_tool_definition(const ToolDefinition& tool) {
+    using Json = RequestJson;
+    Json function;
+    const auto add = [&](ToolPromptField field) {
+        switch (field) {
+        case ToolPromptField::Name:
+            function["name"] = tool.name;
+            break;
+        case ToolPromptField::Description:
+            function["description"] = tool.description;
+            break;
+        case ToolPromptField::Parameters:
+            function["parameters"] = Json::parse(tool.input_schema_json);
+            break;
+        case ToolPromptField::Strict:
+            function["strict"] = tool.strict;
+            break;
+        case ToolPromptField::InputExamples:
+            if (tool.input_examples_json) {
+                function["input_examples"] = Json::parse(*tool.input_examples_json);
+            }
+            break;
+        }
+    };
+    for (const ToolPromptField field : tool.prompt_fields) { add(field); }
+    // What the client left out but the prompt needs: the schema every template may read, a
+    // description NInfer composed, and the strictness of a tool it lowered.
+    if (!function.contains("name")) { add(ToolPromptField::Name); }
+    if (!function.contains("description") && !tool.description.empty()) {
+        add(ToolPromptField::Description);
+    }
+    if (!function.contains("parameters")) { add(ToolPromptField::Parameters); }
+    if (!function.contains("strict") && tool.strict) { add(ToolPromptField::Strict); }
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 

@@ -1458,6 +1458,21 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          std::move(matcher), prompt.data_->continuation_content, combined);
 }
 
+void Frontend::warm_tool_grammar() const {
+    if (impl_->architecture == Architecture::Glimmer ||
+        impl_->architecture == Architecture::NemoChonk) {
+        return;
+    }
+    const std::vector<std::string> tools{
+        R"({"type":"function","function":{"name":"warm","parameters":{"type":"object","properties":{}}}})"};
+    ToolChoice choice;
+    choice.constraints = ToolConstraintMode::Basic;
+    const auto contract =
+        fi::select_tool_call_contract(fi::build_tool_call_output_contract(tools), choice);
+    (void)fi::compile_tool_grammar(impl_->grammars(), *contract,
+                                   reasoning_close_for(impl_->tokenizer->pipeline()), {});
+}
+
 OutputSession Frontend::make_framed_output_session(const PreparedPrompt& prompt, StopPolicy policy,
                                                    const StopPolicy& caller_stop,
                                                    const OutputOptions& output,

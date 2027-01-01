@@ -163,6 +163,28 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     return context;
 }
 
+// A call in the history as the object templates iterate. Clients replay whatever a model once wrote,
+// so what is wrong and where has to reach them as an invalid request, not a server error.
+Json history_arguments(const ToolCall& call) {
+    if (call.arguments_json.empty()) return Json::object();
+    const auto invalid = [&](const std::string& reason) {
+        return std::invalid_argument("the arguments of tool call '" + call.id + "' (" + call.name +
+                                     ") in the message history " + reason);
+    };
+    Json arguments;
+    try {
+        arguments = Json::parse(call.arguments_json);
+    } catch (const Json::parse_error& error) {
+        throw invalid("are not valid JSON at byte " + std::to_string(error.byte));
+    } catch (const Json::exception& error) {
+        throw invalid("cannot be read: " + std::string(error.what()));
+    }
+    // Some clients send null for a call without arguments.
+    if (arguments.is_null()) return Json::object();
+    if (!arguments.is_object()) throw invalid("must be a JSON object");
+    return arguments;
+}
+
 std::optional<std::size_t> containing_message(const PromptLayout& layout, text::ByteSpan region) {
     for (std::size_t i = 0; i < layout.messages.size(); ++i) {
         const auto& message = layout.messages[i];
@@ -299,14 +321,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
             for (const auto& call : message.tool_calls) {
                 if (text::json_too_deep(call.arguments_json))
                     throw std::invalid_argument("tool call arguments are nested too deeply");
+                Json arguments = history_arguments(call);
                 value["tool_calls"].push_back(
                     {{"id", call.id},
                      {"type", "function"},
                      {"function",
-                      {{"name", call.name},
-                       {"arguments",
-                        (call.arguments_json.empty() ? Json::object()
-                                                     : Json::parse(call.arguments_json))}}}});
+                      {{"name", call.name}, {"arguments", std::move(arguments)}}}});
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;

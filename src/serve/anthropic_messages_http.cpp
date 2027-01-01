@@ -112,10 +112,14 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     auto lifecycle = begin_request(make_request_log_context(
         req_id, "anthropic_messages", request.generation, metadata, prepared));
 
-    if (!request.stream) {
+    const auto disconnected = [&req] { return client_disconnected(req); };
+    // A refused stream is answered like a plain response: run() throws, and the status is the error's.
+    const bool refused = request.stream && service_->refused_before_start(prepared, disconnected);
+    if (!request.stream || refused) {
         GenerationOutcome outcome;
         try {
-            outcome = service_->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            const StreamSink discard;
+            outcome = service_->run(prepared, refused ? &discard : nullptr, disconnected);
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));

@@ -1,6 +1,7 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "serve/translate.h"
 
 #include <algorithm>
 #include <cmath>
@@ -696,6 +697,7 @@ void parse_tools(const Json& body, OpenAIChatRequest& request) {
             }
             tool.strict = function.at("strict").get<bool>();
         }
+        tool.prompt_fields = received_tool_fields(function);
         if (request.custom_tools.contains(tool.name)) { reject_kind_collision(tool.name); }
         output.tools.push_back(std::move(tool));
     }

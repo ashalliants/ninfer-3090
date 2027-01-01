@@ -683,8 +683,25 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Chat changed tool-schema member order before PromptInput");
+
+    // The model reads the members the client sent, in its order; only a missing schema is filled in.
+    const auto rendered = [](const char* function) {
+        Json body = Json::parse(
+            R"({"model":"qwen","messages":[{"role":"user","content":"probe"}],"tools":[{"type":"function"}]})");
+        body["tools"][0]["function"] = Json::parse(function);
+        return Json::parse(prompt(parse(body).generation).options.tool_jsons.at(0))["function"].dump();
+    };
+    for (const char* same :
+         {R"({"name":"bash","description":"Run","parameters":{"type":"object"}})",
+          R"({"description":"Run","name":"bash","strict":false,"parameters":{"type":"object"}})",
+          R"({"name":"bash","description":"","parameters":{"type":"object"}})"}) {
+        failures += check(rendered(same) == same, "the prompt's tool is not the one the client sent");
+    }
+    failures += check(rendered(R"({"name":"bash","description":null,"strict":null,"unknown":1})") ==
+                          R"({"name":"bash","parameters":{"type":"object","properties":{}}})",
+                      "null, unknown or missing tool members reached the prompt wrongly");
     return failures;
 }
 

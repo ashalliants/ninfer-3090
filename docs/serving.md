@@ -1785,7 +1785,8 @@ still requires the exact `\n</think>\n\n` framing.
 For non-strict tools, a direct top-level tool-parameter
 `type`, or an `anyOf`/`oneOf` composed entirely of explicit primitive types, guides conversion of
 Qwen's untyped parameter text. It does not decide whether structurally complete markup is a tool
-call. String-admitting values remain strings, including the empty string. An empty block for a
+call. String-admitting values remain strings, including the empty string, except that the exact word
+`null` is JSON null when the parameter also admits null (`"type":["string","null"]`). An empty block for a
 declared non-string parameter is omitted. Admitted JSON values retain their JSON type;
 case-insensitive boolean text is normalized to `true` or `false`. A nonempty schema mismatch remains
 a structured call: valid JSON retains its represented type and other text becomes a JSON string so
@@ -1921,6 +1922,9 @@ Raw values cannot contain the delimiter `\n</parameter>`; unsatisfiable required
 Integer arguments use signed 64-bit values; number arguments use finite binary64-compatible
 representations. Unsupported schemas fail with HTTP 400 before generation.
 
+The rules every tool grammar shares take about two seconds to compile. The server does this in the
+background from warmup on, so only a tool request sent in the first seconds after startup waits for it.
+
 The first request carrying a new set of strict tools compiles their argument grammar before it is
 admitted; later requests with the same tool set reuse it. Grammars share their compiled rules, so
 a new or edited tool set mostly reuses work already done. Measured on an RTX 3090 with Qwen3.8-27B
@@ -1959,6 +1963,11 @@ Assistant continuation may finish a partial call; a prefix containing a complete
 
 Messages enter the selected template in their input order. The maintained Qwen templates keep
 system/developer messages at their original positions.
+
+Each function tool reaches the chat template with the `name`, `description`, `parameters`, `strict`
+and `input_examples` the client sent, in its order; null and unknown members are left out, and a
+missing schema is filled in as an object without properties. Arguments of a tool call in the history
+must be a JSON object (empty or `null` counts as `{}`); anything else is HTTP 400 naming the call.
 
 Prompt-bearing JSON objects retain their received member order through request parsing and prompt
 rendering, including tool schemas and historical tool inputs. Canonical model-origin tool arguments
@@ -3732,7 +3741,10 @@ request lifetime capacity is `max_concurrency + max_pending_requests`, including
 CPU/media preparation and completed model results whose response has not yet been released. A full
 capacity returns HTTP 429 with code `server_overloaded`. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
-waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
+waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time
+(HTTP 504 `timeout_error` on Messages). A streaming request holds its status line until it is
+admitted, for at most 30 seconds. One still queued then starts its `200` event stream, so heartbeats
+keep the client connected, and a later timeout arrives as an error event in that stream.
 Once admitted, a request may pause for resource pressure without restarting this initial-admission
 deadline. Fresh requests enter in FIFO order with a bounded bypass allowance when an earlier request
 cannot fit. With `--admission-affinity`, a request that resumes a prefix still held on the GPU may

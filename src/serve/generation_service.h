@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -218,10 +219,19 @@ public:
     [[nodiscard]] virtual int count_prompt_tokens(const GenerationRequest& req,
                                                   std::function<bool()> is_cancelled = {}) const;
 
+    // Whether a streaming request was refused before it started, so the HTTP layer can answer with
+    // the error's own status instead of a 200 stream. Holds the response for at most
+    // kStreamStartHold: a request still queued then streams, whose heartbeats keep its client.
+    // run() on a refused request throws the refusal.
+    static constexpr std::chrono::seconds kStreamStartHold{30};
+    [[nodiscard]] virtual bool refused_before_start(const PreparedRequest& prepared,
+                                                    std::function<bool()> is_cancelled = {}) const;
+
     // Consumes prepared.generation. A PreparedRequest is single-use.
     virtual GenerationOutcome run(PreparedRequest& prepared, const StreamSink* sink,
                                   std::function<bool()> is_cancelled = {});
 
+    // Also starts preparing the tool grammar, which finishes in the background.
     void warmup();
 
 protected:
@@ -261,6 +271,8 @@ private:
     // The lossy-prefill warning for a prompt whose product prompt cannot be bounded: once.
     mutable std::atomic<bool> warned_unbounded_product_prompt_{false};
     std::unique_ptr<ninfer::Engine> engine_;
+    // After engine_, so its destructor waits for the task before the Engine goes.
+    std::future<void> tool_grammar_warmup_;
     std::shared_ptr<RequestCapacity> request_capacity_;
     // --sleep-idle-seconds: the thread that suspends an idle model.
     std::mutex idle_mutex_;

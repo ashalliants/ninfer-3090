@@ -197,6 +197,17 @@ void tool_calls_are_parsed() {
                d.diagnostics.fallback_reason == ToolCallParseFallbackReason::None,
            "diagnostics count the call");
 
+    const std::vector<std::string> optional{
+        R"({"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"a":{"type":["string","null"]},"b":{"type":"string"}}}}})"};
+    const Decoded null = decode(
+        kNewTurn, " to=f<|message|><atem:function_calls>\n<atem:invoke name=\"f\">\n"
+                  "<atem:parameter name=\"a\">null</atem:parameter>\n<atem:parameter name=\"b\">null</atem:parameter>\n"
+                  "</atem:invoke>\n</atem:function_calls>",
+        fi::build_tool_call_output_contract(optional));
+    expect(null.calls.size() == 1 &&
+               same_json(null.calls[0].arguments_json, Json{{"a", nullptr}, {"b", "null"}}),
+           "only a parameter that may be null reads the bare word as null");
+
     const Decoded types = decode(
         kNewTurn, " to=web_search<|message|><atem:function_calls>\n<atem:invoke name=\"web_search\">\n"
                   "<atem:parameter name=\"query\">true</atem:parameter>\n<atem:parameter name=\"limit\">many</atem:parameter>\n"

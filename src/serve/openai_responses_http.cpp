@@ -302,10 +302,14 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         req_id, "openai_responses", resolved.generation, metadata, prepared));
     resolved.generation.messages.clear();
 
-    if (!request.stream) {
+    const auto disconnected = [&req] { return client_disconnected(req); };
+    // A refused stream is answered like a plain response: run() throws, and the status is the error's.
+    const bool refused = request.stream && service_->refused_before_start(prepared, disconnected);
+    if (!request.stream || refused) {
         GenerationOutcome outcome;
         try {
-            outcome = service_->run(prepared, nullptr, [&req] { return client_disconnected(req); });
+            const StreamSink discard;
+            outcome = service_->run(prepared, refused ? &discard : nullptr, disconnected);
         } catch (const ApiException& exception) {
             const ApiError error = responses_error(exception.error());
             lifecycle->failure(make_generation_request_failure(error));
