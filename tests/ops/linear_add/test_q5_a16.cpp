@@ -44,6 +44,12 @@ int q5_a16_conformance() {
             "Q5_A16 LinearAdd", WeightFormat::Q5G64F16S,
             ShapeCase{5120, k, 401U, no_starts, full, {}, true, 0});
     }
+    // MiniCPM5's layer-0 down projection has no narrow kernel off sm_70, so every width must
+    // resolve to one that takes its shape.
+    constexpr std::array<std::int32_t, 10> wide{1, 2, 3, 32, 33, 64, 103, 104, 127, 128};
+    failures += ninfer::test::linear_add::run_shape(
+        "Q5_A16 LinearAdd", WeightFormat::Q5G64F16S,
+        ShapeCase{2048, 8192, 407U, no_starts, wide, {}, true, 0});
     // The verify widths around the sm_70 tensor-core form's start (NINFER_STREAM_HMMA_Q5=1:
     // Q5StreamFormat::kHmmaMinCols = 6 for K <= 6144, eight tokens for longer rows), every
     // column through the public Op: b-1/b/b+1 at both K. Without the opt-in (or off sm_70) the

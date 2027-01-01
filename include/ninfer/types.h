@@ -606,8 +606,10 @@ struct PrefillScheduleOptions {
     // layer's bytes, a burst of short prompts prefills faster. A prompt joins only with its whole
     // remaining text (no media, lossy prefill, logprobs, grammar, LoRA, control vector or DFlash
     // backend), so long prompts still prefill alone. Batched results match solo prefill to the FFN
-    // kernels' rounding, not bit for bit: their routes depend on the batch's width. Not combined
-    // with a stall budget, a decode share or layer slices. 0 (the default) never batches.
+    // kernels' rounding, not bit for bit: their routes depend on the batch's width. With layer
+    // slices, a batch beside a decoding lane holds at most prefill_chunk / layer_slices tokens, so
+    // that lane waits no longer than it would for a slice. Not combined with a stall budget or a
+    // decode share. 0 (the default) never batches.
     std::uint32_t batch_tokens = 0;
     // Two prefills in rotation on one GPU finish no sooner than one after the other (a prefill
     // step already uses the whole card), so rotation only delays the first to finish. Shortest

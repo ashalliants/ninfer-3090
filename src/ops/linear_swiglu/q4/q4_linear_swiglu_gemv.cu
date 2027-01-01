@@ -80,7 +80,7 @@ using SmallTLauncher = void (*)(const Tensor&, const Weight&, Tensor&, cudaStrea
 //
 //   T    kwarps 8           kwarps 4           kwarps 2
 //   8    121.9              128.0 / 120.8 (s2) 186.4
-//   16   293.9 / 244.7 (s2) 138.2              194.6
+//   16   293.9 / 244.7 (s2) 138.2 / 129.0 (s2) 194.6
 //   24   291.8              189.4 / 186.4 (s2) 209.9 / 193.4 (s2)
 //   32   429.1              269.3 / 231.6 (s2) 244.7 / 204.8 (s2)
 //
@@ -89,7 +89,7 @@ using SmallTLauncher = void (*)(const Tensor&, const Weight&, Tensor&, cudaStrea
 template <int TileCols>
 struct Q4SwiGluSmallTTile {
     static constexpr int kKWarps       = TileCols <= 8 ? 8 : (TileCols <= 24 ? 4 : 2);
-    static constexpr int kStages       = TileCols <= 16 ? 1 : 2;
+    static constexpr int kStages       = TileCols <= 8 ? 1 : 2;
     static constexpr int kTilesPerWarp = TileCols == 24 ? 2 : 1;
     // Occupancy ceiling, and a measured dead end. ncu puts this kernel at 31% occupancy at T=32,
     // register-limited to two blocks per SM, with tensor, L1 and DRAM all near 38% -- nothing
@@ -105,6 +105,8 @@ struct Q4SwiGluSmallTTile {
     // More warps in flight is still what the counters ask for; it has to come from a kernel that
     // needs fewer registers, not from squeezing this one.
     static constexpr int kMinBlocks = kKWarps < 8 ? 2 : (TileCols <= 16 ? 6 : 4);
+    // K groups whose scales are fetched together.
+    static constexpr int kSideGroups = TileCols == 16 ? 4 : 1;
 };
 
 // Masked carries the column count at runtime, which the staging loop's trip count and the inner
@@ -122,7 +124,7 @@ void launch_small_t_active(const Tensor& x, const Weight& w, Tensor& out, cudaSt
     const Q4SwiGluSmallTEpilogue epilogue{static_cast<__nv_bfloat16*>(out.data), x.ne[1]};
     q4_ksplit_mma_launch<Q4SwiGluSmallTGeometry, TileCols, ActiveCols, Q4SwiGluSmallTEpilogue,
                          Q4SwiGluSmallTRows, Masked, Tile::kKWarps, Tile::kStages,
-                         Tile::kTilesPerWarp, Tile::kMinBlocks>(
+                         Tile::kTilesPerWarp, Tile::kMinBlocks, Tile::kSideGroups>(
         kBlocks, stream, static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales),
         static_cast<__nv_bfloat16*>(out.data), epilogue, Q4SwiGluSmallTRows{}, x.ne[1]);

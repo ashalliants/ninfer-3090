@@ -51,6 +51,7 @@ struct Schedule {
 const Schedule kSchedules[] = {
     {"gemv_pair", Id::GemvPair, 1},
     {"small_t_tiled", Id::SmallTTiled, 32},
+    {"small_t_passes", Id::SmallTTiledPasses, 0},
     {"split_half_pair_c40", Id::MmaSplitHalfPairR32C40, 0},
     {"split_half_pair_c48", Id::MmaSplitHalfPairR32C48, 0},
     {"split_half_pair_c128", Id::MmaSplitHalfPairR32C128, 0},

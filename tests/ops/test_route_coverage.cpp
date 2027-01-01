@@ -196,19 +196,26 @@ int main() {
              AddFn([](std::int32_t cols) {
                  return detail::q5_linear_add_resolve_plan({5120, 17408, 17408, cols}).schedule;
              })},
-            {"linear_add.q5.mma.r64.c16.cta_collective_residual",
-             "linear_add.q5.mma.r64.c24.cta_collective_residual",
-             "linear_add.q5.mma.r64.c32.cta_collective_residual",
-             "linear_add.q5.sliced.r16.t8.w4.s2.residual",
-             "linear_add.q5.sliced.r16.t16.w4.s2.residual",
-             "linear_add.q5.sliced.r16.t24.w4.s2.residual",
-             "linear_add.q5.sliced.r32.t32.w4.s2.residual",
-             "linear_add.q5.sliced.r32.t24.w4.s2.pairwise.residual",
-             "linear_add.q5.sliced.r32.t32.w4.s1.residual",
-             "linear_add.q5.sliced.r32.t32.w2.s2.residual",
-             "linear_add.q5.sliced.r32.t64.w2.s1.residual",
-             "linear_add.q5.mma.r32.t32.k128.residual",
-             "linear_add.q5.mma.r32.t128.residual"}));
+            {
+#if !defined(NINFER_SM70)
+                "linear_add.q5.mma.r64.c64.cta_collective_residual",
+                "linear_add.q5.mma.r64.c32.s3.cta_collective_residual",
+                "linear_add.q5.mma.r64.c32.s4.cta_collective_residual",
+#else
+                "linear_add.q5.mma.small_t.residual.passes",
+#endif
+                "linear_add.q5.mma.r64.c16.cta_collective_residual",
+                "linear_add.q5.mma.r64.c24.cta_collective_residual",
+                "linear_add.q5.mma.r64.c32.cta_collective_residual",
+                "linear_add.q5.sliced.r16.t8.w4.s2.residual",
+                "linear_add.q5.sliced.r16.t16.w4.s2.residual",
+                "linear_add.q5.sliced.r16.t24.w4.s2.residual",
+                "linear_add.q5.sliced.r32.t32.w4.s2.residual",
+                "linear_add.q5.sliced.r32.t24.w4.s2.pairwise.residual",
+                "linear_add.q5.sliced.r32.t32.w4.s1.residual",
+                "linear_add.q5.sliced.r32.t32.w2.s2.residual",
+                "linear_add.q5.sliced.r32.t64.w2.s1.residual",
+                "linear_add.q5.mma.r32.t32.k128.residual", "linear_add.q5.mma.r32.t128.residual"}));
 
     using Q4Q5Fn = std::function<detail::Q4Q5AttnInputScheduleId(std::int32_t)>;
     reports.push_back(
@@ -216,9 +223,7 @@ int main() {
                Q4Q5Fn>("q4_q5_attn_input", detail::q4_q5_attn_input_schedule_name,
                        "attn_input_proj.q4_q5.unknown", {"35B"},
                        {Q4Q5Fn([](std::int32_t cols) {
-                           return detail::q4_q5_attn_input_resolve_plan({5120, 6144, 1024, 5120,
-                                                                         cols})
-                               .schedule;
+            return detail::q4_q5_attn_input_resolve_plan({5120, 6144, 1024, 5120, cols}).schedule;
                        })},
                        {"attn_input_proj.q4_q5.grouped_homogeneous_pair.mma.r32.c32.s4",
                         "attn_input_proj.q4_q5.grouped_homogeneous_pair.mma.r32.c64.s4",
@@ -228,7 +233,7 @@ int main() {
 #if !defined(NINFER_SM70)
                         "attn_input_proj.q4_q5.parent_split_fixed"
 #else
-                        "attn_input_proj.q4_q5.small_t.mma"
+         "attn_input_proj.q4_q5.small_t.mma", "attn_input_proj.q4_q5.small_t.mma.passes"
 #endif
                        }));
 
@@ -292,7 +297,14 @@ int main() {
     //
     // All of them are kept on purpose: deleting an upstream schedule costs merge effort at every
     // future catch-up for no measured gain here. The point is that the set is written down.
-    constexpr std::size_t kExpectedUnrouted = 41;
+    // 2027-01-01: small-T passes took 33..128 columns of q5_linear_add on sm_86 and stranded its
+    // C64, C32S3 and C32S4 tiles (41 -> 44). sm_70 keeps those tiles and routes neither the q5 nor
+    // the q4_q5 attention passes (41 -> 43).
+#if !defined(NINFER_SM70)
+    constexpr std::size_t kExpectedUnrouted = 44;
+#else
+    constexpr std::size_t kExpectedUnrouted = 43;
+#endif
     if (total != kExpectedUnrouted) {
         std::cerr << "route coverage changed: " << total << " unrouted schedules, expected "
                   << kExpectedUnrouted

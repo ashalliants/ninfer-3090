@@ -188,16 +188,22 @@ at 315 W, master `178d3b5e` (the 98K-token row with the small-T P-tile fix that 
 The other figures are their authors' own, from different machines, quants and power limits. Method
 and sources: [RTX 3090 comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26).
 
-**Against open-jet on the same card (2026-12-31).** On one RTX 3090 at 315 W with open-jet's own test client, writing speed is
-within 8% either way: 166 tok/s against 155 on short greedy prompts, 109 against 118 around 11K tokens of context, level at
-102K, and 336 against 352 with four requests. NInfer reads prompts 1.4-1.6x as fast. open-jet ran Unsloth's UD-Q4_K_XL, which is
-larger and more precise than this artifact. This replaces the open-jet figures in the table above, which were its
-published ones in November. [Full comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-against-open-jet-on-the-same-rtx-3090-2026-12-31).
+**Current speed (2027-01-01).** One RTX 3090 at 315 W, native Windows, the `tuned` profile's settings, greedy: chat (the eight
+prompts above) **145.5 tok/s**, code **192.1 tok/s**, and **107.2 tok/s** over eight questions about a 102K-token document. Several
+requests at once, in total: **355 tok/s** with four, **494 tok/s** with eight, and **226 tok/s** for four conversations of about 80K tokens
+each, reading every follow-up included. These replace the chat, code, 98K and eight-request figures in the table above.
+[Measurements](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-four-long-conversations-rtx-3090-2027-01-01).
+
+**Against open-jet on the same card (2027-01-01).** With open-jet's own test client we write faster on short prompts (170 tok/s against
+156 greedy, 149 against 138 sampled with thinking) and at 102K tokens of context (107 against 101). open-jet is ahead around 11K tokens
+(122 against 116) and slightly at 38K (120 against 118). Four users holding 25K tokens each get 271 tok/s from NInfer and 211 from open-jet,
+and four holding 80K each don't fit in open-jet on this card. NInfer reads prompts 1.6x as fast. open-jet ran Unsloth's UD-Q4_K_XL, which
+is larger and more precise than this artifact. This replaces the open-jet figures in the table above, which were its published ones in November.
+[Full comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-four-long-conversations-rtx-3090-2027-01-01).
 
 **Draft trees (2026-12-30).** With DFlash2 on an RTX 3090, NInfer now checks the drafter's best tree of
-seven tokens each round instead of one chain, by default. The eight chat prompts above run at **136.1 tok/s**, and
-questions after a 120,000-token context at **103.4 tok/s** (90.9 without trees). Code and file edits are
-unchanged. [Measurements](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-draft-trees-for-dflash2-rtx-3090-2026-12-30).
+seven tokens each round instead of one chain, by default. That day it took questions after a
+120,000-token context from 90.9 to 103.4 tok/s. Code and file edits didn't change. [Measurements](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen38-27b-draft-trees-for-dflash2-rtx-3090-2026-12-30).
 
 **Against llama.cpp.** Decode speed on one RTX 3090, one stream, greedy, 8K context. The llama.cpp
 figures are not ours: they are Hsiu-Chi Tsai's

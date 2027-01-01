@@ -1,5 +1,5 @@
-// The Q5 small-T MMA residual kernel against an fp64 oracle, at T=1..32 on both registered K, with
-// a nonzero residual and dense two-signed activations. The oracle is computed once for 32 columns
+// The Q5 small-T MMA residual kernel against an fp64 oracle, at T=1..65 on both registered K, with
+// a nonzero residual and dense two-signed activations. The oracle is computed once for 65 columns
 // from the decoded weights; columns are independent, so each T checks a prefix of it.
 //
 // Tolerance: the kernel reads exact bf16 codes and activations, accumulates in fp32 and rounds the
@@ -12,7 +12,9 @@
 // (q5_rowsplit_gemm_mma.cuh), so where the residual nearly cancels the product they sit a bf16
 // step of the product away from the oracle. This kernel rounds once.
 
+#include "ninfer/card_profile.h"
 #include "ops/linear_add/q5/q5_linear_add_kernels.h"
+#include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -34,7 +36,7 @@ using ninfer::QType;
 using ninfer::Tensor;
 
 constexpr std::int32_t kRows      = 5120;
-constexpr std::int32_t kMaxTokens = 32;
+constexpr std::int32_t kMaxTokens = 65; // two small-T passes and a column
 
 std::uint16_t f32_to_bf16_rne(float f) {
     std::uint32_t bits = 0;
@@ -117,15 +119,22 @@ int run_k(std::int32_t k) {
     ninfer::test::GuardedDeviceBuffer device_out(residual.size() * 2);
 
     int failures = 0;
+    ninfer::WorkspaceArena workspace(256); // these routes take none
     std::vector<std::uint16_t> out(residual.size());
     std::vector<std::uint16_t> first_run;
-    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32}) {
+    for (const std::int32_t tokens :
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32, 33, 64, 65}) {
+        if (ninfer::kVoltaBuild && tokens > 32) { continue; } // sm_70 routes no small-T passes
         const std::size_t elements = static_cast<std::size_t>(kRows) * tokens;
         Tensor x(device_x.data(), DType::BF16, {k, tokens});
         Tensor y(device_out.data(), DType::BF16, {kRows, tokens});
         for (int repeat = 0; repeat < 3; ++repeat) {
             device_out.copy_from_host(residual.data(), elements * 2);
-            ninfer::ops::detail::q5_linear_add_small_t_mma_launch(x, weight, y, nullptr);
+            if (tokens <= 32) {
+                ninfer::ops::detail::q5_linear_add_small_t_mma_launch(x, weight, y, nullptr);
+            } else {
+                ninfer::ops::detail::q5_linear_add_dispatch(x, weight, y, workspace, nullptr);
+            }
             ninfer::test::cuda_check(cudaDeviceSynchronize(), "q5 linear_add small-T MMA");
             device_out.copy_to_host(out.data(), elements * 2);
             if (repeat == 0) {
@@ -154,7 +163,7 @@ int main() {
     try {
         const int failures = run_k(6144) + run_k(17408);
         std::cout << (failures == 0 ? "OK" : "FAIL")
-                  << " Q5 LinearAdd small-T MMA matches the fp64 oracle at T=1..32, "
+                  << " Q5 LinearAdd small-T MMA matches the fp64 oracle at T=1..65, "
                      "K=6144/17408\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -1318,12 +1318,15 @@ void TextContext::gdn_sequence(const GdnParameters& p, int gidx, GdnColumns& col
     Tensor conv_state_in       = gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_source_slot_);
     Tensor conv_state_out =
         gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_destination_slot_);
+    const bool split_to_host = prefill_state_split_host_.data != nullptr;
     if (active_state_cut_count_ > 0) {
         // A checkpoint inside the chunk (set_prefill_state_split): the columns run in pieces
         // at every cut, the piece ending at the checkpoint into its slot and the others into
-        // the destination, each starting from the state the previous one left.
+        // the destination, each starting from the state the previous one left. A checkpoint
+        // kept in Host memory is copied out of the destination before the next piece runs.
         Tensor conv_state_at =
-            gdn_pool.pool->conv_slot(gdn_pool.local, prefill_state_split_slot_);
+            split_to_host ? conv_state_out
+                          : gdn_pool.pool->conv_slot(gdn_pool.local, prefill_state_split_slot_);
         for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
                                     bool into_split, bool from_source) {
             const Tensor& in = from_source ? conv_state_in
@@ -1334,6 +1337,11 @@ void TextContext::gdn_sequence(const GdnParameters& p, int gidx, GdnColumns& col
                    k_part = kc.slice(1, first, count), v_part = vc.slice(1, first, count);
             ops::causal_conv1d_silu_split(x_part, p.convolution, in, out, q_part, k_part,
                                           v_part, s);
+            if (split_to_host && into_split) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    prefill_state_split_host_.linear_conv(static_cast<std::uint32_t>(gidx)),
+                    out.data, out.bytes(), cudaMemcpyDeviceToHost, s));
+            }
         });
     } else {
         ops::causal_conv1d_silu_split(qkv, p.convolution, conv_state_in, conv_state_out, qc,
@@ -1356,7 +1364,9 @@ void TextContext::gdn_sequence(const GdnParameters& p, int gidx, GdnColumns& col
     if (active_state_cut_count_ > 0) {
         // In the convolution's pieces (above).
         Tensor recurrent_state_at =
-            recurrent_pool.pool->recurrent_slot(recurrent_pool.local, prefill_state_split_slot_);
+            split_to_host ? recurrent_state_out
+                          : recurrent_pool.pool->recurrent_slot(recurrent_pool.local,
+                                                                prefill_state_split_slot_);
         for_each_state_piece(T, [&](std::int32_t first, std::int32_t count, bool from_split,
                                     bool into_split, bool from_source) {
             const Tensor& in = from_source ? recurrent_state_in
@@ -1369,6 +1379,11 @@ void TextContext::gdn_sequence(const GdnParameters& p, int gidx, GdnColumns& col
                                  g.slice(1, first, count), beta.slice(1, first, count), scale,
                                  /*normalize_qk=*/true, work_, in, out, out_part,
                                  ctx_.execution_view());
+            if (split_to_host && into_split) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    prefill_state_split_host_.linear_recurrent(static_cast<std::uint32_t>(gidx)),
+                    out.data, out.bytes(), cudaMemcpyDeviceToHost, s));
+            }
         });
     } else {
         ops::gated_delta_net(q_recurrent, k_recurrent, vv, g, beta, scale,
@@ -2104,6 +2119,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     prefill_split_frontier_         = -1;
                     prefill_state_split_frontier_   = -1;
                     prefill_state_split_boundaries_ = {};
+                    prefill_state_split_host_       = {};
                     active_state_split_column_      = -1;
                     active_state_cut_count_         = 0;
                     if (prefill_gpu_timer_) { prefill_gpu_timer_->record_stop(); }
@@ -2194,9 +2210,13 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                                      {dimension(config_.hidden_size), 1},
                                      "rewrite checkpoint hidden output");
                 const Tensor checkpoint_hidden = xf.slice(1, active_state_split_column_ - 1, 1);
+                // A Host checkpoint's output is Host memory.
                 CUDA_CHECK(cudaMemcpyAsync(rewrite_checkpoint_hidden_output_->data,
                                            checkpoint_hidden.data, checkpoint_hidden.bytes(),
-                                           cudaMemcpyDeviceToDevice, s));
+                                           prefill_state_split_host_.data != nullptr
+                                               ? cudaMemcpyDeviceToHost
+                                               : cudaMemcpyDeviceToDevice,
+                                           s));
             }
             if (split_rel > 0 && t0 + len == split_rel &&
                 rewrite_checkpoint_hidden_output_ != nullptr) {
@@ -2222,6 +2242,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     prefill_split_frontier_         = -1;
     prefill_state_split_frontier_   = -1;
     prefill_state_split_boundaries_ = {};
+    prefill_state_split_host_       = {};
     active_state_split_column_      = -1;
     active_state_cut_count_         = 0;
 
@@ -2409,6 +2430,7 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                 card.prefill_split_frontier_            = -1;
                 card.prefill_state_split_frontier_      = -1;
                 card.prefill_state_split_boundaries_    = {};
+                card.prefill_state_split_host_          = {};
                 card.active_state_split_column_         = -1;
                 card.active_state_cut_count_            = 0;
             }
@@ -2605,8 +2627,13 @@ TextContext::prefill_batch(std::span<const PrefillBatchMember> members) {
                                          {dimension(card.config_.hidden_size), 1},
                                          "rewrite checkpoint hidden output");
                     const Tensor hidden = xf.slice(1, column, 1);
-                    CUDA_CHECK(cudaMemcpyAsync(checkpoint->data, hidden.data, hidden.bytes(),
-                                               cudaMemcpyDeviceToDevice, s));
+                    CUDA_CHECK(
+                        cudaMemcpyAsync(checkpoint->data, hidden.data, hidden.bytes(),
+                                        card.active_state_split_column_ > 0 &&
+                                                card.prefill_state_split_host_.data != nullptr
+                                            ? cudaMemcpyDeviceToHost
+                                            : cudaMemcpyDeviceToDevice,
+                                        s));
                 }
             }
             if (member.finalize_at_end) {

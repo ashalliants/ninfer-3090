@@ -133,14 +133,11 @@ void sweep_q4(std::int32_t kHidden, const ninfer::bench::SweepOptions& base) {
 
     const std::vector<std::pair<const char*, detail::Q4LinearAddLaunch>> named{
         {"gemv", &detail::q4_linear_add_gemv_launch},
-        {"small_t_c8", &detail::q4_linear_add_small_t_c8_launch},
-        {"small_t_c16", &detail::q4_linear_add_small_t_c16_launch},
-        {"small_t_c32", &detail::q4_linear_add_small_t_c32_launch},
+        {"slab_c16", &detail::q4_linear_add_slab_c16_launch},
+        {"slab_c24", &detail::q4_linear_add_slab_c24_launch},
+        {"slab_c32", &detail::q4_linear_add_slab_c32_launch},
         {"ksplit_c4", &detail::q4_linear_add_ksplit4_launch},
         {"ksplit_c8", &detail::q4_linear_add_ksplit8_launch},
-        {"ksplit_c16", &detail::q4_linear_add_ksplit16_launch},
-        {"ksplit_c24", &detail::q4_linear_add_ksplit24_launch},
-        {"ksplit_c32", &detail::q4_linear_add_ksplit32_launch},
         {"mma_r32_c32", &detail::q4_linear_add_mma_r32_c32_launch},
         {"mma_r32_c64", &detail::q4_linear_add_mma_r32_c64_launch},
         {"mma_r64_c48", &detail::q4_linear_add_mma_r64_c48_launch},
@@ -152,7 +149,7 @@ void sweep_q4(std::int32_t kHidden, const ninfer::bench::SweepOptions& base) {
     };
     // The K-split capacities are masked to their compile-time extent, and the GEMV is a
     // one-column kernel; both silently do less work rather than failing past their domain.
-    const std::int32_t caps[] = {1, 8, 16, 32, 4, 8, 16, 24, 32, 0, 0, 0, 0, 0, 0, 0, 0};
+    const std::int32_t caps[] = {1, 16, 24, 32, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0};
 
     std::vector<ninfer::bench::SweepEntry> schedules;
     for (std::size_t i = 0; i < named.size(); ++i) {

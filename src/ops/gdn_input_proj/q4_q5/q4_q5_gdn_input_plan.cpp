@@ -3,6 +3,7 @@
 
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_routes.h"
+#include "ops/common/token_slices.h"
 
 #include <stdexcept>
 
@@ -32,6 +33,8 @@ const char* q4_q5_gdn_input_schedule_name(Q4Q5GdnInputScheduleId schedule) noexc
         return "gdn_input_proj.q4_q5.grouped_mixed.mma.r64.c128";
     case Q4Q5GdnInputScheduleId::SmallTMma:
         return "gdn_input_proj.q4_q5.small_t.mma";
+    case Q4Q5GdnInputScheduleId::SmallTMmaPasses:
+        return "gdn_input_proj.q4_q5.small_t.mma.passes";
     case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C32S2:
         return "gdn_input_proj.q4_q5.grouped_mixed.mma.r32.c32.s2";
     case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C64S4:
@@ -96,6 +99,18 @@ void q4_q5_gdn_input_execute_schedule(Q4Q5GdnInputScheduleId schedule, const Ten
         Tensor qk    = qkv.slice(0, 0, problem.qk_rows);
         Tensor value = qkv.slice(0, problem.qk_rows, problem.z_rows);
         q4_q5_gdn_input_small_t_launch(x, qk_weight, value_z_weight, qk, value, z, stream);
+        return;
+    }
+    case Q4Q5GdnInputScheduleId::SmallTMmaPasses: {
+        Tensor qk    = qkv.slice(0, 0, problem.qk_rows);
+        Tensor value = qkv.slice(0, problem.qk_rows, problem.z_rows);
+        for_each_small_t_pass(problem.cols, [&](std::int32_t offset, std::int32_t count) {
+            Tensor qk_pass    = qk.slice(1, offset, count);
+            Tensor value_pass = value.slice(1, offset, count);
+            Tensor z_pass     = z.slice(1, offset, count);
+            q4_q5_gdn_input_small_t_launch(x.slice(1, offset, count), qk_weight, value_z_weight,
+                                           qk_pass, value_pass, z_pass, stream);
+        });
         return;
     }
     }

@@ -17,7 +17,7 @@ Tokens per second while the answer is being written. A token is about three quar
 
 | Model | RTX 3090<br>chat | RTX 3090<br>code | Tesla V100<br>chat | Tesla V100<br>code |
 |---|---:|---:|---:|---:|
-| [**Qwen3.8-27B**](#qwen38-27b) (recommended) | **136** | **194** | 103 | 147 |
+| [**Qwen3.8-27B**](#qwen38-27b) (recommended) | **145** | **192** | 103 | 147 |
 | [**Qwen4-35B-A3B**](#qwen4-35b-a3b) | **269** | **246** | 156 | 163 |
 | [Qwen3.6-35B-A3B](#qwen36-35b-a3b) | 271-286 | — | 192 | 253 |
 | [Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) | 162 | 253 | — | — |
@@ -50,7 +50,7 @@ Total tokens per second across all requests, for several people or several agent
 
 | Model | RTX 3090 | Tesla V100 |
 |---|---:|---:|
-| **Qwen3.8-27B** | 320 with 4 · **477** with 8 | 122 with 2 |
+| **Qwen3.8-27B** | 355 with 4 · **494** with 8 · 226 with 4 holding 80K each | 122 with 2 |
 | Qwen3.6-35B-A3B | 411 with 4 · **453** with 6 | **435** with 8 |
 | Muse Glimmer 1.5 30B | 446 with 4 · **486** with 8 | — |
 | Inkling-2-Mini 26B | 228 with 4 · **282** with 8 | 210 with 8 · **248** with 16 |
@@ -98,19 +98,19 @@ Commands, ranges and every earlier result are behind the links.
 
 | Tokens per second | RTX 3090 | Tesla V100 |
 |---|---:|---:|
-| Writing code | **194.6** | 147.0 |
-| Chat | 136.1 | 103.5 |
+| Writing code | **192.1** | 147.0 |
+| Chat | 145.5 | 103.5 |
 | Returning a file with edits | **384.4** | — |
 | Structured JSON | — | 190.0 |
 | No drafting | 47.7 | 45.0 |
-| Deep in a long context | 103.4 at 120K | 69.5 at 43K · 56.7 at 172K |
-| 4 requests, short prompts, reading included | 248.9 | — |
+| Deep in a long context | 107.2 at 102K | 69.5 at 43K · 56.7 at 172K |
+| 4 short questions at once, reading included | 370 | — |
+| 4 conversations of 80K tokens each, reading included | 226 | — |
 
-- **3090:** 315 W, Windows, launcher defaults (DFlash2 with draft trees and n-gram copies). The 477 tok/s with 8 requests used MTP at
-  350 W; at 315 W it is 421. From three requests up, the launcher switches to MTP by itself.
-  Conditions: [chat and long context](performance/measurement-log.md#qwen38-27b-draft-trees-for-dflash2-rtx-3090-2026-12-30) ·
-  [the rest](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26) ·
-  [several requests](performance/measurement-log.md#qwen38-27b-mtp-by-default-from-three-lanes-2026-12-24)
+- **3090:** 315 W, Windows, launcher defaults (DFlash2 with draft trees and n-gram copies). From three requests up, the
+  launcher switches to MTP by itself.
+  Conditions: [chat, code, long context and several requests](performance/measurement-log.md#qwen38-27b-four-long-conversations-rtx-3090-2027-01-01) ·
+  [file edits and no drafting](performance/measurement-log.md#qwen38-27b-against-other-published-rtx-3090-figures-2026-11-26)
 - **V100:** 200 W, DFlash2. For stories and non-English text use MTP there: 71-78 tok/s against 41-69.
   [Conditions](tesla-v100.md#qwen38-27b)
 - **Higher-accuracy build** (NVIDIA NVFP4 QAD), V100 only so far: 99 tok/s on code and 64 on stories, reading 1,145
@@ -217,20 +217,22 @@ Each line was checked against what other projects had published by that date.
 | 2026-11-26 | RTX 3090 | Qwen3.8-27B against HyperQwen: 133.2 to 131.2 on chat, 421 to 407 with eight requests |
 | 2026-12-06 | Tesla V100 | Qwen4-35B-A3B: **1.19x** the fastest single-card figure we could find (llama.cpp's 103.8) |
 | 2026-12-07 | RTX 3090 | Qwen4-35B-A3B: **1.57-1.68x** the llama.cpp MTP figures we could find |
+| 2027-01-01 | RTX 3090 | Qwen3.8-27B against open-jet on the same card: **1.28x** for four users on follow-up turns at 25K tokens each, 1.08-1.09x for one user on short prompts |
 
 ### Qwen3.8-27B on one RTX 3090
 
 | Engine | One request, drafting | No drafting | Several requests | Long context | Power |
 |---|---:|---:|---:|---:|---:|
-| **NInfer** | 136 chat · 194 code | 47.7 | 320 with 4 · 421 with 8 | 103 at 120K | 315 W |
+| **NInfer** | 145 chat · 192 code | 47.7 | 355 with 4 · 494 with 8 | 107 at 102K | 315 W |
 | [llama.cpp](https://github.com/L-Forster/open-jet/blob/master/megakernel/docs/BENCHMARKS.md), tuned by open-jet | 88 short prompts | 43.8 | 137 with 4 | 55 at 102K | 480 W |
 | [llama.cpp](https://hackmd.io/@thc1006/qwen3-8-27b-speculative-decoding-rtx-3090), tuned by thc1006 | 66 | 41.6 | — | — | 420 W |
-| [open-jet](https://github.com/L-Forster/open-jet/tree/master/megakernel) 0.5.6, **same box, 2026-12-31** | 155 short prompts (ours: 166) | — | 352 with 4 (ours: 336) | 98 at 102K (ours: 98) | 315 W |
+| [open-jet](https://github.com/L-Forster/open-jet/tree/master/megakernel) 0.5.6, **same box, 2027-01-01** | 156 short prompts (ours: 170) | — | 365 with 4 (ours: 370) | 101 at 102K (ours: 107) | 315 W |
 | [HyperQwen](https://github.com/syv-ai/HyperQwen/blob/main/docs/benchmarks.md) (vLLM) | 131 chat, the same prompts as ours | — | 286 with 4 · 407 with 8 | — | 250 W |
 
-**1.5-2.0x llama.cpp** on chat, on different prompts, and level with HyperQwen for one to eight requests. Against open-jet
-on the same card and prompts it's close: writing speed is within 8% either way, and we read prompts 1.4-1.6x as fast
-([full comparison](performance/measurement-log.md#qwen38-27b-against-open-jet-on-the-same-rtx-3090-2026-12-31)).
+**1.6-2.2x llama.cpp** on chat, on different prompts, and 1.1-1.2x HyperQwen for one to eight requests. Against open-jet
+on the same card and prompts we write 8-9% faster on short prompts and 28% faster for four users on follow-up turns, and
+read prompts 1.6x as fast. Around 11K tokens of context open-jet writes 5% faster
+([full comparison](performance/measurement-log.md#qwen38-27b-four-long-conversations-rtx-3090-2027-01-01)).
 
 ### Qwen4-35B-A3B on one RTX 3090
 

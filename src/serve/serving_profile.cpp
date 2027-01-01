@@ -156,9 +156,13 @@ void qwen3_5(Settings& s, const ArtifactFacts& a, const ServingHost& host,
     if (shared_pool) {
         s.set("kv-capacity", "auto");
         s.set("device-state-slots", 0U);
-        // The other streams keep moving while one request's long prompt is read. The server refuses
-        // slices beside batched prompt steps.
-        if (!given.has("prefill-batch-tokens")) { s.set("prefill-layer-slices", 8U); }
+        // The other streams keep moving while one request's long prompt is read, and short prompts
+        // (a follow-up turn is a few dozen new tokens) are read in one pass, together when several
+        // wait. Pacing has its own way to keep the streams moving, and refuses batched steps.
+        s.set("prefill-layer-slices", 8U);
+        if (!given.has("prefill-stall-budget-ms") && !given.has("prefill-decode-share")) {
+            s.set("prefill-batch-tokens", 2048U);
+        }
     }
 
     const bool int8 = host.volta && !moe; // the 27B cache validated on the V100
@@ -349,7 +353,7 @@ void nemochonk(Settings& s, const GivenOptions& given) {
 }
 
 // Every option a profile sets.
-constexpr std::array<std::string_view, 47> kSettings{"adaptive-draft-tokens",
+constexpr std::array<std::string_view, 48> kSettings{"adaptive-draft-tokens",
                                                      "cpu-verify-misses",
                                                      "cpu-verify-workers",
                                                      "default-thinking-budget",
@@ -380,6 +384,7 @@ constexpr std::array<std::string_view, 47> kSettings{"adaptive-draft-tokens",
                                                      "ngram-volume",
                                                      "partial-ram-residency",
                                                      "pending-timeout-ms",
+                                                     "prefill-batch-tokens",
                                                      "prefill-chunk",
                                                      "prefill-cpu-all-columns",
                                                      "prefill-cpu-max-columns",

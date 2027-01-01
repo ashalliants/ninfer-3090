@@ -14,14 +14,11 @@ Q4LinearAddLaunch select_q4_linear_add(std::int32_t rows, std::int32_t k, std::i
 // The individual routes, named so a route-boundary sweep can time the ones the table does not
 // currently select (bench/ops/dense_linear_add_schedule_bench.cu).
 void q4_linear_add_gemv_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_small_t_c8_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_small_t_c16_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_small_t_c32_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void q4_linear_add_slab_c16_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void q4_linear_add_slab_c24_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+void q4_linear_add_slab_c32_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void q4_linear_add_ksplit4_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void q4_linear_add_ksplit8_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_ksplit16_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_ksplit24_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
-void q4_linear_add_ksplit32_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void q4_linear_add_mma_r32_c32_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void q4_linear_add_mma_r32_c64_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void q4_linear_add_mma_r64_c48_launch(const Tensor&, const Weight&, Tensor&, cudaStream_t);

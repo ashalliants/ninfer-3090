@@ -41,20 +41,33 @@ struct Q5SmallTSchedule : SmallTLayout<KWarps, TilesPerWarp> {
     static constexpr Cache kWeightCache = Cache::cg;
 };
 
-// Shared memory of q5_small_t_mma_kernel: a ring of Stages slabs, reused for the final K
-// reduction. Rings deeper than two lose more occupancy than they hide latency (measured to four
-// stages, past the 48 KB static limit), so it stays static.
-template <int KWarps, int XCols, int Stages, int TilesPerWarp = 1>
+// Shared memory of q5_small_t_mma_kernel: a ring of Stages slabs (codes and activations) and a ring
+// of side planes (high bits and scales), which one fetch fills for SideSlabs consecutive slabs. A
+// slab's share of the side planes is only 8 + 2 bytes per row and K warp, so fetching it slab by
+// slab costs far more memory transactions than its bytes: with four K warps the kernel took the
+// same ~100 us at K = 17408 from T = 5 to T = 16 until four slabs shared a fetch. The memory is
+// reused for the final K reduction. Rings deeper than two lose more occupancy than they hide
+// latency (measured to four stages, past the 48 KB static limit), so it stays static.
+template <int KWarps, int XCols, int Stages, int TilesPerWarp = 1, int SideSlabs = 1>
 struct Q5SmallTStorage {
     using Schedule = Q5SmallTSchedule<KWarps, TilesPerWarp>;
+    // Slabs s .. s + Stages - 1 are live together and may straddle this many side fetches.
+    static constexpr int kSideStages = (Stages - 1 + SideSlabs - 1) / SideSlabs + 1;
     struct Stage {
         std::uint8_t codes[Schedule::kRowsPerCta][Schedule::kCodeRowBytes + Schedule::kCodeRowPad];
-        std::uint8_t high[Schedule::kRowsPerCta][Schedule::kHighRowBytes + Schedule::kHighRowPad];
         __nv_bfloat16 activations[KWarps][XCols][64 + Schedule::kXColPad];
-        std::uint16_t scales[Schedule::kRowsPerCta][KWarps];
+    };
+
+    struct Side {
+        std::uint8_t high[Schedule::kRowsPerCta]
+                         [Schedule::kHighRowBytes * SideSlabs + Schedule::kHighRowPad];
+        std::uint16_t scales[Schedule::kRowsPerCta][KWarps * SideSlabs];
     };
     union Shared {
-        Stage stages[Stages];
+        struct {
+            Stage stages[Stages];
+            Side sides[kSideStages];
+        };
         float partial[Schedule::kWarps * TilesPerWarp * (XCols < 8 ? 1 : XCols / 8) * 32 * 4];
     };
     static constexpr int kBytes = sizeof(Shared);
@@ -93,6 +106,7 @@ __device__ __forceinline__ void q5_small_t_decode_eight(unsigned word, unsigned 
 // columns staged (4, 8, 16 or 32), covered by max(1, XCols / 8) eight-column MMA tiles; the B
 // fragments of columns at or past `columns` are zero. Stages: depth of the cp.async ring (1..3).
 // KWarps: the warp layout, SmallTLayout<KWarps>; the grid is Rows / (128 / KWarps).
+// SideSlabs: slabs per fetch of the high bits and scales; it must divide the slab count.
 // Epilogue::store(row, col0, v) receives, for the lane's rows row and row + 8, v.x = (row, col0),
 // v.y = (row, col0 + 1), v.z = (row + 8, col0), v.w = (row + 8, col0 + 1); columns at or past
 // `columns` must be ignored by the epilogue.
@@ -105,13 +119,14 @@ __device__ __forceinline__ void q5_small_t_decode_eight(unsigned word, unsigned 
 // sixteen contiguous activations of one column -- two 128-bit loads, no ldmatrix -- where the
 // natural slot order needs a byte load, a decode and an ldmatrix per fragment.
 template <int Rows, int K, int XCols, int Stages, class Epilogue, int KWarps = 8,
-          int TilesPerWarp = 1>
-__launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages == 2 ? 4 : 6)))
-    __global__ void q5_small_t_mma_kernel(const __nv_bfloat16* __restrict__ x,
-                                          const std::uint8_t* __restrict__ codes,
-                                          const std::uint8_t* __restrict__ high_bits,
-                                          const std::uint8_t* __restrict__ scales,
-                                          Epilogue epilogue, int columns) {
+          int TilesPerWarp = 1, int SideSlabs = 1>
+__launch_bounds__(256,
+                  (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages == 2 ? 4 : 6))) __global__
+    void q5_small_t_mma_kernel(const __nv_bfloat16* __restrict__ x,
+                               const std::uint8_t* __restrict__ codes,
+                               const std::uint8_t* __restrict__ high_bits,
+                               const std::uint8_t* __restrict__ scales, Epilogue epilogue,
+                               int columns) {
     using Schedule              = Q5SmallTSchedule<KWarps, TilesPerWarp>;
     constexpr int kTpw          = TilesPerWarp;
     constexpr int kTileK        = 64;
@@ -126,8 +141,10 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
     static_assert(K % kGroupK == 0, "K must be a whole number of slabs");
     static_assert(Rows % kRowsPerCta == 0);
 
-    using Storage = Q5SmallTStorage<KWarps, XCols, Stages, TilesPerWarp>;
+    using Storage = Q5SmallTStorage<KWarps, XCols, Stages, TilesPerWarp, SideSlabs>;
     using Stage   = typename Storage::Stage;
+    using Side    = typename Storage::Side;
+    static_assert(kSlabs % SideSlabs == 0);
     __shared__ __align__(16) typename Storage::Shared shared;
 
     const int tid      = static_cast<int>(threadIdx.x);
@@ -150,26 +167,35 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
         }
     };
 
-    // Per row: the code chunks, then the high-bit chunks, then one scale copy.
-    const auto stage_weight = [&](int slab_k0, Stage& stage) {
-        constexpr int kCodeChunks  = Schedule::kCodeRowBytes / 16;
-        constexpr int kHighChunks  = (Schedule::kHighRowBytes + 15) / 16;
-        constexpr int kItemsPerRow = kCodeChunks + kHighChunks + 1;
-        static_assert(Schedule::kHighRowBytes % 16 == 0);
+    const auto stage_codes = [&](int slab_k0, Stage& stage) {
+        constexpr int kChunks = Schedule::kCodeRowBytes / 16;
+        for (int item = tid; item < kRowsPerCta * kChunks; item += Schedule::kThreads) {
+            const int row        = item / kChunks;
+            const int j          = item - row * kChunks;
+            const std::int64_t r = cta_row0 + row;
+            cp_async<16, Schedule::kWeightCache>(&stage.codes[row][j * 16],
+                                                 codes + r * (K / 2) + slab_k0 / 2 + j * 16);
+        }
+    };
+
+    // Per row: the high-bit chunks, then the scales.
+    const auto stage_side = [&](int slab_k0, Side& side) {
+        constexpr int kHighChunks  = Schedule::kHighRowBytes * SideSlabs / 16;
+        constexpr int kScaleBytes  = 2 * kKWarps * SideSlabs;
+        constexpr int kScaleCopy   = kScaleBytes < 16 ? kScaleBytes : 16;
+        constexpr int kItemsPerRow = kHighChunks + kScaleBytes / kScaleCopy;
+        static_assert(Schedule::kHighRowBytes * SideSlabs % 16 == 0);
         for (int item = tid; item < kRowsPerCta * kItemsPerRow; item += Schedule::kThreads) {
             const int row        = item / kItemsPerRow;
             const int j          = item - row * kItemsPerRow;
             const std::int64_t r = cta_row0 + row;
-            if (j < kCodeChunks) {
-                cp_async<16, Schedule::kWeightCache>(&stage.codes[row][j * 16],
-                                        codes + r * (K / 2) + slab_k0 / 2 + j * 16);
-            } else if (j < kCodeChunks + kHighChunks) {
-                const int chunk = j - kCodeChunks;
-                cp_async<16, Schedule::kWeightCache>(&stage.high[row][chunk * 16],
-                                        high_bits + r * (K / 8) + slab_k0 / 8 + chunk * 16);
+            if (j < kHighChunks) {
+                cp_async<16, Schedule::kWeightCache>(
+                    &side.high[row][j * 16], high_bits + r * (K / 8) + slab_k0 / 8 + j * 16);
             } else {
-                cp_async<2 * kKWarps>(&stage.scales[row][0],
-                                      scales + (r * kGroupsPerRow + slab_k0 / 64) * 2);
+                const int c = (j - kHighChunks) * kScaleCopy;
+                cp_async<kScaleCopy>(reinterpret_cast<std::uint8_t*>(&side.scales[row][0]) + c,
+                                     scales + (r * kGroupsPerRow + slab_k0 / 64) * 2 + c);
             }
         }
     };
@@ -177,7 +203,10 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
     const auto issue_slab = [&](int slab) {
         if (slab < kSlabs) {
             Stage& stage = shared.stages[slab % Stages];
-            stage_weight(slab * kGroupK, stage);
+            stage_codes(slab * kGroupK, stage);
+            if (slab % SideSlabs == 0) {
+                stage_side(slab * kGroupK, shared.sides[slab / SideSlabs % Storage::kSideStages]);
+            }
             stage_x(slab * kGroupK, stage);
         }
         cp_commit(); // empty commits keep cp_wait<Stages - 1> exact through the tail
@@ -196,7 +225,10 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
         cp_wait<Stages - 1>();
         __syncthreads();
 
-        const Stage& stage = shared.stages[slab % Stages];
+        const Stage& stage   = shared.stages[slab % Stages];
+        const Side& side     = shared.sides[slab / SideSlabs % Storage::kSideStages];
+        const int side_high  = slab % SideSlabs * Schedule::kHighRowBytes + high_byte;
+        const int side_scale = slab % SideSlabs * kKWarps + k_split;
         uint2 top[kTpw], bot[kTpw];
         unsigned top_high[kTpw], bot_high[kTpw];
 #pragma unroll
@@ -204,9 +236,9 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
             const int tile_row = (first_tile + t) * 16 + gid;
             top[t]             = load_vec<uint2>(&stage.codes[tile_row][code_byte]);
             bot[t]             = load_vec<uint2>(&stage.codes[tile_row + 8][code_byte]);
-            top_high[t] = *reinterpret_cast<const std::uint16_t*>(&stage.high[tile_row][high_byte]);
+            top_high[t] = *reinterpret_cast<const std::uint16_t*>(&side.high[tile_row][side_high]);
             bot_high[t] =
-                *reinterpret_cast<const std::uint16_t*>(&stage.high[tile_row + 8][high_byte]);
+                *reinterpret_cast<const std::uint16_t*>(&side.high[tile_row + 8][side_high]);
         }
 
         float group_acc[kTpw][kNt][4] = {};
@@ -242,9 +274,10 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
 #pragma unroll
         for (int t = 0; t < kTpw; ++t) {
             const int tile_row    = (first_tile + t) * 16 + gid;
-            const float top_scale = __half2float(__ushort_as_half(stage.scales[tile_row][k_split]));
+            const float top_scale =
+                __half2float(__ushort_as_half(side.scales[tile_row][side_scale]));
             const float bot_scale =
-                __half2float(__ushort_as_half(stage.scales[tile_row + 8][k_split]));
+                __half2float(__ushort_as_half(side.scales[tile_row + 8][side_scale]));
 #pragma unroll
             for (int nt = 0; nt < kNt; ++nt) {
                 acc[t][nt][0] = fmaf(group_acc[t][nt][0], top_scale, acc[t][nt][0]);
@@ -314,14 +347,14 @@ __launch_bounds__(256, (KWarps < 8 || XCols >= 32 ? 2 : (XCols >= 16 || Stages =
 
 // Launches q5_small_t_mma_kernel over Rows / SmallTLayout::kRowsPerCta CTAs.
 template <int Rows, int K, int XCols, int Stages, class Epilogue, int KWarps = 8,
-          int TilesPerWarp = 1>
+          int TilesPerWarp = 1, int SideSlabs = 1>
 void q5_small_t_mma_launch(cudaStream_t stream, const __nv_bfloat16* x, const std::uint8_t* codes,
                            const std::uint8_t* high_bits, const std::uint8_t* scales,
                            Epilogue epilogue, int columns) {
     using Schedule        = Q5SmallTSchedule<KWarps, TilesPerWarp>;
-    constexpr int kBytes  = Q5SmallTStorage<KWarps, XCols, Stages, TilesPerWarp>::kBytes;
+    constexpr int kBytes  = Q5SmallTStorage<KWarps, XCols, Stages, TilesPerWarp, SideSlabs>::kBytes;
     constexpr auto kernel =
-        q5_small_t_mma_kernel<Rows, K, XCols, Stages, Epilogue, KWarps, TilesPerWarp>;
+        q5_small_t_mma_kernel<Rows, K, XCols, Stages, Epilogue, KWarps, TilesPerWarp, SideSlabs>;
     static_assert(kBytes <= 48 * 1024, "small-T MMA stages must fit static shared memory");
     kernel<<<Rows / Schedule::kRowsPerCta, Schedule::kThreads, 0, stream>>>(
         x, codes, high_bits, scales, epilogue, columns);

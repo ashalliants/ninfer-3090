@@ -167,6 +167,26 @@ __device__ __forceinline__ int causal_small_t_active_splits(int window, int laun
     return splits < launch_capacity ? splits : launch_capacity;
 }
 
+// Resident CTAs (four warps each) of the rk4v4 long-window kernel, by its 16-row query tiles: one,
+// two or three. Each tile adds 32 accumulators a lane, and one more CTA than this spilled: it cost
+// 9-22% at four rows of T=3..5, and 2-39% at T=6..8 with one to four rows (one exception: T=8,
+// two rows of 82K, 3% the other way).
+__host__ __device__ constexpr int causal_rk4_ctas_per_sm(int tokens) {
+    return tokens <= 2 ? 4 : tokens <= 5 ? 3 : 2;
+}
+
+// Splits of the rk4v4 long-window kernel (small_t_rk4.cuh). The launch capacity fills the device's
+// waves, and a long window uses all of it. A shorter one uses fewer: each split pays for its own
+// query rotation and a partial to merge. Measured on the 3090 (one row, T=4 and 8): 128 keys a
+// split is best up to about 4K keys, some 32 splits from there to 16K, and 512 keys a split beyond.
+__host__ __device__ constexpr int causal_small_t_rk4_active_splits(int window,
+                                                                   int launch_capacity) {
+    const int shortest = div_up(window, 128);
+    const int longest  = div_up(window, 512);
+    const int wanted   = longest > 32 ? longest : (shortest < 32 ? shortest : 32);
+    return wanted < launch_capacity ? wanted : launch_capacity;
+}
+
 // Quantized storages take the plain default tier. This used to ask for SmallTMaximumSplits at
 // tokens==1 and window>8198 while the host granted that capacity to fp8 only, so nvfp4 and k8v4
 // silently ran fewer splits than this function returned and the two sides disagreed about intent.
@@ -258,7 +278,7 @@ __launch_bounds__(256) __global__ void causal_attention_small_t_reduce_output_ke
     const float* partial_acc, const float* partial_m, const float* partial_l,
     const std::int32_t* positions, const std::int32_t* valid_columns, std::int32_t tokens,
     std::int32_t full_width, std::int32_t column_begin, std::int32_t batch_size,
-    std::int32_t split_count, __nv_bfloat16* out) {
+    std::int32_t split_count, bool rk4_splits, __nv_bfloat16* out) {
     static_assert(DChunk > 0 && DChunk <= kCausalHeadDim);
 
     const int q_head      = static_cast<int>(blockIdx.x);
@@ -305,7 +325,8 @@ __launch_bounds__(256) __global__ void causal_attention_small_t_reduce_output_ke
 
     const int window = last_pos + 1;
     const int active_split_count =
-        causal_small_t_active_splits<Geometry, Int8>(window, split_count, tokens);
+        rk4_splits ? causal_small_t_rk4_active_splits(window, split_count)
+                   : causal_small_t_active_splits<Geometry, Int8>(window, split_count, tokens);
 
     __shared__ float weights[256], warp_sums[8], scalars[2];
     const float head_l =

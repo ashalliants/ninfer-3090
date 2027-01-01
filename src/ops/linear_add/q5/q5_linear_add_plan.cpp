@@ -2,6 +2,7 @@
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 
 #include "ops/linear_add/q5/q5_linear_add_kernels.h"
+#include "ops/common/token_slices.h"
 #include "ninfer/card_profile.h"
 
 #include <array>
@@ -170,8 +171,14 @@ constexpr bool catalog_is_closed(const std::array<RouteSpec, N>& routes) noexcep
 // MiniCPM5's k=8192 down projection: bands borrowed from the k=6144 table; unmeasured for this
 // shape, revisit with q5_linear_add_schedule_bench.
 constexpr std::array<RouteSpec, 6> kK8192Routes{{
-    {{1, 2}, Q5LinearAddScheduleId::Split2ExactResidual},
-    {{3, 32}, Q5LinearAddScheduleId::SmallTMmaResidual},
+    // On sm_70 the two narrow kernels stream any shape. Elsewhere they are built for the 5120-row
+    // shapes only, so narrow steps take the wide tile (correct, not timed).
+    {{1, 2},
+     kVoltaBuild ? Q5LinearAddScheduleId::Split2ExactResidual
+                 : Q5LinearAddScheduleId::MmaResidualR64C32S3},
+    {{3, 32},
+     kVoltaBuild ? Q5LinearAddScheduleId::SmallTMmaResidual
+                 : Q5LinearAddScheduleId::MmaResidualR64C32S3},
     {{33, 103}, Q5LinearAddScheduleId::MmaResidualR64C32S3},
     {{104, 127}, Q5LinearAddScheduleId::MmaResidualR64C64},
     {{128, 512}, Q5LinearAddScheduleId::MmaResidualR64C128},
@@ -181,6 +188,23 @@ constexpr std::array<RouteSpec, 6> kK8192Routes{{
 static_assert(catalog_is_closed(kK6144Routes) && catalog_is_closed(kK17408Routes) &&
                   catalog_is_closed(kK8192Routes),
               "Q5 LinearAdd routes must be exact, contiguous, and closed");
+
+// Past one small-T tile, two to four small-T passes beat one pass of the wide tiles, although each
+// streams the weights again. q5_linear_add_schedule_bench, RTX 3090, 2027-01-01, cold, median of 15
+// (us):
+//
+//   T                     33     48     64     65     96     97    127    128
+//   k=6144   passes       83     88    108    138    159    191    212    214
+//            best wide   144    148    146    205    213    287    282    237
+//   k=17408  passes      202    214    267    340    404    481    537    539
+//            best wide   435    432    441    623    635    786    769    674
+//
+// The small-T tile exists only for these two shapes, so 2048x8192 keeps its table. So does sm_70,
+// which emulates mma.sync.
+constexpr bool small_t_passes_win(const Q5LinearAddProblem& problem) noexcept {
+    const bool has_tile = problem.rows == 5120 && (problem.k == 6144 || problem.k == 17408);
+    return !kVoltaBuild && has_tile && problem.cols > kSmallTMaxColumns && problem.cols <= 128;
+}
 
 bool supported_shape(const Q5LinearAddProblem& problem) noexcept {
     for (const SupportSpec& support : kSupports) {
@@ -245,6 +269,8 @@ const char* q5_linear_add_schedule_name(Q5LinearAddScheduleId schedule) noexcept
         return "linear_add.q5.mma.r64.c128.cta_collective_residual";
     case Q5LinearAddScheduleId::SmallTMmaResidual:
         return "linear_add.q5.mma.small_t.residual";
+    case Q5LinearAddScheduleId::SmallTMmaResidualPasses:
+        return "linear_add.q5.mma.small_t.residual.passes";
     case Q5LinearAddScheduleId::MmaResidualR64C128Tail:
         return "linear_add.q5.mma.r64.c128.cta_collective_residual.narrow_tail";
     case Q5LinearAddScheduleId::SlicedR16T8W4S2:
@@ -280,6 +306,7 @@ Q5LinearAddPlan q5_linear_add_resolve_plan(const Q5LinearAddProblem& problem) {
         throw std::invalid_argument("q5 linear_add: exact problem or column count is not admitted");
     }
 
+    if (small_t_passes_win(problem)) { return {Q5LinearAddScheduleId::SmallTMmaResidualPasses, 0}; }
     const auto resolve_from = [&](const auto& routes) -> Q5LinearAddPlan {
         for (const RouteSpec& route : routes) {
             if (route.cols.contains(problem.cols)) { return {route.schedule, 0}; }
@@ -345,6 +372,12 @@ void q5_linear_add_execute_plan(const Q5LinearAddPlan& plan, const Tensor& x, co
         return;
     case Q5LinearAddScheduleId::SmallTMmaResidual:
         q5_linear_add_small_t_mma_launch(x, w, residual_out, stream);
+        return;
+    case Q5LinearAddScheduleId::SmallTMmaResidualPasses:
+        for_each_small_t_pass(problem.cols, [&](std::int32_t offset, std::int32_t count) {
+            Tensor out_pass = residual_out.slice(1, offset, count);
+            q5_linear_add_small_t_mma_launch(x.slice(1, offset, count), w, out_pass, stream);
+        });
         return;
     case Q5LinearAddScheduleId::MmaResidualR64C128Tail:
         launch_wide_with_narrow_tail(x, w, residual_out, ws, stream);

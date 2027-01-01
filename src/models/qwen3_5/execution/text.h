@@ -13,6 +13,7 @@
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen3_5/state/decoder_state.h"
+#include "models/qwen3_5/state/state_image.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
@@ -182,11 +183,15 @@ public:
     // decompose the chunk without a checkpoint -- the rewrite execution frontiers the separate
     // calls would have ended at. Every stateful step is the one the split calls would run; the
     // projections run once over the whole chunk. -1 (the default, reset after each chunk) is off.
-    // The span must outlive the next prefill_chunk call.
-    void set_prefill_state_split(std::int64_t position, std::int32_t slot,
-                                 std::span<const std::uint32_t> boundaries = {}) noexcept {
+    // With `host` set no slot is written: each GDN layer runs to `position` in the destination
+    // slot, copies that state into the Host image on the chunk's stream, and goes on. The image is
+    // complete once the chunk has synchronized; the rewrite checkpoint hidden output may then name
+    // Host memory too. The span must outlive the next prefill_chunk call.
+    void set_prefill_state_split(std::int64_t position, std::int32_t slot, HostStateImageView host,
+                                 std::span<const std::uint32_t> boundaries) noexcept {
         prefill_state_split_frontier_   = position;
         prefill_state_split_slot_       = slot;
+        prefill_state_split_host_       = host;
         prefill_state_split_boundaries_ = boundaries;
     }
 
@@ -507,6 +512,7 @@ private:
     std::int64_t prefill_split_frontier_      = -1;
     std::int64_t prefill_state_split_frontier_ = -1;
     std::int32_t prefill_state_split_slot_     = 0;
+    HostStateImageView prefill_state_split_host_{};
     std::span<const std::uint32_t> prefill_state_split_boundaries_{};
     // The current prefill chunk's checkpoint column, -1 when none (set_prefill_state_split), and
     // every column the GDN layers decompose it at (the checkpoint's and the boundaries', ascending;

@@ -989,9 +989,15 @@ public:
     [[nodiscard]] bool reserve_capture_destination(std::uint32_t lane, std::uint32_t frontier);
     // Whether the prompt's last prefill call runs through the pending capture's frontier and writes
     // its image on the way (TextContext::set_prefill_state_split) rather than ending there; true
-    // with a Device destination reserved. See capture.cpp.
+    // with a destination reserved, on the Device or in Host memory. See capture.cpp.
     [[nodiscard]] bool merge_capture_split(const SequenceState& sequence, RequestControl& request,
                                            std::uint32_t frontier, std::uint32_t prompt_tokens);
+    // Points a prefill call at the destination merge_capture_split reserved; `hidden` must outlive
+    // it.
+    void bind_merged_capture(const RequestControl& request, std::uint32_t frontier,
+                             execution::PrefillContext& context, Tensor& hidden);
+    void bridge_mtp_suffix(SequenceState& sequence, RequestControl::Prefill& staged,
+                           execution::PrefillContext& context);
     void prepare_capture_boundary(std::uint32_t lane);
     [[nodiscard]] ResumeState complete_pause(ContextTransaction&);
     void install_resume_sampling(SequenceState&, RequestControl&);

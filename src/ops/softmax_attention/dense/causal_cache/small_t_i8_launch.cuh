@@ -10,6 +10,9 @@
 #include "ops/softmax_attention/dense/causal_cache/small_t.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_i8.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_i8_slices.h"
+#if !defined(NINFER_SM70)
+#    include "ops/softmax_attention/dense/causal_cache/small_t_rk4.cuh"
+#endif
 #if defined(NINFER_SM70)
 #include "ops/softmax_attention/dense/causal_cache/small_t_i8_hmma.cuh"
 #endif
@@ -82,6 +85,35 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
             launch_hmma_partial_i8<Geometry, TokenTile, MultiBatch, Masked>(
                 q, input, pos, scale, cache, invocation, logical_capacity, splits, partial_acc,
                 partial_m, partial_l, stream);
+            return;
+        }
+    }
+#endif
+#if !defined(NINFER_SM70)
+    if constexpr (Geometry::QHeads == 24) {
+        if (causal_rk4_long_window(Geometry::QHeads, cache.storage,
+                                   static_cast<std::uint32_t>(implementation_window))) {
+            causal_attention_small_t_rk4_kernel<Geometry, TokenTile,
+                                                causal_rk4_ctas_per_sm(TokenTile), MultiBatch,
+                                                Masked, CacheInput>
+                <<<dim3(Geometry::KVHeads, splits, invocation.batch_size), 128, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data), input,
+                    static_cast<const std::int32_t*>(pos.data),
+                    static_cast<std::int8_t*>(cache_k.data),
+                    static_cast<std::int8_t*>(cache_v.data),
+                    static_cast<__half*>(cache_k_scale.data),
+                    static_cast<__half*>(cache_v_scale.data),
+                    static_cast<const std::int32_t*>(cache.block_tables.data),
+                    invocation.valid_columns == nullptr
+                        ? nullptr
+                        : static_cast<const std::int32_t*>(invocation.valid_columns->data),
+                    invocation.table_rows == nullptr
+                        ? nullptr
+                        : static_cast<const std::int32_t*>(invocation.table_rows->data),
+                    cache.block_tables.ne[0], invocation.full_width, invocation.column_begin,
+                    logical_capacity, scale, static_cast<float*>(partial_acc.data),
+                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data));
+            CUDA_CHECK(cudaGetLastError());
             return;
         }
     }

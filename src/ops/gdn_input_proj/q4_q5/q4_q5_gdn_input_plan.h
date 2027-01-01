@@ -19,6 +19,7 @@ enum class Q4Q5GdnInputScheduleId {
     GroupedMixedMmaR64C64,
     GroupedMixedMmaR64C128,
     SmallTMma,
+    SmallTMmaPasses, // SmallTMma over consecutive 32-column pieces
     // Upstream's column-band tiles. Not routed (q4_q5_gdn_input_routes.h); reachable through
     // q4_q5_gdn_input_execute_schedule for the schedule bench.
     GroupedMixedMmaR32C32S2,

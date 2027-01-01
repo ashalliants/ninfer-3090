@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" role="img" aria-label="Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 136 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 601" width="960" height="601" role="img" aria-label="Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 145 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.">
   <title>How fast each model answers, on one card</title>
-  <desc>Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 136 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.</desc>
+  <desc>Tokens per second for one request on everyday prompts, RTX 3090 then Tesla V100. Qwen4-35B-A3B 269 and 156; Qwen3.6-35B-A3B 271 and 192; Ternary Bonsai 27B 238 and 112; Muse Glimmer 1.5 162, V100 not measured; Qwen3.8-27B 145 and 103; Inkling-2-Mini 104 and 129; Qwen3.8-Flash-Next 112 and 103; NemoChonk-Nano-95B 71, V100 not measured.</desc>
 
   <style>
     .surface { fill: #fcfcfb; stroke: rgba(11,11,11,0.10); }
@@ -55,8 +55,8 @@
   <path class="ours" d="M222.0,295.0 h313.4 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-313.4 z"><title>RTX 3090 (24 GB): Muse Glimmer 1.5 30B 162.5 tok/s</title></path>
   <text x="544.4" y="305.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">162.5</text>
   <text x="212.0" y="339.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-27B</text>
-  <path class="ours" d="M222.0,321.0 h261.8 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-261.8 z"><title>RTX 3090 (24 GB): Qwen3.8-27B 136.1 tok/s</title></path>
-  <text x="492.8" y="331.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">136.1</text>
+  <path class="ours" d="M222.0,321.0 h280.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-280.2 z"><title>RTX 3090 (24 GB): Qwen3.8-27B 145.5 tok/s</title></path>
+  <text x="511.2" y="331.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">145.5</text>
   <path class="alt" d="M222.0,336.0 h198.2 a4,4 0 0 1 4,4 v5.0 a4,4 0 0 1 -4,4 h-198.2 z"><title>Tesla V100 (32 GB): Qwen3.8-27B 103.5 tok/s</title></path>
   <text x="429.2" y="346.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">103.5</text>
   <text x="212.0" y="380.5" class="t2" font-size="12.5" font-weight="400" text-anchor="end">Qwen3.8-Flash-Next</text>
@@ -74,8 +74,8 @@
   <text x="365.7" y="454.5" class="t1" font-size="11.5" font-weight="600" text-anchor="start">71.0</text>
   <text x="808.0" y="491.0" class="t3" font-size="11" font-weight="400" text-anchor="end">tokens per second, higher is better</text>
   <line x1="32" y1="503.0" x2="928" y2="503.0" class="grid" stroke-width="1"/>
-  <text x="32.0" y="521.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Writing code is usually faster than this: Qwen3.8-27B reaches 194.6 on the RTX 3090 and 147.0 on the V100. Ternary Bonsai ran a</text>
+  <text x="32.0" y="521.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">Writing code is usually faster than this: Qwen3.8-27B reaches 192.1 on the RTX 3090 and 147.0 on the V100. Ternary Bonsai ran a</text>
   <text x="32.0" y="536.0" class="t2" font-size="11.5" font-weight="400" text-anchor="start">different release and test on each card (Bonsai 2 and 2.5).</text>
-  <text x="32.0" y="557.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One card, one request at a time · power limits and test prompts differ by model · 2026-10-14 to 2026-12-30 · ours: the best clean run</text>
+  <text x="32.0" y="557.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">One card, one request at a time · power limits and test prompts differ by model · 2026-10-14 to 2027-01-01 · ours: the best clean run</text>
   <text x="32.0" y="572.0" class="t3" font-size="11.5" font-weight="400" text-anchor="start">for each · all measured by us on the physical card; conditions for every bar in docs/performance.md</text>
 </svg>

@@ -9,6 +9,7 @@
 
 #include "ninfer/ops/linear_add.h"
 
+#include "ops/common/token_slices.h"
 #include "ops/linear_add/q5/q5_linear_add_kernels.h"
 #include "ops/linear_add/q5/q5_linear_add_plan.h"
 #include "quantized_weight.cuh"
@@ -51,6 +52,15 @@ void sweep_for_k(std::int32_t hidden, const ninfer::bench::SweepOptions& base) {
         // upstream; split2 took T=1 from it on sm_86 before that.)
         {"split2_exact", make(&detail::q5_linear_add_split2_exact_launch), 10},
         {"small_t_mma", make(&detail::q5_linear_add_small_t_mma_launch), 32},
+        {"small_t_passes",
+         make([](const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+             detail::for_each_small_t_pass(x.ne[1], [&](std::int32_t offset, std::int32_t count) {
+                 Tensor out_pass = out.slice(1, offset, count);
+                 detail::q5_linear_add_small_t_mma_launch(x.slice(1, offset, count), w, out_pass,
+                                                          stream);
+             });
+         }),
+         0},
         {"mma_r64_c16", make(&detail::q5_linear_add_mma_r64_c16_launch), 0},
         {"mma_r64_c24", make(&detail::q5_linear_add_mma_r64_c24_launch), 0},
         {"mma_r64_c32", make(&detail::q5_linear_add_mma_r64_c32_launch), 0},
