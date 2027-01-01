@@ -107,19 +107,26 @@ void launch_sliced(const Tensor& x, const Weight& w, Tensor& residual, cudaStrea
 }
 
 // 9..32 columns: the K-split kernel with two row tiles sharing each staged activation slab, four K
-// warps and a two-stage ring (ops/common/small_t_layout.cuh).
+// warps and a two-stage ring (ops/common/small_t_layout.cuh). At 16 columns the scales are fetched
+// for four groups at once: 72.7 against 74.8 us at K=17408 and 27.6 against 29.7 at K=6144 (cold,
+// medians of 11, the same in two runs). At 32 columns that is no faster (128.0-131.1 against
+// 128.0-129.0).
 template <int TileCols>
 void launch_slab(const Tensor& x, const Weight& w, Tensor& residual, cudaStream_t stream) {
-    constexpr int kKWarps = 4;
-    constexpr int kStages = 2;
-    const int tokens      = x.ne[1];
+    constexpr int kKWarps       = 4;
+    constexpr int kStages       = 2;
+    constexpr int kTilesPerWarp = 1;
+    constexpr int kMinBlocks    = 2;
+    constexpr int kSideGroups   = TileCols <= 16 ? 4 : 1;
+    const int tokens            = x.ne[1];
     if (tokens < 1 || tokens > TileCols) {
         throw std::invalid_argument("q4 linear_add slab: unsupported token count");
     }
     auto* output        = static_cast<__nv_bfloat16*>(residual.data);
     const auto dispatch = [&]<std::int32_t Cols>() {
         q4_ksplit_mma_launch<Q4LinearGeometry<kRows, Cols>, TileCols, TileCols,
-                             KSplitResidualEpilogue, Q4KSplitIdentityRows, true, kKWarps, kStages>(
+                             KSplitResidualEpilogue, Q4KSplitIdentityRows, true, kKWarps, kStages,
+                             kTilesPerWarp, kMinBlocks, kSideGroups>(
             kRows / SmallTLayout<kKWarps>::kRowsPerCta, stream,
             static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
             static_cast<const std::uint8_t*>(w.scales), output,
@@ -150,9 +157,11 @@ void launch_mma(const Tensor& x, const Weight& w, Tensor& residual, cudaStream_t
 void q4_linear_add_slab_c16_launch(const Tensor& x, const Weight& w, Tensor& r, cudaStream_t s) {
     launch_slab<16>(x, w, r, s);
 }
+
 void q4_linear_add_slab_c24_launch(const Tensor& x, const Weight& w, Tensor& r, cudaStream_t s) {
     launch_slab<24>(x, w, r, s);
 }
+
 void q4_linear_add_slab_c32_launch(const Tensor& x, const Weight& w, Tensor& r, cudaStream_t s) {
     launch_slab<32>(x, w, r, s);
 }

@@ -43,23 +43,34 @@ struct Q4KSplitMmaSchedule {
 };
 
 // Shared memory of q4_ksplit_mma_kernel: a ring of Stages K groups, reused for the final K
-// reduction; static, as rings deeper than two lose more occupancy than they hide. Padding: a half-warp of 64-bit code loads spans four rows, so code rows are staggered
-// by 32 B (eight banks; a row is 32 * KWarps bytes, so the stride is 32 or 96 mod 128); unpadded,
-// rows 256 B apart all share a bank. Activation columns are 64 bf16 (128 B) per K warp and 16 B of
-// padding staggers neighbours by four banks for the quarter-warp 128-bit loads.
-template <int KWarps, int TileCols, int Stages, int TilesPerWarp = 1>
+// reduction; static, as rings deeper than two lose more occupancy than they hide. Padding: a
+// half-warp of 64-bit code loads spans four rows, so code rows are staggered by 32 B (eight banks;
+// a row is 32 * KWarps bytes, so the stride is 32 or 96 mod 128); unpadded, rows 256 B apart all
+// share a bank. Activation columns are 64 bf16 (128 B) per K warp and 16 B of padding staggers
+// neighbours by four banks for the quarter-warp 128-bit loads. The scales have their own ring, one
+// fetch filling them for SideGroups consecutive K groups: a group's share is only two bytes per row
+// and K warp, a whole memory transaction for each row.
+template <int KWarps, int TileCols, int Stages, int TilesPerWarp = 1, int SideGroups = 1>
 struct Q4KSplitStorage {
     using Layout                     = SmallTLayout<KWarps, TilesPerWarp>;
     static constexpr int kCodeRowPad = 32;
     static constexpr int kXColStride = 64 + 8;
+    // Groups g .. g + Stages - 1 are live together and may straddle this many scale fetches.
+    static constexpr int kSideStages = (Stages - 1 + SideGroups - 1) / SideGroups + 1;
 
     struct Stage {
         std::uint8_t codes[Layout::kRowsPerCta][Layout::kGroupK / 2 + kCodeRowPad];
         __nv_bfloat16 activations[KWarps][TileCols][kXColStride];
-        std::uint16_t scales[Layout::kRowsPerCta][KWarps];
+    };
+
+    struct Side {
+        std::uint16_t scales[Layout::kRowsPerCta][KWarps * SideGroups];
     };
     union Shared {
-        Stage stages[Stages];
+        struct {
+            Stage stages[Stages];
+            Side sides[kSideStages];
+        };
         float partial[Layout::kWarps * TilesPerWarp * (TileCols / 8) * 32 * 4];
     };
     static constexpr int kBytes = sizeof(Shared);
@@ -68,17 +79,18 @@ struct Q4KSplitStorage {
 // KWarps / TilesPerWarp / Stages: the warp layout (ops/common/small_t_layout.cuh) and the depth
 // of the cp.async ring. RowPolicy maps one sixteen-row MMA tile to weight rows and names how many
 // output rows the tile produces; a CTA covers SmallTLayout::kRowTiles consecutive tiles, so the
-// grid is output rows / (RowPolicy::kOutputRowsPerTile * kRowTiles).
+// grid is output rows / (RowPolicy::kOutputRowsPerTile * kRowTiles). SideGroups: K groups per fetch
+// of the scales; it must divide the group count.
 template <class Geometry, int TileCols, int ActiveCols, class Epilogue = Q4KSplitStoreEpilogue,
           class RowPolicy = Q4KSplitIdentityRows, bool MaskedColumns = false, int KWarps = 8,
           int Stages = 1, int TilesPerWarp = 1,
-          int MinBlocks = (KWarps < 8 ? 2 : (TileCols <= 16 ? 6 : 4))>
+          int MinBlocks = (KWarps < 8 ? 2 : (TileCols <= 16 ? 6 : 4)), int SideGroups = 1>
 __launch_bounds__(256, MinBlocks) __global__
     void q4_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x,
-                               const std::uint8_t* __restrict__ codes,
-                               const std::uint8_t* __restrict__ scales,
-                               __nv_bfloat16* __restrict__ out, Epilogue epilogue = {},
-                               RowPolicy row_policy = {}, int columns = ActiveCols) {
+                              const std::uint8_t* __restrict__ codes,
+                              const std::uint8_t* __restrict__ scales,
+                              __nv_bfloat16* __restrict__ out, Epilogue epilogue = {},
+                              RowPolicy row_policy = {}, int columns = ActiveCols) {
     using Layout                = SmallTLayout<KWarps, TilesPerWarp>;
     constexpr int kTpw          = TilesPerWarp;
     constexpr int kHidden       = Geometry::kInputRows;
@@ -107,8 +119,10 @@ __launch_bounds__(256, MinBlocks) __global__
     // and an ldmatrix per B fragment. On sm_86 that instruction stream, not DRAM, bounded this
     // kernel: once the shared-memory conflicts were gone it still spent ~27 cycles per MMA against
     // the ~21 its weight bytes allow at full bandwidth.
-    using Storage = Q4KSplitStorage<KWarps, TileCols, Stages, TilesPerWarp>;
+    using Storage = Q4KSplitStorage<KWarps, TileCols, Stages, TilesPerWarp, SideGroups>;
     using Stage   = typename Storage::Stage;
+    using Side    = typename Storage::Side;
+    static_assert(kGroups % SideGroups == 0);
     __shared__ __align__(16) typename Storage::Shared shared;
 
     const int tid          = static_cast<int>(threadIdx.x);
@@ -151,15 +165,24 @@ __launch_bounds__(256, MinBlocks) __global__
                 codes + static_cast<std::int64_t>(weight_row) * kCodeRowBytes + group_k0 / 2 +
                     chunk * 16);
         }
-        if (tid < kRowsPerCta) {
-            const int row        = tid;
+    };
+
+    const auto stage_scales = [&](int group_k0, Side& side) {
+        constexpr int kBytes  = 2 * kKWarps * SideGroups;
+        constexpr int kCopy   = kBytes < 16 ? kBytes : 16;
+        constexpr int kCopies = kBytes / kCopy;
+        static_assert(kRowsPerCta * kCopies <= Layout::kThreads);
+        if (tid < kRowsPerCta * kCopies) {
+            const int row        = tid / kCopies;
+            const int offset     = tid % kCopies * kCopy;
             const int weight_row = row_policy.weight_row(
                 (tile0 + row / 16) * RowPolicy::kOutputRowsPerTile, row % 16);
-            cp_async<2 * kKWarps>(&stage.scales[row][0],
-                                  scales + (static_cast<std::int64_t>(weight_row) *
-                                                Geometry::kGroupsPerRow +
-                                            group_k0 / 64) *
-                                               2);
+            cp_async<kCopy>(reinterpret_cast<std::uint8_t*>(&side.scales[row][0]) + offset,
+                            scales +
+                                (static_cast<std::int64_t>(weight_row) * Geometry::kGroupsPerRow +
+                                 group_k0 / 64) *
+                                    2 +
+                                offset);
         }
     };
 
@@ -167,6 +190,10 @@ __launch_bounds__(256, MinBlocks) __global__
         if (group_index < kGroups) {
             Stage& stage = shared.stages[group_index % Stages];
             stage_weight(group_index * kGroupK, stage);
+            if (group_index % SideGroups == 0) {
+                stage_scales(group_index * kGroupK,
+                             shared.sides[group_index / SideGroups % Storage::kSideStages]);
+            }
             stage_x(group_index * kGroupK, stage);
         }
         cp_commit(); // empty commits keep cp_wait<Stages - 1> exact through the tail
@@ -184,7 +211,9 @@ __launch_bounds__(256, MinBlocks) __global__
         cp_wait<Stages - 1>();
         __syncthreads();
 
-        const Stage& stage            = shared.stages[group_index % Stages];
+        const Stage& stage   = shared.stages[group_index % Stages];
+        const Side& side     = shared.sides[group_index / SideGroups % Storage::kSideStages];
+        const int side_scale = group_index % SideGroups * kKWarps + k_split;
         float group_acc[kTpw][kNt][4] = {};
         uint2 top[kTpw], bot[kTpw];
 #pragma unroll
@@ -224,9 +253,10 @@ __launch_bounds__(256, MinBlocks) __global__
 #pragma unroll
         for (int t = 0; t < kTpw; ++t) {
             const int tile_row    = (first_tile + t) * 16 + gid;
-            const float top_scale = __half2float(__ushort_as_half(stage.scales[tile_row][k_split]));
+            const float top_scale =
+                __half2float(__ushort_as_half(side.scales[tile_row][side_scale]));
             const float bot_scale =
-                __half2float(__ushort_as_half(stage.scales[tile_row + 8][k_split]));
+                __half2float(__ushort_as_half(side.scales[tile_row + 8][side_scale]));
 #pragma unroll
             for (int nt = 0; nt < kNt; ++nt) {
                 acc[t][nt][0] = fmaf(group_acc[t][nt][0], top_scale, acc[t][nt][0]);
@@ -318,15 +348,16 @@ __launch_bounds__(256, MinBlocks) __global__
 template <class Geometry, int TileCols, int ActiveCols, class Epilogue = Q4KSplitStoreEpilogue,
           class RowPolicy = Q4KSplitIdentityRows, bool MaskedColumns = false, int KWarps = 8,
           int Stages = 1, int TilesPerWarp = 1,
-          int MinBlocks = (KWarps < 8 ? 2 : (TileCols <= 16 ? 6 : 4))>
+          int MinBlocks = (KWarps < 8 ? 2 : (TileCols <= 16 ? 6 : 4)), int SideGroups = 1>
 void q4_ksplit_mma_launch(int blocks, cudaStream_t stream, const __nv_bfloat16* x,
-                           const std::uint8_t* codes, const std::uint8_t* scales,
-                           __nv_bfloat16* out, Epilogue epilogue = {}, RowPolicy row_policy = {},
-                           int columns = ActiveCols) {
-    constexpr int kBytes  = Q4KSplitStorage<KWarps, TileCols, Stages, TilesPerWarp>::kBytes;
-    constexpr auto kernel = q4_ksplit_mma_kernel<Geometry, TileCols, ActiveCols, Epilogue,
-                                                  RowPolicy, MaskedColumns, KWarps, Stages,
-                                                  TilesPerWarp, MinBlocks>;
+                          const std::uint8_t* codes, const std::uint8_t* scales, __nv_bfloat16* out,
+                          Epilogue epilogue = {}, RowPolicy row_policy = {},
+                          int columns = ActiveCols) {
+    constexpr int kBytes =
+        Q4KSplitStorage<KWarps, TileCols, Stages, TilesPerWarp, SideGroups>::kBytes;
+    constexpr auto kernel =
+        q4_ksplit_mma_kernel<Geometry, TileCols, ActiveCols, Epilogue, RowPolicy, MaskedColumns,
+                             KWarps, Stages, TilesPerWarp, MinBlocks, SideGroups>;
     static_assert(kBytes <= 48 * 1024, "small-T MMA stages must fit static shared memory");
     kernel<<<blocks, SmallTLayout<KWarps>::kThreads, 0, stream>>>(x, codes, scales, out, epilogue,
                                                                    row_policy, columns);

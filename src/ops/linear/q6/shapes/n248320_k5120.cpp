@@ -11,9 +11,11 @@ Q6Launch select_q6_n248320_k5120(std::int32_t tokens) {
     // 1304). A speculative verify is T=4 (MTP3) or T=8 (DFlash2 K=7). The four-tile variant takes
     // 17..32, where an MTP3 cohort of five to eight lanes verifies (T=17 1793 vs 2602 for the
     // 64-row MMA, T=24 2063 vs 2620, T=32 2386 vs 2891); from T=40 the 64-row MMA leads again.
+    // Re-measured 2026-12-31 (same bench): the two-tile variant beats the one-tile one at every
+    // width from 4 to 8 (T=4 1235 vs 1344, T=8 1294 vs 1410), so it takes 4..16.
     if (tokens == 1) return launch_q6_gemv_t1;
     if (tokens == 2) return launch_q6_gemv_t2;
-    if (tokens <= 8) return launch_q6_small_t_c8;
+    if (tokens <= 3) return launch_q6_small_t_c8;
     if (tokens <= 16) return launch_q6_small_t_c16;
     if (tokens <= 32) return launch_q6_small_t_c32;
     if (tokens <= 48) return launch_q6_a16_mma_r64_t48_k128;
