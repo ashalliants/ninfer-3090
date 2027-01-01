@@ -100,14 +100,14 @@ function flashButton(button, text, ok) {
   button.flash = setTimeout(() => { button.textContent = button.dataset.label; button.classList.remove('done'); }, 1400);
 }
 
-const THEMES = ['auto', 'light', 'dark'];
+const THEMES = ['auto', 'light', 'dark', 'terminal', 'synthwave'];
 let theme = THEMES.includes(store.get(THEME_STORE)) ? store.get(THEME_STORE) : 'auto';
 function applyTheme() {
   if (theme === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
-  $('btn-theme').textContent = 'Theme: ' + theme;
+  $('btn-theme').value = theme;
 }
-function cycleTheme() {
-  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+function setTheme(name) {
+  theme = THEMES.includes(name) ? name : 'auto';
   store.set(THEME_STORE, theme);
   applyTheme();
   onThemeChange();
@@ -148,5 +148,6 @@ function takeKey(params) {
   $('key').placeholder = 'Key saved in this browser';
 }
 
-$('btn-theme').addEventListener('click', cycleTheme);
+const cycleTheme = () => setTheme(THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length]);
+$('btn-theme').addEventListener('change', () => setTheme($('btn-theme').value));
 applyTheme();

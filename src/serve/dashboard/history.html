@@ -86,6 +86,8 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 :root { --heat-0: #e9ebee; --heat-1: #b5dfe3; --heat-2: #74c2ca; --heat-3: #2d9ba7; --heat-4: #0a6670; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; } }
 :root[data-theme="dark"] { --heat-0: #1c2229; --heat-1: #12464d; --heat-2: #17707a; --heat-3: #1f9dab; --heat-4: #5fe0ec; }
+:root[data-theme="terminal"] { --heat-0: #142016; --heat-1: #14451f; --heat-2: #1c7332; --heat-3: #27a84a; --heat-4: #7dffa0; }
+:root[data-theme="synthwave"] { --heat-0: #2a1a4a; --heat-1: #5c2266; --heat-2: #96337f; --heat-3: #d84c98; --heat-4: #ffa3dc; }
 
 .req { cursor: pointer; } .req:hover td, .req[aria-expanded="true"] td { background: var(--raised); }
 .req:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -104,7 +106,6 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
 .card h2 { font-size: 20px; text-transform: none; letter-spacing: -0.01em; color: var(--text); margin-bottom: 8px; }
 .card p { margin: 0 0 14px; color: var(--text-2); } .card .snippet-row { display: flex; gap: 8px; align-items: flex-start; }
 .card pre { flex: 1; min-width: 0; margin: 0 0 14px; padding: 10px 12px; background: var(--raised); border-radius: 2px; font: 13px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-[hidden] { display: none !important; }
 @media (min-width: 761px) { .show-s { display: none; } }
 @media (max-width: 1000px) { .figures { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 760px) {
@@ -120,7 +121,9 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
   <h1>NInfer</h1>
   <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/chat">Chat</a><a href="/dashboard/history" aria-current="page">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
-  <div class="tools"><button type="button" id="btn-theme" title="Switch between automatic, light and dark colours">Theme: auto</button></div>
+  <div class="tools"><select id="btn-theme" aria-label="Theme" title="Colours">
+      <option value="auto">Theme: auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="terminal">Terminal</option><option value="synthwave">Synthwave</option>
+    </select></div>
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>

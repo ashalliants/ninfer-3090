@@ -96,7 +96,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .code code { background: none; padding: 0; font: 13px/1.55 var(--mono); white-space: pre; overflow-wrap: normal; }
 :root { --hl-k: #7c3fc4; --hl-s: #1a7a3c; --hl-n: #a84b00; --hl-f: #0a6c9c; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; } }
-:root[data-theme="dark"] { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; }
+:root[data-theme="dark"], :root[data-theme="terminal"], :root[data-theme="synthwave"] { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; }
 .hl-k { color: var(--hl-k); } .hl-s { color: var(--hl-s); } .hl-n { color: var(--hl-n); } .hl-f { color: var(--hl-f); } .hl-c { color: var(--text-2); font-style: italic; }
 .writing > :last-child::after { content: ''; display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -2px; background: var(--accent); animation: pulse 1s steps(2) infinite; }
 .writing > .code:last-child::after, .writing > .table:last-child::after { display: none; }
@@ -139,7 +139,6 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
 .edit { width: 100%; } .edit textarea { width: 100%; font: 15px/1.5 inherit; font-family: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--accent); border-radius: 10px; padding: 10px; resize: vertical; }
 .edit .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-[hidden] { display: none !important; }
 @media (max-width: 760px) {
   header { padding: 8px 12px; gap: 8px 10px; } header h1, .dot.good + #status { display: none; } .tools { width: auto; margin-left: auto; }
   #btn-side { display: inline-block; }
@@ -158,7 +157,9 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
   <h1>NInfer</h1>
   <nav class="pages" aria-label="Pages"><a href="/dashboard">Live</a><a href="/chat" aria-current="page">Chat</a><a href="/dashboard/history">History</a></nav>
   <div class="status"><span class="dot" id="dot"></span><span id="status">Loading</span></div>
-  <div class="tools"><button type="button" id="btn-theme" title="Switch between automatic, light and dark colours">Theme: auto</button></div>
+  <div class="tools"><select id="btn-theme" aria-label="Theme" title="Colours">
+      <option value="auto">Theme: auto</option><option value="light">Light</option><option value="dark">Dark</option><option value="terminal">Terminal</option><option value="synthwave">Synthwave</option>
+    </select></div>
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>

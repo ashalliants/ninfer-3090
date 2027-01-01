@@ -30,7 +30,26 @@
   --good: #3ddc84; --warning: #f5b83d; --critical: #ff6b6b; --prefill: #a78bfa;
   --bar-write: #1899a6; --bar-read: #9a7bf0;
 }
+/* Two for fun, both dark. */
+:root[data-theme="terminal"] {
+  color-scheme: dark;
+  --bg: #050a06; --surface: #0a120b; --border: #1d3a22; --raised: #11200f;
+  --text: #c9f7cf; --text-2: #8fc79a; --muted: #6a9a73;
+  --grid: #142618; --series: #39ff6a; --series-fill: rgba(57, 255, 106, 0.13); --track: #1d3a22; --accent: #39ff6a;
+  --good: #39ff6a; --warning: #ffd24a; --critical: #ff7a66; --prefill: #b3a1ff; --bar-write: #1fa04c; --bar-read: #8d78e0;
+}
+:root[data-theme="terminal"] body { font-family: var(--mono); font-size: 13px;
+  background-image: repeating-linear-gradient(0deg, rgba(57, 255, 106, 0.035) 0 1px, transparent 1px 3px); background-attachment: fixed; }
+:root[data-theme="synthwave"] {
+  color-scheme: dark;
+  --bg: #120824; --surface: #1b0f33; --border: #412a6b; --raised: #2a1a4a;
+  --text: #f7ecff; --text-2: #c9b3e6; --muted: #9a83bd;
+  --grid: #2c1c4e; --series: #ff71ce; --series-fill: rgba(255, 113, 206, 0.16); --track: #412a6b; --accent: #ff71ce;
+  --good: #3df5c4; --warning: #ffc857; --critical: #ff6b81; --prefill: #7ab2ff; --bar-write: #e0529c; --bar-read: #4a8df0;
+}
+:root[data-theme="synthwave"] body { background-image: linear-gradient(180deg, #120824 0%, #1d0b3a 55%, #3a1049 82%, #6b1d52 100%); background-attachment: fixed; }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0; padding: 16px 20px 32px; background: var(--bg); color: var(--text);
   font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -93,7 +112,7 @@ button[aria-pressed="true"] { background: var(--accent); color: var(--bg); borde
 select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 3px; padding: 4px 8px; }
 /* Header tools: theme, density, display mode, alerts. */
 .tools { margin-left: auto; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.tools button { font-size: 12px; padding: 3px 8px; }
+.tools button, .tools select { font-size: 12px; padding: 3px 8px; }
 .key { margin-left: 0; }
 @media (max-width: 640px) { .tools { margin-left: 0; width: 100%; } }
 button.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 600; }

@@ -20,10 +20,10 @@ target_link_libraries(ninfer_serve_history PRIVATE ninfer_sqlite ninfer::json Th
 # The browser pages, embedded in the binary; no dependencies, so its test builds host-only.
 include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
 add_library(ninfer_serve_dashboard STATIC dashboard_page.cpp)
-foreach(page IN ITEMS dashboard history)
-  ninfer_embed_file(ninfer_serve_dashboard dashboard/${page}.html ${page}_html
-    INCLUDES dashboard/ui.css dashboard/ui.js)
-endforeach()
+ninfer_embed_file(ninfer_serve_dashboard dashboard/dashboard.html dashboard_html
+  INCLUDES dashboard/ui.css dashboard/ui.js dashboard/stage.js)
+ninfer_embed_file(ninfer_serve_dashboard dashboard/history.html history_html
+  INCLUDES dashboard/ui.css dashboard/ui.js)
 ninfer_embed_file(ninfer_serve_dashboard dashboard/chat.html chat_html
   INCLUDES dashboard/ui.css dashboard/ui.js dashboard/markdown.js)
 ninfer_internal_includes(ninfer_serve_dashboard)

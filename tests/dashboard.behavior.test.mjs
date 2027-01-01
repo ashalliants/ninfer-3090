@@ -139,6 +139,7 @@ const sandbox = {
   localStorage: { getItem: (k) => (storage.has(k) ? storage.get(k) : null), setItem: (k, v) => storage.set(k, String(v)), removeItem: (k) => storage.delete(k) },
   navigator: { clipboard: { writeText: async (t) => { clipboard.push(t); } } },
   fetch: fetchMock,
+  requestAnimationFrame: () => 1,
   getComputedStyle: () => ({ getPropertyValue: () => "#000000" }),
   Date: FakeDate, URL, Blob, URLSearchParams, console,
   setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout() {},
@@ -707,6 +708,50 @@ test("a model id the router percent-encodes in its header is decoded back", asyn
   Object.assign(handlers, saved);
   server.slots = [];
   await tickOnce();
+});
+
+test("key field: shown only when a key is wanted or saved", async () => {
+  const metrics = handlers["GET /metrics"];
+  await ctx.tick(); await settle();
+  const saved = run("apiKey");
+  run("apiKey = ''"); await ctx.tick(); await settle();
+  assert.equal(dom("keybox").hidden, true);
+  handlers["GET /metrics"] = () => reply(401, { error: { message: "no" } });
+  await ctx.tick(); await settle();
+  assert.equal(dom("keybox").hidden, false);
+  handlers["GET /metrics"] = metrics;
+  ctx.saved = saved; run("apiKey = saved");
+});
+
+test("stage: dots follow what each lane did since the last poll, and never mix two requests", async () => {
+  const feed = (req, done, generated, now, model = "A") => { ctx.r = { slots: [{ ...lane(0, req), prompt_tokens: 1000, prompt_done: done, generated }], total: null, power: 1, temp: 1, decode: null, model, now }; run("stageUpdate(r)"); return run("[stage.lanes[0].reading, stage.lanes[0].writing]"); };
+  assert.deepEqual([...feed(1, 100, 0, 0)], [0, 0], "nothing to compare with yet");
+  assert.deepEqual([...feed(1, 600, 0, 2000)], [250, 0]);
+  assert.match(dom("stage-say").textContent, /^Reading a prompt of 1,000 tokens/);
+  assert.deepEqual([...feed(1, 1000, 80, 3000)], [0, 80]);
+  assert.match(dom("stage-say").textContent, /^Writing a reply/);
+  assert.deepEqual([...feed(2, 1000, 500, 4000)], [0, 0], "another request on the lane");
+  assert.deepEqual([...feed(2, 1000, 900, 5000, "B")], [0, 0], "another model");
+});
+
+test("stage: the counter climbs to the newest total, and starts over with another model", async () => {
+  const feed = (total, model) => { ctx.r = { slots: [], total, power: null, temp: null, decode: 0, model, now: 0 }; run("stageUpdate(r)"); };
+  feed(1000, "A"); assert.equal(run("stage.shown"), 1000);
+  feed(1500, "A"); assert.deepEqual([run("stage.shown"), run("stage.total")], [1000, 1500]);
+  feed(1200, "A"); assert.equal(run("stage.shown"), 1200, "a restart");
+  feed(9000, "B"); assert.equal(run("stage.shown"), 9000);
+});
+
+test("stage: a record needs five seconds, is announced once after the climb, and never the first time", async () => {
+  run("said = []; celebrate = (t) => said.push(t); best = null; climb = null; recent = []; stage.total = null");
+  const polls = (n, decode) => { for (let i = 0; i < n; i++) { ctx.r = { slots: [], total: null, power: null, temp: null, decode, model: "A", now: i }; run("stageUpdate(r)"); } };
+  polls(4, 100); assert.equal(run("best"), null);
+  polls(8, 100); polls(6, 0);
+  assert.equal(run("best.speed"), 100); assert.equal(run("said.length"), 0, "the first speed beats nothing");
+  polls(3, 500); polls(6, 0); assert.equal(run("best.speed"), 100, "three seconds are not enough");
+  polls(6, 120); polls(6, 150); assert.equal(run("said.length"), 0, "still climbing");
+  polls(6, 0);
+  assert.deepEqual([...run("said")], ["🏆 New top speed: 150 tokens/s. The old one was 100."]);
 });
 
 // ---- Run -------------------------------------------------------------------------------------

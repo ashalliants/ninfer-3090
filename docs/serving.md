@@ -812,6 +812,15 @@ the counters, and the counters advance at prefill steps and decode rounds, so a 
 or low next to its neighbours. An hour of samples at the one-second rate is about 3,600 points per
 chart.
 
+**The stage** at the top shows what the server is doing: a small graphics card that prompts fly into and replies fly out
+of, one rail per lane, at the speed each lane really ran over the last second. Point at a rail for its request and click it
+for the details. It counts every token written since the server started, keeps the best speed this browser has seen
+(a five-second average) and says so when it is beaten. The animation is drawn by the browser, usually on the same GPU as the model, so it
+runs at 30 frames a second only while something moves, and not at all in a background tab. **Pause animation** stops it
+for good, and a system set to reduced motion gets a still picture.
+
+**Themes.** Light, dark or whatever the system uses, plus Terminal and Synthwave for fun. The choice holds for all three pages.
+
 **The key.** The page itself is served without `--api-key`, since it holds no data, but everything
 it polls needs the key. If the server has one, the page says so: type the key into the field at the
 top and press Enter or **Use key**. The page sends it as `Authorization: Bearer` on its own
