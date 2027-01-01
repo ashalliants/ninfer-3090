@@ -117,6 +117,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_moe_dispatch_plan_test
   ninfer_numeric_tripwire_host_test
   ninfer_offloaded_moe_cpu_test
+  ninfer_open_browser_test
   ninfer_openai_responses_store_test
   ninfer_openai_responses_test
   ninfer_openai_schema_test

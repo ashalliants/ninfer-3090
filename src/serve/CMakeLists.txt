@@ -2,6 +2,11 @@
 add_library(ninfer_serve_security STATIC http_security.cpp)
 ninfer_internal_includes(ninfer_serve_security)
 
+# --open-chat: finding and starting a browser, no other dependencies, so its test builds host-only.
+add_library(ninfer_serve_open_browser STATIC open_browser.cpp)
+ninfer_internal_includes(ninfer_serve_open_browser)
+target_link_libraries(ninfer_serve_open_browser PRIVATE Threads::Threads $<$<BOOL:${WIN32}>:shell32>)
+
 # --config FILE: the JSON reader alone, so its test builds host-only.
 add_library(ninfer_serve_config_file STATIC serve_config_file.cpp)
 ninfer_internal_includes(ninfer_serve_config_file)
@@ -67,6 +72,6 @@ add_library(ninfer_serve STATIC
 )
 ninfer_internal_includes(ninfer_serve)
 target_link_libraries(ninfer_serve
-  PUBLIC ninfer_engine ninfer_serve_security ninfer_serve_history Threads::Threads ninfer::json ninfer::httplib
+  PUBLIC ninfer_engine ninfer_serve_security ninfer_serve_open_browser ninfer_serve_history Threads::Threads ninfer::json ninfer::httplib
   PRIVATE ninfer_serve_dashboard ninfer_serve_config_file ninfer_serve_profile ninfer_media_acquire ninfer_s3_object_store ninfer_product_logging ninfer_product_version ninfer_grammar
           ${NINFER_CUDART_TARGET})

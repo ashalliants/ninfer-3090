@@ -842,7 +842,7 @@ page itself, and what it polls answers for the model that last served.
 ### Chat page
 
 Open `http://127.0.0.1:8080/chat`, or **Chat** at the top of the dashboard, to talk to the model without
-installing anything.
+installing anything. The [launchers](launchers.md) print the link and open the page for you once the model is ready.
 
 - Replies appear as they are written, with their thinking folded away, tables, formulas and code with copy and save
   buttons. While a long message is being read, the page shows how far the model has got.
@@ -3620,6 +3620,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--default-graft NAME[+NAME]` | apply loaded grafts (one prompt graft and one vector at most) to requests that state none; `"graft": ""` opts out | none |
 | `--reasoning-effort minimal\|low\|medium\|high\|xhigh\|max` | effort for thinking-enabled requests that state none | template default |
 | `--cors` | permissive browser CORS headers | off |
+| `--open-chat` | open the [chat page](#chat-page) in your browser once the model is ready. Only when the server was started from a terminal on a machine with a screen: never for a service, a container without one or an SSH session. The address it opens carries no API key | off; on with the launchers |
 | `--temperature F` | process-level temperature override | unset |
 | `--top-p F` | process-level top-p override | unset |
 | `--top-k N` | process-level top-k override (`0..64`; zero selects the top-64 cap) | unset |

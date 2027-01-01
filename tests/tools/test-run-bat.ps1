@@ -92,10 +92,15 @@ class Server { static int Main(string[] args) {
     $plain = Invoke-Launcher @{}
     if ($plain.Status -ne 0) { throw "FAIL: the 27B did not start (exit $($plain.Status))`n$($plain.Output)`n$($plain.Errors)" }
     $address = '--host', '127.0.0.1', '--port', '8080'
-    Assert-Same $plain.Args (@($file) + $address + '--profile' + 'tuned') 'the defaults are the server''s'
+    Assert-Same $plain.Args (@($file) + $address + '--profile' + 'tuned' + '--open-chat') 'the defaults are the server''s'
     foreach ($set in 'int8', 'c8') {
         Assert-Same (Invoke-Launcher @{} "qwen38-27b $set").Args (@($file) + $address + '--profile' + 'none' + '--config' +
-            (Join-Path $archive "profiles\qwen38-27b-$set.json")) "the $set set is its file"
+            (Join-Path $archive "profiles\qwen38-27b-$set.json") + '--open-chat') "the $set set is its file"
+    }
+
+    Assert-Same (Invoke-Launcher @{ NINFER_OPEN_CHAT = 'off' }).Args $plain.Args[0..6] 'the chat page is not opened when turned off'
+    if (-not (Invoke-Launcher @{ NINFER_HOST = '0.0.0.0'; NINFER_API_KEY = 'a b/c' }).Output.Contains('Chat: http://127.0.0.1:8080/chat#key=a%20b%2Fc')) {
+        throw 'FAIL: no chat link that carries the key'
     }
 
     # Every listed option reaches the server when its variable is set.
@@ -154,13 +159,13 @@ class Server { static int Main(string[] args) {
         @('qwen38-flash-next', 'qwen4exp-iq2xs-mtp'), @('qwen38-flash-next', 'qwen4exp-iq2xs-mtp-vision')) {
         $path = Join-Path $archive "models\$($pair[1]).ninfer"
         Set-Content -LiteralPath $path -Value ''
-        Assert-Same (Invoke-Launcher @{} $pair[0]).Args (@($path) + $plain.Args[1..6]) "$($pair[0]) serves $($pair[1])"
+        Assert-Same (Invoke-Launcher @{} $pair[0]).Args (@($path) + $plain.Args[1..7]) "$($pair[0]) serves $($pair[1])"
     }
     Assert-Refused (Invoke-Launcher @{} 'glimmer15-uncensored') 1 'Missing the uncensoring adapter' 'the adapter is required'
     $adapter = Join-Path $archive 'models\glimmer15-uncensored-lora'
     New-Item -ItemType Directory -Path $adapter | Out-Null
     'adapter_config.json', 'adapter_model.safetensors' | ForEach-Object { Set-Content -LiteralPath (Join-Path $adapter $_) -Value '' }
-    Assert-Same (Invoke-Launcher @{} 'glimmer15-uncensored').Args (@(Join-Path $archive 'models\glimmer15-vision.ninfer') + $plain.Args[1..6] +
+    Assert-Same (Invoke-Launcher @{} 'glimmer15-uncensored').Args (@(Join-Path $archive 'models\glimmer15-vision.ninfer') + $plain.Args[1..7] +
         '--lora' + "uncensored=$adapter" + '--default-lora' + 'uncensored') 'the uncensored model applies its adapter'
 
     # The settings come out alone, so they can be saved to a file.

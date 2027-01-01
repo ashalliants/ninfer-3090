@@ -18,12 +18,17 @@ Point Claude Code, Codex, Cursor or Cline at it and go. No per-token bill, and n
 *Illustration at published speeds, not a recording. The llama.cpp figure is a third party's from August 2026, on another
 machine. A newer, tuned llama.cpp narrows the gap to about 1.5x: [comparison](docs/performance.md#against-other-engines).*
 
+![Recording of the live page: a graphics card with fans for eyes sleeps, wakes when four requests arrive, and streams of dots show it reading a prompt and writing four replies, with each one's speed.](docs/assets/live-gpu.gif)
+
+*The live page that comes with the server, recorded in real time: Qwen3.8-27B answering four people at once on one RTX 3090.*
+
 ## Why people use it
 
 - **It's fast.** 1.5-2x llama.cpp's published speeds for Qwen3.8-27B on a 3090.
 - **It runs models that shouldn't fit.** A 95B model at 71 tokens per second on a 24 GB card, with 64 GB of RAM.
 - **It remembers long sessions.** Up to a million tokens of context (Muse Glimmer 1.5 on a 24 GB card), and follow-up turns skip what was already read.
 - **It works with your tools.** OpenAI and Anthropic APIs, tool calls, strict JSON output and images.
+- **It comes with a chat page.** Nothing to install, and the pages and games the model writes run [beside the chat](#chat-in-your-browser).
 - **It shares.** Up to eight requests at once on one card, for a small team or a pack of agents.
 - **It's two commands.** Ready-made Windows and Linux downloads. No Python, Docker or compiler needed.
 
@@ -96,8 +101,11 @@ sudo apt install cuda-libraries-12-8 ffmpeg libcurl4t64 libzstd1
 ./run.sh qwen38-27b
 ```
 
-**3. Connect your tool** to `http://127.0.0.1:8080/v1` and leave the API key blank. That is the OpenAI address; the
-Anthropic Messages API is served too. Open `http://127.0.0.1:8080/chat` to talk to the model in your browser, or `/dashboard` for live speeds and ready-to-copy client settings.
+**3. Say hello.** When the model is ready, its chat page opens in your browser. The launcher also prints the links, to the
+chat and to a live dashboard with speeds and ready-to-copy client settings. (`NINFER_OPEN_CHAT=off` stops it opening by itself.)
+
+**4. Connect your tool** to `http://127.0.0.1:8080/v1` and leave the API key blank. That is the OpenAI address; the
+Anthropic Messages API is served too.
 
 The first download is about 19 GB and resumes if it stops. If something else is using the card, the server starts with a
 shorter context and tells you.
@@ -132,6 +140,13 @@ Use the name in both commands above.
 
 Serving several people? Set `NINFER_CONCURRENCY=4` first. Qwen4-35B-A3B, Inkling-2-Mini and Ternary Bonsai run
 too, with a longer command: [all models](docs/models.md) · [all launcher settings](docs/launchers.md).
+
+### Chat in your browser
+
+Ask for a page or a game and press **Preview** to run it beside the chat, shut off from your chats and the internet. Chats stay in
+your browser, and pictures and text files can go in with a question. [More about the chat page](docs/serving.md#chat-page)
+
+[![The chat page: Qwen3.8-27B has written a space game, which is running in the preview beside the chat.](docs/assets/chat.png)](docs/serving.md#chat-page)
 
 ## What it does
 

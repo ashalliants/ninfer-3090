@@ -34,6 +34,7 @@ rem   NINFER_SPEC=mtp           speculation: dflash2, mtp or none, as the model 
 rem   NINFER_VISION=off         text only, for the models that take images
 rem   NINFER_HOST=0.0.0.0       serve other machines too (set NINFER_API_KEY); default 127.0.0.1
 rem   NINFER_PORT=8080
+rem   NINFER_OPEN_CHAT=off      do not open the chat page in your browser when the model is ready
 rem   NINFER_MODEL=FILE         the model file; NINFER_MODEL_DIR=DIR the folder to look in; NINFER_SERVER the server
 rem
 rem Every other ninfer-serve option is NINFER_^<OPTION^>, upper-cased with underscores: --prefill-chunk is
@@ -221,6 +222,9 @@ set ARGS=%ARGS% --profile tuned
 
 rem Variables whose name or values differ from the option's.
 set "FAIL="
+rem Once the model is ready the server opens the chat page, if someone at this screen started it.
+call :read_switch open-chat
+if not "%PASS_VAL%"=="off" set ARGS=%ARGS% --open-chat
 call :read_env context
 if defined PASS_VAL set ARGS=%ARGS% --max-context "%PASS_VAL%"
 call :read_env concurrency
@@ -337,13 +341,14 @@ if not "%NINFER_ALLOWED_HOST%"=="" echo Allowed host names: %NINFER_ALLOWED_HOST
 rem The exact command, so a tuned setup can be copied into another launcher (llama-swap, a service).
 echo Command: "%SERVER%" "%MODEL%" %ARGS%
 echo API: http://%HOST%:%PORT%/v1
-rem The live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
+rem The browser pages: chat, and the live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
 rem the browser never sends to the server, so the page opens already signed in. PowerShell percent-encodes
 rem the key, so any character in it is safe in a link.
 set "DASH_HOST=%HOST%"
 if "%HOST%"=="0.0.0.0" set "DASH_HOST=127.0.0.1"
 set "DASH_KEY="
 if defined NINFER_API_KEY for /f "usebackq delims=" %%K in (`powershell -NoProfile -Command "[uri]::EscapeDataString($env:NINFER_API_KEY)"`) do set "DASH_KEY=#key=%%K"
+echo Chat: http://%DASH_HOST%:%PORT%/chat%DASH_KEY%
 echo Dashboard: http://%DASH_HOST%:%PORT%/dashboard%DASH_KEY%
 if not "%DASH_HOST%"=="%HOST%" echo            (on another computer, use this machine's address instead of %DASH_HOST%)
 echo.

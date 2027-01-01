@@ -30,6 +30,7 @@
 #   NINFER_VISION=off         text only, for the models that take images
 #   NINFER_HOST=0.0.0.0       serve other machines too (set NINFER_API_KEY); default 127.0.0.1
 #   NINFER_PORT=8080
+#   NINFER_OPEN_CHAT=off      do not open the chat page in your browser when the model is ready
 #   NINFER_MODEL=FILE         the model file; NINFER_MODEL_DIR=DIR the folder to look in; NINFER_SERVER the server
 #
 # Every other ninfer-serve option is NINFER_<OPTION>, upper-cased with underscores: --prefill-chunk is
@@ -147,6 +148,9 @@ on_off() { # on_off <variable>: its value, "on", "off" or nothing
     *) printf '%s must be on or off, got %s\n' "$1" "${!1}" >&2; exit 2 ;;
   esac
 }
+# Once the model is ready the server opens the chat page, if someone at this screen started it.
+open_chat="$(on_off NINFER_OPEN_CHAT)"
+[[ "$open_chat" == 'off' ]] || args+=(--open-chat)
 [[ -z "${NINFER_CONTEXT:-}" ]] || args+=(--max-context "$NINFER_CONTEXT")
 [[ -z "${NINFER_CONCURRENCY:-}" ]] || args+=(--max-concurrency "$NINFER_CONCURRENCY")
 ngram="$(on_off NINFER_NGRAM)"
@@ -268,7 +272,7 @@ printf 'Command:'
 printf ' %q' "$server" "$MODEL" "${args[@]}"
 printf '\n'
 printf 'API: http://%s:%s/v1\n' "$HOST" "$PORT"
-# The live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
+# The browser pages: chat, and the live dashboard (speed, lanes, memory, GPU). The key, when there is one, rides after the #, which
 # the browser never sends to the server, so the page opens already signed in.
 dash_host="$HOST"
 case "$dash_host" in 0.0.0.0|'::'|'[::]') dash_host=127.0.0.1 ;; esac
@@ -283,6 +287,7 @@ if [[ -n "${NINFER_API_KEY:-}" ]]; then
     done
   )"
 fi
+printf 'Chat: http://%s:%s/chat%s\n' "$dash_host" "$PORT" "$dash_key"
 printf 'Dashboard: http://%s:%s/dashboard%s\n' "$dash_host" "$PORT" "$dash_key"
 [[ "$dash_host" == "$HOST" ]] || printf '           (on another computer, use this machine'"'"'s address instead of %s)\n' "$dash_host"
 printf '\n'

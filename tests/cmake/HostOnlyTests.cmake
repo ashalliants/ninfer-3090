@@ -73,6 +73,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_host_timing_test
   ninfer_host_worker_pool_test
   ninfer_http_security_test
+  ninfer_open_browser_test
   ninfer_inkling2_lora_loader_test
   ninfer_inkling2_reference_test
   ninfer_nemochonk_moe_reference_test
