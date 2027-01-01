@@ -1,4 +1,5 @@
 #include "serve/http_server.h"
+#include "runtime/contract/request.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -38,12 +39,12 @@ int main() {
                       "invalid media did not retain its client-input classification");
     const ninfer::serve::ApiError context_limit = ninfer::serve::request_error_to_api_error(
         ninfer::RequestError(ninfer::RequestErrorKind::ContextLengthExceeded,
-                             "prepared prompt has 200 tokens, exceeding Engine max_context 128"));
-    failures +=
-        check(context_limit.status == 400 && context_limit.code == "context_length_exceeded" &&
-                  context_limit.message.find("200 tokens") != std::string::npos &&
-                  context_limit.message.find("128") != std::string::npos,
-              "context rejection lost its HTTP classification or capacity details");
+                             ninfer::runtime::context_length_message(200, 128)));
+    failures += check(
+        context_limit.status == 400 && context_limit.code == "context_length_exceeded" &&
+            context_limit.message.starts_with("prompt is too long: 200 tokens > 128 maximum") &&
+            context_limit.message.find("maximum context length is 128 tokens") != std::string::npos,
+        "context rejection lost its HTTP classification or capacity details");
     const ninfer::serve::ApiError cancelled =
         ninfer::serve::request_error_to_api_error(ninfer::RequestError(
             ninfer::RequestErrorKind::Cancelled, "request cancelled during preparation"));

@@ -3,6 +3,7 @@
 #include "models/inkling2/frontend/frontend.h"
 
 #include "media/decode/decode.h"
+#include "runtime/contract/request.h"
 #include "text/json_input.h"
 
 #include <nlohmann/json.hpp>
@@ -15,6 +16,13 @@
 
 namespace ninfer::models::inkling2 {
 namespace {
+
+// The reply needs at least one token, so a prompt that exactly fills the context is refused too.
+std::string context_length_text(std::size_t tokens, std::uint32_t max_context) {
+    if (tokens > max_context) { return runtime::context_length_message(tokens, max_context); }
+    return "the prompt has " + std::to_string(tokens) + " tokens; max_context is " +
+           std::to_string(max_context) + " and the reply needs at least one";
+}
 
 using Json    = nlohmann::ordered_json;
 using Clock   = std::chrono::steady_clock;
@@ -382,8 +390,7 @@ PreparedPrompt Frontend::build(PromptInput input, const PreparationControl& cont
     out.stats.tokenize_seconds = seconds_since(tokenize_start);
     if (admit && out.tokens.size() >= options_.max_context) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           "the prompt has " + std::to_string(out.tokens.size()) + " tokens; max_context is " +
-                               std::to_string(options_.max_context) + " and the reply needs at least one");
+                           context_length_text(out.tokens.size(), options_.max_context));
     }
     out.summary.prompt_tokens = static_cast<std::uint32_t>(out.tokens.size());
     // The model opens its turn with <|content_thinking|> unless thinking is off: the Engine and the server read this
@@ -399,8 +406,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> tokens) const {
     if (tokens.empty()) { throw std::invalid_argument("a prompt needs at least one token"); }
     if (tokens.size() >= options_.max_context) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                           "the prompt has " + std::to_string(tokens.size()) + " tokens; max_context is " +
-                               std::to_string(options_.max_context) + " and the reply needs at least one");
+                           context_length_text(tokens.size(), options_.max_context));
     }
     PreparedPrompt out;
     for (const TokenId id : tokens) {

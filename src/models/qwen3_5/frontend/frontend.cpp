@@ -17,6 +17,7 @@
 #include "models/qwen3_5/frontend/tool_grammar.h"
 #include "text/unicode.h"
 #include "text/grammar.h"
+#include "runtime/contract/request.h"
 #include <mutex>
 
 #include <nlohmann/json.hpp>
@@ -328,9 +329,10 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
     throw std::logic_error("unknown Qwen3.5 processor error kind");
 }
 
-[[noreturn]] void throw_context_length_exceeded(std::uint32_t max_context) {
+[[noreturn]] void throw_context_length_exceeded(std::size_t tokens, std::uint32_t max_context,
+                                                bool exact = true) {
     throw RequestError(RequestErrorKind::ContextLengthExceeded,
-                       "prepared prompt exceeds Engine max_context " + std::to_string(max_context));
+                       runtime::context_length_message(tokens, max_context, exact));
 }
 
 std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages) {
@@ -1256,7 +1258,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
         if (encoded.input_ids.size() > prompt_context) {
-            throw_context_length_exceeded(impl_->max_context);
+            // The encode above stopped one token past the limit: count on to say how long it is.
+            const std::size_t limit = runtime::context_length_count_limit(impl_->max_context);
+            const std::size_t count =
+                impl_->tokenizer
+                    ->encode_with_boundaries(rendered.text, {}, {.max_tokens = limit},
+                                             rendered.literal_spans)
+                    .input_ids.size();
+            const std::size_t graft_tokens = impl_->max_context - prompt_context;
+            throw_context_length_exceeded(count + graft_tokens, impl_->max_context, count < limit);
         }
         result.token_ids                   = std::move(encoded.input_ids);
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
@@ -1341,7 +1351,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
                                         bool allow_prefix_identity) const {
     const auto start = Clock::now();
     if (token_ids.size() > impl_->max_context) {
-        throw_context_length_exceeded(impl_->max_context);
+        throw_context_length_exceeded(token_ids.size(), impl_->max_context);
     }
     (void)checked_token_count(token_ids.size());
     for (const TokenId token : token_ids) {
