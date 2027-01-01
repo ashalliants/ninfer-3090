@@ -867,6 +867,8 @@ are not fetched. It runs only when you press **Preview**, in a sandboxed frame s
 your chats, the API key or anything from this server, or load anything from the internet. So a page that needs a library from a
 CDN does not work there. Browsers have no rule against WebRTC; the preview takes it away, but a page built to get round
 that could still send out what you type into it. In Chrome a page stuck in a loop does not stop the chat: press **Close**.
+A running game uses the GPU too: one drawing 102 frames a second on the RTX 3090 that also ran the 27B slowed replies by
+9% (114 to 104 tokens/s).
 Its `localStorage` lasts until the page reloads, `alert` shows as a note and `confirm` always answers yes.
 
 ### History
@@ -3438,7 +3440,8 @@ key alone decides access.
   `--cors`.
 - **Sec-Fetch-Site**, under the same condition. A request a browser marks `cross-site` (a link,
   an image or a `no-cors` fetch from another site, some of which carry no `Origin`) is refused,
-  so a page elsewhere cannot make the router load, wake or evict a model. `same-origin`,
+  so a page elsewhere cannot make the router load, wake or evict a model. The browser pages themselves
+  (`/dashboard`, `/chat` and so on) hold no data and do open from a link on another site. `same-origin`,
   `same-site`, `none` (an address typed by the user) and no header at all pass. `same-site` means
   a page on another port or subdomain of the same site (`http://localhost:3000` calling
   `http://localhost:8080`): a request it sends with an `Origin` is still refused by the Origin

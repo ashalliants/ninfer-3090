@@ -679,9 +679,12 @@ void router_checks_host_and_origin() {
                    "a keyed router did not relay a request under another Host name");
         }
         const auto foreign = get("/v1/models", {{"Origin", "http://evil.example"}});
-        // A game in Chat's preview that reloads itself, and one that tries the server instead.
-        expect(get("/chat/preview", {{"Sec-Fetch-Site", "cross-site"}}).first == 200,
-               "a preview could not reload itself" + with);
+        // A link on another site to one of the pages, and a game in Chat's preview reloading
+        // itself.
+        for (const char* path : {"/dashboard", "/dashboard/history", "/chat", "/chat/preview"}) {
+            expect(get(path, {{"Sec-Fetch-Site", "cross-site"}}).first == 200,
+                   std::string(path) + " could not be opened from another site" + with);
+        }
         const auto cross   = get("/v1/models", {{"Sec-Fetch-Site", "cross-site"}});
         // A browser request from another site, relayed to the model.
         const auto relayed = get("/v1/echo?model=a", {{"Origin", "http://evil.example"},

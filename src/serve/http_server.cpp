@@ -257,11 +257,12 @@ bool reject_untrusted_request(const HostPolicy& policy, const ServeOptions& opti
         error.message = "Origin " + quoted(origin) +
                         " is another site; a server without --api-key accepts browser requests "
                         "only from its own origin (set --api-key or --cors to allow others)";
-    } else if (!(request.method == "GET" && request.path == preview_page().path) &&
+    } else if (!is_dashboard_request(request.method, request.path) &&
                !fetch_site_allowed(request.get_header_value("Sec-Fetch-Site"), has_key,
                                    options.enable_cors)) {
-        // A link, image or no-cors fetch from another site, which may carry no Origin. A preview
-        // counts as one, so it may load its own empty page again and nothing else.
+        // A link, image or no-cors fetch from another site, which may carry no Origin. The browser
+        // pages hold no data and may be linked to from anywhere. A preview counts as another site
+        // too, so this is also how it may load its own empty page again and nothing else.
         error.code    = "cross_site_request";
         error.message = "a request another site started is refused by a server without --api-key "
                         "(set --api-key or --cors to allow it)";
