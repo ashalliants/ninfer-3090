@@ -907,7 +907,9 @@ void HttpServer::attach(GenerationService& service) {
     attached_at_   = std::chrono::steady_clock::now();
     if (history_) {
         history_recorder_ = std::make_unique<HistoryRecorder>(
-            history_, public_model_id_, [&service] { return service.runtime_stats(); },
+            history_, public_model_id_,
+            options_.devices.empty() ? options_.device : options_.devices.front(),
+            [&service] { return service.runtime_stats(); },
             [this] { return metrics_.gpu_sample(); });
     }
     // Release: everything above must be visible to a handler that observes ready_ as true. This is

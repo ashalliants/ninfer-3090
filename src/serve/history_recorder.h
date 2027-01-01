@@ -22,7 +22,9 @@ public:
     using Stats = std::function<ninfer::RuntimeStats()>;
     using Gpu   = std::function<ninfer::GpuSample()>;
 
-    HistoryRecorder(std::shared_ptr<HistoryStore> store, std::string model, Stats stats, Gpu gpu);
+    // `device` tells apart the energy counters of models on different cards.
+    HistoryRecorder(std::shared_ptr<HistoryStore> store, std::string model, int device, Stats stats,
+                    Gpu gpu);
     ~HistoryRecorder(); // stops
 
     HistoryRecorder(const HistoryRecorder&)            = delete;
@@ -32,20 +34,26 @@ public:
     void failed(const RequestLogContext& context, const RequestFailure& failure);
     void rejected(const RequestRejectionLogContext& context);
 
-    // Samples on a thread of its own from here until stop(), which adds the last part interval.
+    // Adds a sample every `interval` on a thread of its own from here until stop(), which adds the
+    // last part interval.
     void start(std::chrono::milliseconds interval = std::chrono::seconds(kHistorySampleSeconds));
     void stop();
 
 private:
     // Adds what changed since the last call, if the model did any work.
     void sample();
+    // Takes the card's energy since the last call, if a request ran in that time.
+    void meter(const ninfer::RuntimeStats& now, const ninfer::GpuSample& gpu);
 
     std::shared_ptr<HistoryStore> store_;
     std::string model_;
+    int device_;
     Stats stats_;
     Gpu gpu_;
     ninfer::RuntimeStats last_;
+    ninfer::RuntimeStats metered_;
     std::optional<double> last_energy_;
+    std::optional<double> energy_; // taken, and not in a sample yet
     std::chrono::steady_clock::time_point last_time_;
     std::mutex mutex_;
     std::condition_variable changed_;

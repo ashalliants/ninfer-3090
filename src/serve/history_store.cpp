@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -491,6 +492,8 @@ struct HistoryStore::Impl {
     std::mutex reader_mutex;
     Connection reader;
 
+    std::mutex energy_mutex;
+    std::map<int, double> energy_claimed; // device -> the last reading given out
     std::mutex queue_mutex;
     std::condition_variable queue_changed;
     std::condition_variable written;
@@ -509,6 +512,19 @@ HistoryStore::~HistoryStore() = default;
 void HistoryStore::add(HistoryRequest request) { impl_->push(std::move(request)); }
 
 void HistoryStore::add(HistorySample sample) { impl_->push(std::move(sample)); }
+
+double HistoryStore::claim_energy(int device, double from, double to) {
+    std::lock_guard lock(impl_->energy_mutex);
+    double& claimed = impl_->energy_claimed[device];
+    // A counter that went back was reset (a driver restart): nothing before it compares.
+    if (to < from || to < claimed) {
+        if (to < from) { claimed = to; }
+        return 0.0;
+    }
+    const double start = std::max(from, claimed);
+    claimed            = to;
+    return to - start;
+}
 
 void HistoryStore::flush() {
     std::unique_lock lock(impl_->queue_mutex);
