@@ -39,6 +39,7 @@ value device
 value max-request-mib
 value response-store-max-records
 value response-store-max-mib
+value reply-replay-mib
 value context-cost-presets
 value chat-template
 prefer sleep-idle-seconds

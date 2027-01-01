@@ -278,7 +278,7 @@ void exposure_warning_cases() {
 void relay_drops_origin_and_credentials() {
     for (const char* dropped : {"Origin", "origin", "ORIGIN", "Authorization", "x-api-key",
                                 "X-Api-Key", "Sec-Fetch-Site", "sec-fetch-mode",
-                                "SEC-FETCH-DEST", "Sec-Fetch-User"}) {
+                                "SEC-FETCH-DEST", "Sec-Fetch-User", "Idempotency-Key"}) {
         check(dropped_when_relaying(dropped), std::string("relayed: ") + dropped);
     }
     for (const char* kept : {"Accept", "anthropic-version", "x-request-id", "Referer",

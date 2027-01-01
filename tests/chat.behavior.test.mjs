@@ -7,6 +7,8 @@
 //   * a second answer and an edited question keep the first ones, and the request follows the
 //     branch on show;
 //   * a page the model wrote: when it can be previewed, and what its frame may say back;
+//   * a lost connection: the reply is picked up where it is, on the same page or after a reload, and
+//     asked for again only if the question never arrived;
 //   * stopping, errors before and during the stream, and an answer that arrives while another chat
 //     is open.
 //
@@ -53,22 +55,25 @@ const plainReply = (text) => sse({ choices: [{ delta: { role: "assistant", conte
 
 const ALPHA = { id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } };
 async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
-  const ids = new Map(), asked = [], timers = [], replaced = [];
+  const ids = new Map(), asked = [], keys = [], collected = [], cancelled = [], timers = [], replaced = [];
   const $ = (id) => { if (!ids.has(id)) ids.set(id, new Node("div")); return ids.get(id); };
   const storage = new Map();
   async function fetchMock(url, init) {
     if (url === "/v1/models") {
       return { status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ data: list }) };
     }
-    const body = JSON.parse(init.body);
-    asked.push(body);
-    const r = await reply(body, asked.length, init.signal);
+    const key = init.headers["Idempotency-Key"];
+    if (url === "/v1/replies/cancel") { cancelled.push(key); return { status: 200, ok: true }; }
+    const again = url === "/v1/replies";
+    if (again) collected.push(key); else { asked.push(JSON.parse(init.body)); keys.push(key); }
+    const r = await reply(again ? null : asked.at(-1), again ? collected.length : asked.length, init.signal);
     if (r.status) return { status: r.status, ok: false, json: async () => r.body };
     const bytes = new TextEncoder().encode(typeof r === "string" ? r : r.text), cut = r.cut || bytes.length;
     let at = 0;
     return { status: 200, ok: true, body: { getReader: () => ({ read: async () => {
       if (at >= bytes.length) {
-        if (r.hang) await new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(new Error("aborted"))));
+        if (r.drop) throw new TypeError("network error");
+        if (r.hang) await new Promise((_, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason)));
         return { done: true };
       }
       at += cut;
@@ -78,12 +83,12 @@ async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
   const ctx = vm.createContext({
     document: { title: "", hidden: false, activeElement: null, body: new Node("body"), documentElement: new Node("html"), getElementById: $, createElement: (t) => new Node(t), createElementNS: (_, t) => new Node(t), addEventListener() {} },
     window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), innerHeight: 900, location: { hash, pathname: "/chat" }, history: { replaceState: (a, b, url) => replaced.push(url) },
-    localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
+    crypto, localStorage: { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k) },
     fetch: fetchMock, navigator: {}, URLSearchParams, Intl, TextDecoder, AbortController, console,
     setTimeout: (fn) => timers.push(fn), clearTimeout() {}, setInterval: () => 0, clearInterval() {},
   });
   vm.runInContext(source, ctx, { filename: "chat.html inline script" });
-  const page = { $, asked, timers, replaced, run: (code) => vm.runInContext(code, ctx), ctx,
+  const page = { $, asked, keys, collected, cancelled, timers, replaced, run: (code) => vm.runInContext(code, ctx), ctx,
     draw: async () => { await tick(); while (timers.length) timers.shift()(); await tick(); },
     say: async (text) => { $("text").value = text; $("composer").fire("submit"); await tick(60); } };
   await tick();
@@ -199,10 +204,10 @@ const tests = {
   },
   async "errors say what to do and are not sent back"() {
     const replies = [{ status: 400, body: { error: { message: "raw", code: "context_length_exceeded" } } }, sse(words("par"), { error: { message: "it broke" } }), sse(words("par")), { status: 401, body: {} }, plainReply("fine")];
-    const p = await open((b, n) => replies[n - 1]), last = () => byClass(p.$("column"), "note").at(-1).textContent;
+    const p = await open((b, n) => (b ? replies[n - 1] : { status: 404 })), last = () => byClass(p.$("column"), "note").at(-1).textContent;
     await p.say("a"); assert.match(last(), /longer than the model can take in/);
     await p.say("b"); assert.match(last(), /it broke/);
-    await p.say("c"); assert.match(last(), /connection ended/);
+    await p.say("c"); await p.draw(); assert.match(last(), /no longer has this reply/);
     await p.say("d"); assert.match(last(), /API key/); assert.equal(p.$("keybox").hidden, false);
     await label(p.$("column"), "Try again").at(-1).click(); await tick(60);
     assert.deepEqual(sent(p.asked[4]), ["u:a", "u:b", "a:par", "u:c", "a:par", "u:d"]);
@@ -412,6 +417,64 @@ tests["a fast model's thoughts stay up long enough to read, and its speed change
   assert.equal(q.run("[...running.values()][0].speed"), 100);
   q.run("beat()");
   assert.equal(q.run("[...running.values()][0].speed"), 140);
+};
+const thenDrops = (...events) => ({ text: sse(...events), drop: true });
+tests["a reply goes on where it was when the connection drops"] = async () => {
+  const seen = [], p = await open((b) => (b ? thenDrops({ choices: [{ delta: { reasoning_content: "hm" } }] }, words("half a ")) : sse({ choices: [{ delta: { reasoning_content: "hm" } }] }, words("half a "), words("loaf"), { choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]")));
+  await p.say("q");
+  seen.push(p.run("branch(chat).at(-1).text"));
+  p.run("drawReply(branch(chat).at(-1))");
+  assert.match(p.$("column").textContent, /Connection lost/);
+  await p.draw();
+  const m = p.run("branch(chat).at(-1)");
+  assert.deepEqual([...seen, m.text, m.thinking, m.end, m.problem, m.key], ["half a ", "half a loaf", "hm", "stop", undefined, undefined]);
+  assert.equal(p.asked.length, 1, "nothing was written twice");
+  assert.deepEqual(p.collected, p.keys);
+  assert.match(p.keys[0], /^[0-9a-f]{32}$/);
+  await p.say("next");
+  assert.notEqual(p.keys[1], p.keys[0]);
+};
+tests["a question that never arrived is asked again under the same key"] = async () => {
+  const p = await open((b, n) => { if (!b) return { status: 404 }; if (n === 1) throw new TypeError("Failed to fetch"); return plainReply("here"); });
+  await p.say("q"); await p.draw();
+  assert.match(p.$("column").textContent, /here/);
+  assert.deepEqual([p.asked.length, p.keys[0] === p.keys[1]], [2, true]);
+};
+tests["a server that stays away is reported, and time asleep does not count"] = async () => {
+  const p = await open(() => { throw new TypeError("Failed to fetch"); });
+  await p.say("q");
+  for (let i = 0; i < 3; i++) await p.draw();
+  assert.equal(p.run("running.size"), 1);
+  p.run("running.values().next().value.lostAt = 1; reconnectNow()"); await tick(60);
+  assert.equal(p.run("running.size"), 1, "waking up starts the clock again");
+  p.run("running.values().next().value.lostAt = 1"); await p.draw();
+  assert.match(p.$("column").textContent, /Could not reach the server/);
+};
+tests["a connection that went silent is replaced"] = async () => {
+  const p = await open((b) => (b ? { text: sse(words("one ")), hang: true } : plainReply("one two")));
+  p.ctx.setInterval = (fn) => { p.ctx.beat = fn; return 0; };
+  await p.say("q");
+  p.run("beat()"); await tick(60);
+  assert.equal(p.collected.length, 0);
+  p.run("running.values().next().value.heardAt -= 16000; beat()"); await tick(60); await p.draw();
+  assert.match(p.$("column").textContent, /one two/);
+  assert.equal(p.asked.length, 1);
+};
+tests["stopping tells the server, which would otherwise go on writing"] = async () => {
+  const p = await open(() => ({ text: sse(words("half a")), hang: true }));
+  await p.say("q");
+  p.$("composer").fire("submit"); await tick(60);
+  assert.deepEqual(p.cancelled, p.keys);
+};
+tests["a reply still being written when the page closed is picked up by the next visit"] = async () => {
+  for (const [answer, want] of [[plainReply("half a loaf"), ["half a loaf", "stop", undefined]], [{ status: 404 }, ["half", undefined, "The connection was lost, and the server no longer has this reply."]]]) {
+    const p = await open(() => answer);
+    await p.run('db.put("chats", { id: "c1", title: "t", updated: 1, leaf: "b", system: "", mood: "", messages: { a: { id: "a", parent: null, role: "user", text: "q" }, b: { id: "b", parent: "a", role: "assistant", text: "half", thinking: "", key: "kept", asked: 1 } } })');
+    await p.run("start()"); await tick(60);
+    const m = p.run('chats.get("c1").messages.b');
+    assert.deepEqual([m.text, m.end, m.problem && m.problem.text], want);
+    assert.deepEqual([p.collected, p.asked.length], [["kept"], 0]);
+  }
 };
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {

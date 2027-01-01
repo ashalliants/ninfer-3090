@@ -95,6 +95,10 @@ ninfer_add_test(ninfer_http_security_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_security.cpp"
   LIBRARIES ninfer_serve_security)
 
+ninfer_add_test(ninfer_idempotent_replies_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_idempotent_replies.cpp"
+  LIBRARIES ninfer_serve_replies)
+
 ninfer_add_test(ninfer_open_browser_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_open_browser.cpp"
   LIBRARIES ninfer_serve_open_browser)

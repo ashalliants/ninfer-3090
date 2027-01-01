@@ -278,6 +278,31 @@ bool reject_untrusted_request(const HostPolicy& policy, const ServeOptions& opti
     return true;
 }
 
+void refuse_reply(const httplib::Request& request, httplib::Response& response, int status,
+                  const std::string& code, const std::string& message) {
+    ApiError error;
+    error.status  = status;
+    error.type    = status >= 500 ? "server_error" : "invalid_request_error";
+    error.code    = code;
+    error.message = message;
+    ensure_http_request_id(request, response);
+    if (is_anthropic_path(request.path)) {
+        write_anthropic_error(response, error, response.get_header_value("request-id"));
+    } else {
+        write_openai_error(response, error);
+    }
+}
+
+void register_reply_routes(httplib::Server& server, IdempotentReplies& replies) {
+    server.Get("/v1/replies", [&replies](const httplib::Request& req, httplib::Response& res) {
+        replies.replay(req, res);
+    });
+    server.Post("/v1/replies/cancel",
+                [&replies](const httplib::Request& req, httplib::Response& res) {
+                    replies.cancel(req, res);
+                });
+}
+
 HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> logger,
                        std::shared_ptr<OpenAIResponsesStore> responses_store,
                        std::shared_ptr<AnthropicReasoningStore> reasoning_store,
@@ -297,7 +322,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
       operational_log_(logger),
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger),
                      options_.request_log_lossy_detail),
-      history_(std::move(history)) {
+      history_(std::move(history)),
+      replies_({.max_bytes = options_.reply_replay_bytes}, refuse_reply) {
     // cpp-httplib is thread-per-connection: a worker is held for a connection's whole
     // life, including the idle keep-alive window between requests. Sizing the pool to the
     // request-lifetime capacity alone lets idle pooled connections occupy every worker, at
@@ -450,10 +476,10 @@ void HttpServer::register_routes() {
     if (options_.enable_cors) {
         server_.set_default_headers(
             {{"Access-Control-Allow-Origin", "*"},
-             {"Access-Control-Expose-Headers", "x-request-id, request-id"},
+             {"Access-Control-Expose-Headers", "x-request-id, request-id, Idempotent-Replayed"},
              {"Access-Control-Allow-Headers",
               "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, "
-              "anthropic-user-profile-id"},
+              "anthropic-user-profile-id, Idempotency-Key"},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
         // request; answer it without auth so the actual GET/POST can carry the key.
@@ -502,7 +528,7 @@ void HttpServer::register_routes() {
         return httplib::Server::HandlerResponse::Unhandled;
     });
 
-    server_.set_exception_handler(
+    const auto write_failure =
         [this](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
             ensure_http_request_id(req, res);
             try {
@@ -547,7 +573,8 @@ void HttpServer::register_routes() {
                     write_openai_error(res, error);
                 }
             }
-        });
+        };
+    server_.set_exception_handler(write_failure);
 
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         const bool available = service_ != nullptr && service_->is_available();
@@ -600,13 +627,28 @@ void HttpServer::register_routes() {
     server_.Get(R"(/v1/models/(.+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_model(req, res);
     });
-    server_.Post("/v1/chat/completions",
-                 [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_chat_completions(req, res);
-                 });
-    server_.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
-        handle_responses(req, res);
-    });
+    // The requests that write a reply: with an Idempotency-Key each runs once (replies_).
+    const auto post_reply = [this, write_failure](
+                                const char* path,
+                                void (HttpServer::*handle)(const httplib::Request&,
+                                                           httplib::Response&)) {
+        server_.Post(path, [this, write_failure, handle](const httplib::Request& req,
+                                                         httplib::Response& res) {
+            replies_.answer(req, res,
+                            [this, write_failure, handle](const httplib::Request& request,
+                                                          httplib::Response& response) {
+                                try {
+                                    (this->*handle)(request, response);
+                                } catch (...) {
+                                    write_failure(request, response, std::current_exception());
+                                }
+                            });
+        });
+    };
+    post_reply("/v1/chat/completions", &HttpServer::handle_chat_completions);
+    post_reply("/v1/responses", &HttpServer::handle_responses);
+    post_reply("/v1/messages", &HttpServer::handle_messages);
+    register_reply_routes(server_, replies_);
     server_.Post("/v1/responses/input_tokens",
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_response_input_tokens(req, res);
@@ -635,9 +677,6 @@ void HttpServer::register_routes() {
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_count_tokens(req, res);
                  });
-    server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
-        handle_messages(req, res);
-    });
 }
 
 void HttpServer::handle_load(const httplib::Request&, httplib::Response& res) const {
@@ -945,6 +984,7 @@ bool HttpServer::listen() {
         // socket from two threads. Wait for that loop instead.
         const bool result =
             startup_listener_.joinable() ? await_startup_listener() : server_.listen_after_bind();
+        replies_.stop(); // before the caller destroys the service these requests run on
         stop_stats_reporter();
         return result;
     } catch (...) {
@@ -958,6 +998,7 @@ bool HttpServer::listen() {
             server_.stop();
             startup_listener_.join();
         }
+        replies_.stop();
         throw;
     }
 }
