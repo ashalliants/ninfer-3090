@@ -40,6 +40,7 @@ class Node {
   async fire(type, extra = {}) { for (const fn of this.listeners[type] || []) await fn({ key: "", preventDefault() {}, ...extra }); }
   click() { return this.fire("click"); }
   focus() {} select() {}
+  querySelectorAll(s) { const want = s.split(".").filter(Boolean); return this.all((n) => want.every((c) => n.classList.contains(c))); }   // .a.b only
   all(match) { return this.childNodes.flatMap((c) => (c instanceof Node ? [...(match(c) ? [c] : []), ...c.all(match)] : [])); }
 }
 const byClass = (n, cls) => n.all((x) => x.classList.contains(cls));
@@ -351,6 +352,15 @@ tests["code being written can be scrolled, and follows again from its end"] = as
   await scroll(100); draw(41, "\n```\n\nDone.");
   assert.equal(box.all((x) => x.tag === "pre")[0], pre);
   assert.deepEqual([at, box.classList.contains("open"), byClass(box, "more").map((b) => b.textContent)], [0, false, ["Show all 41 lines"]]);
+};
+tests["code still being written shows its newest line, in a list too"] = async () => {
+  const p = await open(), lines = (pad) => Array.from({ length: 40 }, (_, i) => pad + "line " + i).join("\n");
+  for (const text of ["```js\n" + lines(""), "1. Save this:\n\n   ```js\n" + lines("   ")]) {
+    p.ctx.text = text;
+    p.run("m = { id: 'm' + text.length, role: 'assistant', text }; replyNode(m); body = views.get(m.id).body; box = body.querySelectorAll('.code.open')[0]; seen = []; box.follow = (live) => seen.push(live)");
+    p.run("running.set(chat.id, { reply: m, shown: text.length, paces: [] }); drawReply(m); running.delete(chat.id); drawReply(m)");
+    assert.equal(p.run("seen.join()"), "true,false", text.slice(0, 12));
+  }
 };
 tests["a finished reply with a page offers it at the end, where the reader is"] = async () => {
   const foot = async (text) => { const p = await open(() => plainReply(text)); await p.say("q"); return [p, byClass(p.$("column"), "under").at(-1)]; };
