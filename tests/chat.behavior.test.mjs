@@ -247,6 +247,19 @@ tests["files the model cannot read are refused"] = async () => {
   assert.match((await add("c.png", "x", "image/png"))[1], /cannot see pictures/, "known before the model is loaded");
   assert.equal((await add("d.txt", "hello"))[0], 1);
 };
+tests["an older model list does not replace a newer one, and a saved key can be forgotten"] = async () => {
+  const p = await open(undefined, "#key=abc");
+  assert.deepEqual([p.$("keybox").hidden, p.$("keybox").classList.contains("needed")], [false, false]);
+  const held = [];
+  p.ctx.fetch = () => new Promise((r) => held.push((body, status = 200) => r({ status, ok: status === 200, headers: { get: () => null }, text: async () => JSON.stringify(body) })));
+  p.run("refreshModels(); refreshModels()");
+  held[1]({ data: [{ ...ALPHA, id: "new" }] }); await tick();
+  held[0]({}, 401); await tick();
+  assert.equal(p.run("models[0].id"), "new");
+  assert.equal(p.$("keybox").classList.contains("needed"), false);
+  p.$("forget-key").click(); held[2]({ data: [ALPHA] }); await tick();
+  assert.equal(p.$("keybox").hidden, true);
+};
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {
   try { await fn(); console.log("PASS " + name); } catch (e) { failed++; console.log("FAIL " + name + "\n  " + String(e.stack).split("\n").slice(0, 30).join("\n  ")); }

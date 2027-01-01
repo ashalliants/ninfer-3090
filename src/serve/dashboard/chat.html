@@ -163,7 +163,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
-    <button id="forget-key" type="button">Forget</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
   </div>
 </header>
 <math id="mathml" hidden></math>
@@ -777,13 +777,15 @@ $('wipe').addEventListener('click', async () => {
 });
 
 // ---- Models, and the page as a whole. ----------------------------------------------------------
-function needKey() { $('keybox').hidden = false; $('keybox').classList.add('needed'); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); }
+function needKey() { showKey(true); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); }
+let modelsSeq = 0;
 async function refreshModels() {
-  const r = await get('/v1/models', true);
+  const mine = ++modelsSeq, r = await get('/v1/models', true);
+  if (mine !== modelsSeq) return;   // a newer one is out, perhaps with another key
   modelsOk = r.status === 200 && !!r.body && Array.isArray(r.body.data);
   if (r.status === 401) { needKey(); return; }
   if (!modelsOk) { setStatus(r.status === 503 ? 'warning' : 'critical', r.status === 0 ? 'Cannot reach the server' : r.status === 503 ? 'The model is still loading' : errorText(r)); return; }
-  $('keybox').hidden = true;
+  showKey(false);
   setStatus('good', 'Ready');
   const next = [];
   for (const m of r.body.data) {

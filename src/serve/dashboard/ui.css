@@ -80,6 +80,7 @@ button:hover { border-color: var(--muted); }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 @media (max-width: 640px) { .key { margin-left: 0; width: 100%; } .key input { flex: 1; width: auto; min-width: 0; } }
 .key.needed input { border-color: var(--critical); }
+.key:not(.needed) input, .key:not(.needed) #use-key { display: none; }
 .panel { padding: 14px; position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 3px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 6px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }

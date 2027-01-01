@@ -227,7 +227,7 @@ body.display:not(.cursor-idle) #exit-display { display: block; }
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
-    <button id="forget-key" type="button">Forget</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
   </div>
 </header>
 
@@ -1740,7 +1740,7 @@ function renderConnect() {
     : alias ? 'Uses the model name ' + alias + ', which the server turns into ' + extraText + ' for clients that cannot send it. '
     : NO_EXTRA_FIELDS[kind] + ' cannot add ' + extraText + ' to its requests, so it gets the model without that choice. Use the curl, Python, Continue or JSON snippet for it. ';
   show('connect-hint', extraHint + (SNIPPET_HINTS[kind] ? SNIPPET_HINTS[kind] + ' ' : '') + (apiKey
-    ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget removes it.'
+    ? 'Uses the API key saved in this browser, so treat copied snippets like a password. Forget key removes it.'
     : 'Enter the server key above (Use key) to fill it in, or replace YOUR_API_KEY yourself. A server started without --api-key accepts any value.'));
 }
 
@@ -1808,10 +1808,7 @@ async function tick() {
     samples = samples.filter((s) => s.t >= now - HISTORY_S * 1000);
     const results = [metrics, load, slots];
     const failed = results.find((r) => r.status !== 200);
-    // A server without a key has no use for the field; with one saved it is where to forget it.
-    const refused = results.some((r) => r.status === 401);
-    $('keybox').hidden = !refused && !apiKey;
-    $('keybox').classList.toggle('needed', refused);
+    showKey(results.some((r) => r.status === 401));
     let live = false;
     if (results.some((r) => r.status === 0)) {
       setStatus('critical', 'Cannot reach the server');

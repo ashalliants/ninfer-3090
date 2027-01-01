@@ -140,6 +140,13 @@ $('key').addEventListener('keydown', (e) => { if (e.key === 'Enter') useKey(); }
 $('forget-key').addEventListener('click', () => { $('key').value = ''; useKey(); });
 if (apiKey) $('key').placeholder = 'Key saved in this browser';
 
+// The field shows when the server wants a key. With one saved only its Forget button does, and
+// without either nothing.
+function showKey(wanted) {
+  $('keybox').hidden = !wanted && !apiKey;
+  $('keybox').classList.toggle('needed', wanted);
+}
+
 // The launch scripts print a link ending in #key=...: the part after # stays in the browser and is
 // never sent to the server. Saves that key in this browser; the page then drops it from the address.
 function takeKey(params) {

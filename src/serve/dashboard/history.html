@@ -127,7 +127,7 @@ button.sq { cursor: pointer; } button.sq:hover, .sq.cellh:hover { outline: 2px s
   <div class="key" id="keybox" hidden>
     <input id="key" type="password" autocomplete="off" placeholder="API key (if the server has one)" aria-label="API key">
     <button id="use-key" type="button">Use key</button>
-    <button id="forget-key" type="button">Forget</button>
+    <button id="forget-key" type="button" title="Remove the API key saved in this browser">Forget key</button>
   </div>
 </header>
 
@@ -269,7 +269,7 @@ async function timeline(p) {
 function showOnly(id) { for (const x of ['off', 'none', 'page']) $(x).hidden = x !== id; }
 function showProblem(r) {
   if (r.status === 404 && r.body && r.body.error && r.body.error.code === 'history_disabled') { setStatus('', 'History is off'); showOnly('off'); return; }
-  if (r.status === 401) { $('keybox').hidden = false; $('keybox').classList.add('needed'); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); return; }
+  if (r.status === 401) { showKey(true); setStatus('critical', apiKey ? 'The API key was refused' : 'This server needs its API key'); return; }
   setStatus(r.status === 503 ? 'warning' : 'critical', r.status === 0 ? 'Cannot reach the server' : errorText(r));
 }
 
@@ -282,7 +282,7 @@ async function refresh(quiet) {
     if (s.status !== 200) throw s;
     if (mine !== seq) return;
     summary = s.body;
-    $('keybox').hidden = true;
+    showKey(false);
     setStatus('good', 'Recording');
     if (!summary.since_ms) { showOnly('none'); return; }
     const now = Date.now(), p = period(now);
