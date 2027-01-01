@@ -279,7 +279,12 @@ void sharing(const TempDir& dir) {
     two.flush();
     check(Json::parse(one.summary(0))["totals"]["requests"] == 1000,
           "sharing: two servers on one file lose nothing");
+    // A backup tool, say, still reading the file does not make clearing fail.
+    sqlite3* reader = nullptr;
+    sqlite3_open(path.c_str(), &reader);
+    sqlite3_exec(reader, "BEGIN; SELECT count(*) FROM requests", nullptr, nullptr, nullptr);
     one.clear();
+    sqlite3_close(reader);
     const Json empty = Json::parse(two.summary(0));
     check(empty["totals"]["requests"] == 0 && empty["file"]["requests"] == 0 &&
               empty["since_ms"].is_null() && empty["records"].empty(),

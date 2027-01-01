@@ -130,6 +130,8 @@ const tests = {
     assert.equal(old.params("/v1/history/timeline").length, 2);
     assert.match(text(old.$("figures")), /same as before/);
     assert.doesNotMatch(text(young.$("figures")), /same as before|▲|▼/);
+    const from = old.run("view.p.from - (view.p.to - view.p.from)"), late = await open((SUMMER - from - 3600000) / DAY);
+    assert.doesNotMatch(text(late.$("figures")), /same as before|▲|▼/, "an hour short");
   },
   async "a click on a column zooms to it, and back out"() {
     const p = await open(40, {}, "#range=30d");

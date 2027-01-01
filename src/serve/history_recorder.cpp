@@ -125,9 +125,13 @@ void HistoryRecorder::meter(const ninfer::RuntimeStats& now, const ninfer::GpuSa
     const bool worked = now.running_requests != 0 || metered_.running_requests != 0 ||
                         now.computed_prefill_tokens != metered_.computed_prefill_tokens ||
                         now.generated_tokens != metered_.generated_tokens;
-    if (worked && gpu.energy_joules && last_energy_) {
-        energy_ = energy_.value_or(0.0) +
-                  store_->claim_energy(device_, *last_energy_, *gpu.energy_joules);
+    if (gpu.energy_joules && last_energy_) {
+        // The store hears of a counter that went back even between requests.
+        const bool reset = *gpu.energy_joules < *last_energy_;
+        if (worked || reset) {
+            const double joules = store_->claim_energy(device_, *last_energy_, *gpu.energy_joules);
+            if (worked) { energy_ = energy_.value_or(0.0) + joules; }
+        }
     }
     metered_     = now;
     last_energy_ = gpu.energy_joules;

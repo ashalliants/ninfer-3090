@@ -323,7 +323,7 @@ async function refresh(quiet) {
     if (mine !== seq) return;
     view = { p, bucket: now_.bucket, rows: fill(now_, p), total: sumUp(now_.rows),
       // Only a period recorded from its start is worth comparing with.
-      earlier: earlier && summary.since_ms <= before.from + before.bucket ? sumUp(earlier.rows) : null };
+      earlier: earlier && summary.since_ms <= before.from ? sumUp(earlier.rows) : null };
     showOnly('page');
     renderAll();
     renderRequests(list.body, false);

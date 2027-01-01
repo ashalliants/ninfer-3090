@@ -224,6 +224,25 @@ void recorder(const TempDir& dir) {
     store->flush();
     check(Json::parse(store->summary(0))["totals"]["energy"] == 1400.0,
           "recorder: no row without work to show");
+
+    // The counter starts over between requests: what follows still counts.
+    {
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
+        gpu.energy_joules = 100.0;
+        out.start(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        out.stop();
+    }
+    {
+        HistoryRecorder out(store, "alpha", 0, [&] { return stats; }, [&] { return gpu; });
+        stats.generated_tokens += 10;
+        gpu.energy_joules = 150.0;
+        out.start(std::chrono::hours(1));
+        out.stop();
+    }
+    store->flush();
+    check(Json::parse(store->summary(0))["totals"]["energy"] == 1450.0,
+          "recorder: energy after the counter started over");
 }
 
 } // namespace
