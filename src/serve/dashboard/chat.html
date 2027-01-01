@@ -34,7 +34,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .chat-row .act:hover { color: var(--text); }
 .chat-row:hover .act, .chat-row:focus-within .act, .chat-row.on .act { opacity: 1; }
 .chat-row input { margin: 2px; }
-.busy-dot { width: 7px; height: 7px; margin-right: 8px; flex: none; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.busy-dot { width: 7px; height: 7px; margin-right: 8px; flex: none; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; } .on .busy-dot { animation: none; }
 @keyframes pulse { 50% { opacity: 0.25; } }
 #btn-side { display: none; }
 #shade { display: none; }
@@ -62,23 +62,19 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 .writing + .state { margin-top: 12px; } .state .state { min-width: 0; }
 .state .bar { width: 160px; height: 6px; border-radius: 3px; background: var(--series-fill); overflow: hidden; }
 .state .bar i { display: block; height: 100%; background: var(--bar-read); border-radius: 3px; transition: width 0.25s linear; }
-/* What the model is doing, as nine cores at work. Only opacity and transform move, so the card that is
-   busy with the reply has next to nothing to draw. */
+/* What the model is doing, as nine cores at work. Smooth movement makes the browser draw at the screen's
+   full rate, on the card that is busy with the reply: 1.4% of its speed when measured. So only waiting
+   and reading move smoothly. Once words or thoughts arrive, drawState moves the cores in the same few
+   frames a second that draw the words. */
 .chip { display: inline-grid; grid-template-columns: repeat(3, 5px); gap: 2px; flex: none; padding: 3px; border-radius: 4px; background: var(--raised); --c: var(--accent); }
-.chip i { width: 5px; height: 5px; border-radius: 1px; background: var(--c); opacity: 0.25; animation: core 1.5s ease-in-out infinite; }
+.chip i { width: 5px; height: 5px; border-radius: 1px; background: var(--c); opacity: 0.28; }
+.chip[data-mode="wait"] i, .chip[data-mode="read"] i { animation: core 1.5s ease-in-out infinite; }
 @keyframes core { 0%, 80%, 100% { opacity: 0.28; transform: scale(0.8); } 20%, 45% { opacity: 1; transform: none; } }
-.chip i:nth-child(2), .chip i:nth-child(4) { animation-delay: 0.14s; } .chip i:nth-child(3), .chip i:nth-child(5), .chip i:nth-child(7) { animation-delay: 0.28s; }
-.chip i:nth-child(6), .chip i:nth-child(8) { animation-delay: 0.42s; } .chip i:nth-child(9) { animation-delay: 0.56s; }
+.chip[data-mode="wait"] i:nth-child(2), .chip[data-mode="wait"] i:nth-child(4) { animation-delay: 0.14s; } .chip[data-mode="wait"] i:nth-child(3), .chip[data-mode="wait"] i:nth-child(5), .chip[data-mode="wait"] i:nth-child(7) { animation-delay: 0.28s; }
+.chip[data-mode="wait"] i:nth-child(6), .chip[data-mode="wait"] i:nth-child(8) { animation-delay: 0.42s; } .chip[data-mode="wait"] i:nth-child(9) { animation-delay: 0.56s; }
 .chip[data-mode="read"] { --c: var(--bar-read); } .chip[data-mode="read"] i { animation-duration: 0.9s; }
-.chip[data-mode="read"] i:nth-child(3n+1) { animation-delay: 0s; } .chip[data-mode="read"] i:nth-child(3n+2) { animation-delay: 0.15s; } .chip[data-mode="read"] i:nth-child(3n) { animation-delay: 0.3s; }
-.chip[data-mode="think"] i { animation-duration: 1.2s; } .chip[data-mode="think"] i:nth-child(5) { animation: pulse 2.4s ease-in-out infinite; opacity: 0.9; }
-.chip[data-mode="think"] i:nth-child(1) { animation-delay: 0s; } .chip[data-mode="think"] i:nth-child(2) { animation-delay: 0.15s; } .chip[data-mode="think"] i:nth-child(3) { animation-delay: 0.3s; }
-.chip[data-mode="think"] i:nth-child(6) { animation-delay: 0.45s; } .chip[data-mode="think"] i:nth-child(9) { animation-delay: 0.6s; } .chip[data-mode="think"] i:nth-child(8) { animation-delay: 0.75s; }
-.chip[data-mode="think"] i:nth-child(7) { animation-delay: 0.9s; } .chip[data-mode="think"] i:nth-child(4) { animation-delay: 1.05s; }
-.chip[data-mode="write"] { --c: var(--bar-write); } .chip[data-mode="write"] i { animation-duration: 0.9s; } .chip[data-mode="write"][data-pace="fast"] i { animation-duration: 0.5s; } .chip[data-mode="write"][data-pace="wild"] i { animation-duration: 0.28s; }
-.chip[data-mode="write"] i:nth-child(1) { animation-delay: -0.31s; } .chip[data-mode="write"] i:nth-child(2) { animation-delay: -0.07s; } .chip[data-mode="write"] i:nth-child(3) { animation-delay: -0.52s; }
-.chip[data-mode="write"] i:nth-child(4) { animation-delay: -0.18s; } .chip[data-mode="write"] i:nth-child(5) { animation-delay: -0.66s; } .chip[data-mode="write"] i:nth-child(6) { animation-delay: -0.4s; }
-.chip[data-mode="write"] i:nth-child(7) { animation-delay: -0.59s; } .chip[data-mode="write"] i:nth-child(8) { animation-delay: -0.25s; } .chip[data-mode="write"] i:nth-child(9) { animation-delay: -0.12s; }
+.chip[data-mode="read"] i:nth-child(3n+2) { animation-delay: 0.15s; } .chip[data-mode="read"] i:nth-child(3n) { animation-delay: 0.3s; }
+.chip[data-mode="write"] { --c: var(--bar-write); }
 .pace { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; } .pace i { width: 3px; border-radius: 1px 1px 0 0; background: var(--bar-write); }
 .pace i:last-child { animation: grow 0.3s ease-out; transform-origin: bottom; } @keyframes grow { from { transform: scaleY(0); } }
 .peek { min-width: 0; max-width: 46ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-style: italic; font-size: 13px; animation: rise 0.25s ease-out; }
@@ -122,7 +118,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; } }
 :root[data-theme="dark"], :root[data-theme="terminal"], :root[data-theme="synthwave"] { --hl-k: #c0a5ff; --hl-s: #8fdca4; --hl-n: #f5b06b; --hl-f: #7cc9f2; }
 .hl-k { color: var(--hl-k); } .hl-s { color: var(--hl-s); } .hl-n { color: var(--hl-n); } .hl-f { color: var(--hl-f); } .hl-c { color: var(--text-2); font-style: italic; }
-.writing > :last-child::after { content: ''; display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -2px; background: var(--accent); animation: pulse 1s steps(2) infinite; }
+.writing > :last-child::after { content: ''; display: inline-block; width: 7px; height: 1em; margin-left: 3px; vertical-align: -2px; background: var(--accent); }
 .writing > .code:last-child::after, .writing > .table:last-child::after { display: none; }
 
 /* A chat with nothing in it yet. */
@@ -145,6 +141,7 @@ header { padding: 12px 20px; margin: 0; border-bottom: 1px solid var(--border); 
 /* A light runs along the top edge while a reply is on its way. */
 .run { position: absolute; left: 14px; right: 14px; top: -1px; height: 2px; overflow: hidden; opacity: 0; transition: opacity 0.3s; pointer-events: none; }
 .run::before { content: ''; position: absolute; inset: 0 auto 0 0; width: 30%; background: linear-gradient(90deg, transparent, var(--accent), transparent); transform: translateX(-100%); }
+/* Until the first words: see .chip. */
 .busy .run { opacity: 1; } .busy .run::before { animation: run 1.8s ease-in-out infinite; } @keyframes run { to { transform: translateX(340%); } }
 .controls .go:active { transform: scale(0.95); }
 .composer textarea { display: block; width: 100%; border: 0; outline: 0; resize: none; background: none; color: var(--text); font: 15px/1.5 inherit; font-family: inherit; max-height: 40vh; padding: 2px; }
@@ -246,7 +243,7 @@ textarea:focus-visible, select:focus-visible, summary:focus-visible { outline: 2
 /*@include markdown.js*/
 const MODEL_STORE = 'ninfer-chat-model', EFFORT_STORE = 'ninfer-chat-effort';
 const BEST_STORE = 'ninfer-chat-best';
-const DRAW_MS = 45, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
+const DRAW_MS = 66, CATCH_UP_MS = 300, SAVE_MS = 2000, MAX_TEXT = 1 << 20, MAX_PICTURE = 8 << 20, MAX_SIDE = 4096;
 
 const IDEAS = [
   ['🎮', 'Write me a tiny game', 'One HTML file I can save and play', 'Write a small, polished browser game in a single HTML file with no external libraries. Pick something fun and surprising, and tell me the controls.'],
@@ -481,11 +478,12 @@ function editNode(m) {
 
 function replyNode(m) {
   const box = el('article', 'msg reply'), think = el('details', 'think'), sum = el('summary'), thoughts = el('div', 'prose'), body = el('div', 'prose'), state = el('div', 'state'), under = el('div'), chip = el('span', 'chip'), words = el('span', 'state');
-  for (let i = 0; i < 9; i++) chip.append(el('i'));
+  const cores = Array.from({ length: 9 }, () => el('i'));
+  chip.append(...cores);
   chip.setAttribute('aria-hidden', 'true'); state.append(chip, words);
   think.append(sum, thoughts);
   box.append(el('h3', 'sr', 'Reply'), think, body, state, under);
-  const view = { box, think, sum, thoughts, body, state, chip, words, under, drawn: new Map() };
+  const view = { box, think, sum, thoughts, body, state, chip, cores, words, under, drawn: new Map() };
   views.set(m.id, view);
   // Thoughts are drawn only once they are opened: they can be far longer than the reply.
   think.addEventListener('toggle', () => { if (think.open) drawMarkdown(view, thoughts, m.thinking || ''); });
@@ -510,7 +508,7 @@ function drawReply(m) {
   const live = running.get(chat.id), now = live && live.reply === m ? live : null;
   v.think.hidden = !m.thinking;
   if (m.thinking) {
-    v.sum.textContent = now && !m.text ? 'Thinking… ' + seconds(Date.now() - now.thoughtFrom) : 'Thought for ' + seconds(m.thinkMs || 0);
+    v.sum.textContent = now && !m.text ? 'Thinking… ' + seconds(Date.now() - now.thoughtFrom) + (now.speed ? ' · ' + nf0.format(now.speed) + ' tokens/s' : '') : 'Thought for ' + seconds(m.thinkMs || 0);
     if (v.think.open) drawMarkdown(v, v.thoughts, m.thinking);
   }
   const text = m.text || '';
@@ -562,6 +560,7 @@ function wetInk(body) {
   }
 }
 
+const ROUND = [0, 0.125, 0.25, 0.875, 0.5, 0.375, 0.75, 0.625, 0.5], SCATTER = [0.34, 0.08, 0.58, 0.2, 0.73, 0.44, 0.66, 0.28, 0.9];
 // What is happening right now, in the reader's words.
 function drawState(v, m, now) {
   const waited = Date.now() - now.from, p = now.progress, out = [];
@@ -575,7 +574,6 @@ function drawState(v, m, now) {
     // The thought before the one being written: whole, so it can be read.
     const thought = m.thinking.slice(-600).split(/\n+|(?<=[.?!]) +/).map((x) => x.replace(/^[\s#>*-]+|[*`]/g, '').trim()).filter((x) => x.length > 12).slice(-2)[0];
     if (thought && !v.think.open) { const peek = el('span', 'peek', thought); peek.setAttribute('aria-hidden', 'true'); out.push(peek); }
-    else if (now.speed) out.push(el('span', '', nf0.format(now.speed) + ' tokens/s'));
   } else if (p && p.total > 2000 && p.processed < p.total) {
     mode = 'read';
     const bar = el('span', 'bar'), fill = el('i');
@@ -583,8 +581,12 @@ function drawState(v, m, now) {
     out.push(el('span', '', 'Reading'), bar, el('span', '', nf0.format(p.processed) + ' of ' + nf0.format(p.total) + ' tokens'));
   } else if (waited > 2500) out.push(el('span', '', (now.opened ? 'Starting' : now.loads ? 'Loading the model. A big one can take a minute' : 'Waiting for the model') + ' · ' + seconds(waited)));
   if (v.chip.dataset.mode !== mode) v.chip.dataset.mode = mode;
-  const pace = now.speed > 120 ? 'wild' : now.speed > 50 ? 'fast' : 'easy';
-  if (v.chip.dataset.pace !== pace) v.chip.dataset.pace = pace;
+  if (mode === 'write' || mode === 'think') {
+    $('composer').classList.remove('busy');
+    // Thinking goes round the edge. Writing flickers, faster for a faster reply.
+    const turn = Date.now() / (mode === 'think' ? 1200 : Math.max(300, Math.min(900, 45000 / (now.speed || 50))));
+    if (moving()) v.cores.forEach((c, i) => { c.style.opacity = 0.28 + 0.72 * Math.max(0, Math.cos(2 * Math.PI * (turn - (mode === 'think' ? ROUND : SCATTER)[i]))); });
+  }
   // Only redrawn when what it says changes, so nothing starts moving again for no reason.
   const key = mode + out.map((n) => n.textContent + n.className).join('|') + (p ? p.processed : '') + (mode === 'write' ? now.paces.join() : '');
   if (v.words.dataset.key !== key) { v.words.dataset.key = key; v.words.replaceChildren(...out); }
@@ -809,7 +811,7 @@ window.addEventListener('drop', (e) => { if (!hasFiles(e)) return; e.preventDefa
 function renderControls() {
   const busy = running.has(chat.id), go = $('go');
   go.textContent = busy ? '■ Stop' : 'Send';
-  $('composer').classList.toggle('busy', busy);
+  $('composer').classList.toggle('busy', busy && !running.get(chat.id).reply.firstMs);
   go.title = busy ? 'Stop this reply (Esc)' : 'Send (Enter). Shift+Enter starts a new line.';
   go.disabled = !busy && !$('text').value.trim() && !tray.length;
   $('btn-style').classList.toggle('set', !!(chat.system.trim() || chat.mood));

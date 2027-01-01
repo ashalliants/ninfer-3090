@@ -816,8 +816,9 @@ chart.
 of, one rail per lane, at the speed each lane really ran over the last second. Point at a rail for its request and click it
 for the details. It counts every token written since the server started, keeps the best speed this browser has seen
 (a five-second average) and says so when it is beaten. The animation is drawn by the browser, usually on the same GPU as the model, so it
-runs at 30 frames a second only while something moves, and not at all in a background tab. **Pause animation** stops it
-for good, and a system set to reduced motion gets a still picture.
+runs at 30 frames a second only while something moves, and not at all in a background tab. While a model writes, watching it costs about 1% of
+the speed (27B on an RTX 3090 that also draws the screen). **Pause animation** stops it for good, here and on the other pages,
+and a system set to reduced motion gets a still picture.
 
 **Themes.** Light, dark or whatever the system uses, plus Terminal and Synthwave for fun. The choice holds for all three pages.
 
@@ -855,8 +856,8 @@ another browser or device does not see them. Clearing the browser's site data de
 as a file** writes one as Markdown. The server still sees each request, as from any client.
 
 While a reply is on its way, a small chip shows whether the model is waiting, reading, thinking or writing, with its
-latest thought or its speed beside it. New words are let out evenly, about a third of a second behind the server. All of this
-stops with **Pause animation** on the live page, or with the system's own "reduce motion" setting.
+latest thought or its speed beside it. New words are let out evenly, about a third of a second behind the server. Watching it
+costs about 0.6% of the speed (same card and model). All of this stops with **Pause animation** on the live page, or with the system's own "reduce motion" setting.
 
 The page is an ordinary client of `/v1/chat/completions` and needs the same API key as the
 [dashboard](#dashboard). What a model writes is shown as text and never run as markup, and pictures a reply links to
