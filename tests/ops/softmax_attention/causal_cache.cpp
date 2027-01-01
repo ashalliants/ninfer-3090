@@ -3502,6 +3502,18 @@ int run_rk4v4_long_window_cases() {
     failures += run_batch_case(geometry, kPlanRk4v4,
                                {8, {20011, 300, 12000}, {8, 5, 0}, {2, 0, 1},
                                 MappingPattern::Fragmented, 1406u});
+    // Short prompts past the verify widths, each side of where eight-column chunks hand over to the
+    // prompt kernel, with a replayed graph, the cached entry and a partly live row.
+    failures += run_a1_case(geometry, kPlanRk4v4, {17, 8181, 8198, 1411u}, MappingPattern::Offset);
+    failures += run_a1_case(geometry, kPlanRk4v4, {17, 8182, 8199, 1412u}, MappingPattern::Offset);
+    failures += run_a1_case(geometry, kPlanRk4v4, {24, 9000, 9024, 1413u}, MappingPattern::Fragmented);
+    failures += run_a1_case(geometry, kPlanRk4v4, {25, 9000, 9025, 1414u}, MappingPattern::Fragmented);
+    failures += run_a1_case(geometry, kPlanRk4v4, {33, 24600, 24633, 1415u, false, true},
+                            MappingPattern::Fragmented);
+    failures += run_a3_case(geometry, kPlanRk4v4, {48, 41000, 41048, 1416u}, MappingPattern::Fragmented);
+    failures += run_a1_case(geometry, kPlanRk4v4, {56, 82000, 82056, 1417u}, MappingPattern::Fragmented);
+    failures += run_batch_case(geometry, KvCacheStorage::RotatedLloyd4KeyInt4Value,
+                               {40, {25000}, {19}, {0}, MappingPattern::Fragmented, 1418u}, 40000);
     return failures;
 }
 
