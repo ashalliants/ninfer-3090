@@ -81,8 +81,9 @@ function saveFile(name, text, type) {
 // A short message at the bottom of the page, with one optional button ("Undo"). A newer one
 // replaces it.
 let toastNode = null;
+function dismissToast() { if (toastNode) toastNode.remove(); }
 function toast(text, action, run) {
-  if (toastNode) toastNode.remove();
+  dismissToast();
   const box = toastNode = el('div', 'toast');
   box.setAttribute('role', 'status');
   box.append(el('span', '', text));

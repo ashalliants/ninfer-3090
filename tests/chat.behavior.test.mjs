@@ -50,13 +50,14 @@ const words = (text, more) => ({ choices: [{ delta: { content: text }, ...more }
 const plainReply = (text) => sse({ choices: [{ delta: { role: "assistant", content: "" } }] }, words(text), { choices: [{ delta: {}, finish_reason: "stop" }] },
   { choices: [], usage: { prompt_tokens: 30, completion_tokens: 10 }, timings: { predicted_per_second: 88, predicted_n: 10 } }, "[DONE]");
 
-async function open(reply = () => plainReply("ok"), hash = "") {
+const ALPHA = { id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } };
+async function open(reply = () => plainReply("ok"), hash = "", list = [ALPHA]) {
   const ids = new Map(), asked = [], timers = [];
   const $ = (id) => { if (!ids.has(id)) ids.set(id, new Node("div")); return ids.get(id); };
   const storage = new Map();
   async function fetchMock(url, init) {
     if (url === "/v1/models") {
-      return { status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ data: [{ id: "alpha", context_length: 100, architecture: { input_modalities: ["text", "image"] } }] }) };
+      return { status: 200, ok: true, headers: { get: () => null }, text: async () => JSON.stringify({ data: list }) };
     }
     const body = JSON.parse(init.body);
     asked.push(body);
@@ -226,6 +227,25 @@ const tests = {
     assert.equal(p.run("chats.size"), 1);
     assert.match(p.$("column").textContent, /keep me/);
   },
+};
+tests["deleting every chat takes Undo with it"] = async () => {
+  const p = await open();
+  await p.say("one"); p.$("new").click(); await p.say("two");
+  label(p.$("list"), "✕")[0].click(); await tick();
+  const undo = () => label(p.ctx.document.body, "Undo").length;
+  assert.equal(undo(), 1);
+  await p.$("wipe").click(); assert.equal(p.run("chats.size"), 1, "the first click only asks");
+  await p.$("wipe").click(); await tick();
+  assert.deepEqual([p.run("chats.size"), undo()], [0, 0]);
+};
+tests["files the model cannot read are refused"] = async () => {
+  const text = { ...ALPHA, id: "blind", architecture: { input_modalities: ["text"] }, status: { value: "unloaded" } };
+  const p = await open(undefined, "", [text]);
+  const add = async (name, body, type = "") => { p.ctx.files = [{ name, type, size: body.length, text: async () => body }]; await p.run("addFiles(files)"); return [p.run("tray.length"), byClass(p.ctx.document.body, "toast").map((t) => t.textContent).join()]; };
+  assert.match((await add("a.pdf", "%PDF-1.4 all ascii"))[1], /not something the model can read/);
+  assert.match((await add("b.bin", "x".repeat(30000) + "\0"))[1], /not something the model can read/);
+  assert.match((await add("c.png", "x", "image/png"))[1], /cannot see pictures/, "known before the model is loaded");
+  assert.equal((await add("d.txt", "hello"))[0], 1);
 };
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {

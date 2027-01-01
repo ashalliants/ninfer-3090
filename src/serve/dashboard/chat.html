@@ -673,7 +673,8 @@ async function addFiles(files) {
     }
     const text = file.size <= MAX_TEXT ? await file.text() : null;
     if (text === null) toast('"' + file.name + '" is too big. Text files up to 1 MB work.');
-    else if (/\0|\ufffd/.test(text.slice(0, 20000))) toast('"' + file.name + '" is not something the model can read. Pictures and plain text files work, so copy the text out and paste it instead.');
+    // A PDF can be all plain characters and still say nothing to a model.
+    else if (/\0|\ufffd/.test(text) || text.startsWith('%PDF-') || file.type === 'application/pdf') toast('"' + file.name + '" is not something the model can read. Pictures and plain text files work, so copy the text out and paste it instead.');
     else tray.push({ id: newId(), name: file.name, text });
   }
   renderTray(); $('text').focus();
@@ -767,6 +768,7 @@ $('wipe').addEventListener('click', async () => {
   if (Date.now() > wipeArmed) { wipeArmed = Date.now() + 5000; $('wipe').textContent = 'Click again to delete ' + (chats.size === 1 ? 'your chat' : 'all ' + chats.size + ' chats') + ' for good'; setTimeout(() => { if (Date.now() >= wipeArmed) calm(); }, 5100); return; }
   calm();
   for (const r of running.values()) r.abort.abort();
+  dismissToast();   // its Undo would bring one back
   const ids = [...chats.keys()];
   chats.clear();
   for (const id of ids) await db.del('chats', id);
@@ -786,8 +788,6 @@ async function refreshModels() {
   const next = [];
   for (const m of r.body.data) {
     const about = { state: m.status && m.status.value, context: m.context_length || 0, pictures: !!(m.architecture && (m.architecture.input_modalities || []).includes('image')) };
-    // A router cannot say what a model that is not loaded can see, so pictures are let through.
-    if (about.state && about.state !== 'loaded') about.pictures = true;
     for (const id of [m.id, ...(Array.isArray(m.aliases) ? m.aliases : [])]) next.push({ id: String(id), ...about });
   }
   const before = JSON.stringify(models);
