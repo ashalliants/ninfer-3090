@@ -4,6 +4,8 @@
 //   wiring     A centred rk4v4 cache, with zero means and with the bundled ones, scores a text like a
 //              BF16 cache does on the prefill, decode and verify routes: every write of the text
 //              cache and every read of the output goes through the mapping.
+//   transform  The same with a KV transform (execution/kv_transform.h) whose matrices are not symmetric, and
+//              CUDA graphs on and off give the same tokens with MTP.
 //   bundled    "auto" on rk4v4 finds the means shipped for qwen3.8-27b and reports them; CUDA
 //              graphs on and off give the same tokens; an int8 cache is not centred.
 //   refusals   A means file of another geometry, and a means file beside a capture, are refused.
@@ -76,6 +78,34 @@ fs::path write_means(const fs::path& path, std::uint32_t layers, float value) {
     const std::vector<float> values(static_cast<std::size_t>(layers) * kKvHeads * kHeadDim, value);
     out.write(reinterpret_cast<const char*>(values.data()),
               static_cast<std::streamsize>(values.size() * sizeof(float)));
+    return path;
+}
+
+// A KV transform file with exact inverses that no transpose or swapped kind would pass: K = V = I + E, where E
+// adds half of each odd coordinate to the even one before it, so the query takes I - E^T and the output I - E.
+fs::path write_transform(const fs::path& path) {
+    enum { kQuery, kKey, kValue, kOutput };
+    constexpr std::size_t kMatrix = std::size_t{kHeadDim} * kHeadDim;
+    const std::size_t heads       = std::size_t{kLayers} * 4 * kKvHeads;
+    std::vector<std::uint16_t> matrices(heads * kMatrix);
+    std::vector<float> offsets(heads * kHeadDim);
+    for (std::size_t head = 0; head < heads; ++head) {
+        const auto kind = head / kKvHeads % 4;
+        for (std::size_t i = 0; i < kHeadDim; ++i) {
+            matrices[head * kMatrix + i * kHeadDim + i] = 0x3f80; // 1
+            offsets[head * kHeadDim + i] =
+                kind == kQuery ? 0.0F : kind == kOutput ? 0.25F : i % 2 == 0 ? -0.375F : -0.25F;
+            if (i % 2 != 0) { continue; }
+            const std::size_t row = kind == kQuery ? i + 1 : i, column = kind == kQuery ? i : i + 1;
+            matrices[head * kMatrix + row * kHeadDim + column] =
+                kind == kKey || kind == kValue ? 0x3f00 : 0xbf00; // +-0.5
+        }
+    }
+    std::ofstream out(path, std::ios::binary);
+    out.write("NKVBASE1", 8);
+    for (const std::uint32_t value : {kLayers, kKvHeads, kHeadDim, 0U, 1U, 0U}) { put_u32(out, value); }
+    out.write(reinterpret_cast<const char*>(matrices.data()), static_cast<std::streamsize>(matrices.size() * 2));
+    out.write(reinterpret_cast<const char*>(offsets.data()), static_cast<std::streamsize>(offsets.size() * 4));
     return path;
 }
 
@@ -158,7 +188,8 @@ std::vector<std::vector<float>> scores(const char* artifact, ninfer::KvCacheStor
     const bool centred             = means != "off";
     failures += check(load.kv_value_means_digest.empty() != centred,
                       "the means digest does not say whether the cache is centred");
-    failures += check(notes_mention(load, "KV value centring: 16 attention layers") == centred,
+    failures += check((notes_mention(load, "KV value centring: 16 attention layers") ||
+                       notes_mention(load, "KV transform: 16 attention layers")) == centred,
                       "the startup notes do not say whether the cache is centred");
     const std::vector<ninfer::TokenId> tokens = engine.tokenize_text(kScoredText);
     using Phase = ninfer::ScoringOptions::Phase;
@@ -174,10 +205,10 @@ std::vector<std::vector<float>> scores(const char* artifact, ninfer::KvCacheStor
 // A centred rk4v4 cache scores like a full-size one, on every route and with any means: the
 // stored values and the output are mapped by exact inverses, so a write or a read that missed the
 // mapping would score nonsense, not differ by a rounding.
-int wiring_scenario(const char* artifact, const fs::path& zero) {
+int wiring_scenario(const char* artifact, const fs::path& zero, const fs::path& transform) {
     int failures        = 0;
     const auto expected = scores(artifact, ninfer::KvCacheStorage::BFloat16, "off", failures);
-    for (const std::string& means : {zero.string(), std::string("auto")}) {
+    for (const std::string& means : {zero.string(), std::string("auto"), transform.string()}) {
         const auto got = scores(artifact, ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value, means,
                                 failures);
         for (std::size_t route = 0; route < expected.size(); ++route) {
@@ -192,6 +223,18 @@ int wiring_scenario(const char* artifact, const fs::path& zero) {
         }
     }
     return failures;
+}
+
+int transform_scenario(const char* artifact, const fs::path& transform) {
+    constexpr auto kRk4v4 = ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value;
+    // One Engine at a time: the card holds one copy of the weights.
+    const auto generate = [&](bool graphs) {
+        ninfer::Engine engine(options(artifact, kRk4v4, transform.string(), true, graphs));
+        return run(engine);
+    };
+    const auto tokens = generate(true);
+    return check(!tokens.empty() && generate(false) == tokens,
+                 "transformed tokens differ between CUDA graphs on and off");
 }
 
 int bundled_scenario(const char* artifact) {
@@ -299,7 +342,9 @@ int main() {
     try {
         const TempDir dir;
         const fs::path zero = write_means(dir.path / "zero.kvmeans", kLayers, 0.0F);
-        failures += wiring_scenario(artifact, zero);
+        const fs::path transform = write_transform(dir.path / "sheared.kvbasis");
+        failures += wiring_scenario(artifact, zero, transform);
+        failures += transform_scenario(artifact, transform);
         failures += bundled_scenario(artifact);
         failures += refusal_scenario(artifact, dir);
         failures += capture_scenario(artifact, dir);

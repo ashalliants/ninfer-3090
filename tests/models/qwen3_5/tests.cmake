@@ -158,6 +158,11 @@ ninfer_add_test(ninfer_qwen3_5_value_centring_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_value_centring.cpp"
   LIBRARIES ninfer_model_runtime)
 
+# KV transform files: reading, malformed-file refusals and the caches they refuse (CPU only).
+ninfer_add_test(ninfer_qwen3_5_kv_transform_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_transform.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 # The reasoning-loop guard's repeated-passage measure (CPU only).
 ninfer_add_test(ninfer_qwen3_5_reasoning_loop_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_reasoning_loop.cpp"

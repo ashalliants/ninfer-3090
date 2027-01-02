@@ -207,6 +207,7 @@ ninfer::EngineOptions engine_options_for(const ninfer::bench::BenchOptions& opti
         ninfer::KvCapacityPolicy::explicit_capacity(static_cast<std::uint32_t>(kv_capacity));
     engine_options.prefill_chunk                     = options.prefill_chunk;
     engine_options.kv_cache                          = options.kv_cache;
+    engine_options.kv_value_means                    = options.kv_value_means;
     engine_options.context_cache.enabled             = false;
     engine_options.context_cache.device_state_slots  = 0;
     engine_options.context_cache.host_capacity_bytes = 0;

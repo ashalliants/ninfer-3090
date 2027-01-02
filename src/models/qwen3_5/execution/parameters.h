@@ -21,6 +21,7 @@ namespace ninfer::models::qwen3_5::execution {
 struct LoraParameters; // execution/lora.h
 struct SteeringParameters; // execution/steering.h
 struct ValueCentring;      // execution/value_centring.h
+class KvTransform;         // execution/kv_transform.h
 class ValueMeanCapture;    // execution/value_centring.h
 struct ValueCentringRequest; // execution/value_centring.h
 
@@ -212,6 +213,7 @@ public:
     // KV value centring (EngineOptions::kv_value_means), or null: attention then stores the values
     // as they are. Set by the model instance before the Program exists.
     std::shared_ptr<const ValueCentring> value_centring;
+    std::shared_ptr<const KvTransform> kv_transform; // instead of value_centring, or null
     // EngineOptions::kv_value_means_capture, or null.
     std::shared_ptr<ValueMeanCapture> value_mean_capture;
 };

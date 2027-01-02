@@ -436,6 +436,7 @@ std::string usage_text(std::string_view program) {
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: " << kDefaultPrefillChunk << ")\n"
         << "  --kv-dtype <" << kv_format_names() << ">  KV cache storage (default: bf16)\n"
+        << "  --kv-value-means <auto|off|FILE>  value means or a KV transform file, as in ninfer-serve (default: auto)\n"
         << "  --spec <none|mtp|dflash|dflash2> speculative backend (default: none)\n"
         << "  --draft-tokens <n>         MTP, DFlash, DFlash2: 1..15\n"
         << "  --lm-head-draft             use the optimized proposal head; requires a speculative "
@@ -532,6 +533,8 @@ BenchOptions parse_args(int argc, char** argv) {
             options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
         } else if (arg == "--kv-dtype") {
             options.kv_cache = parse_kv_format(value("--kv-dtype"));
+        } else if (arg == "--kv-value-means") {
+            options.kv_value_means = value("--kv-value-means");
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value("--spec"));
         } else if (arg == "--draft-tokens") {
@@ -959,7 +962,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"kv_capacity_page_groups\": " << env.memory.kv_capacity_page_groups << ",\n"
         << "    \"kv_capacity_max_page_groups\": " << env.memory.kv_capacity_max_page_groups
         << ",\n"
-        << "    \"kv_cache\": \"" << kv_format_name(env.memory.kv_cache) << "\",\n";
+        << "    \"kv_cache\": \"" << kv_format_name(env.memory.kv_cache) << "\",\n"
+        << "    \"kv_value_means\": \"" << json_escape(env.memory.kv_value_means) << "\",\n";
     append_arena_json(out, "weights", env.memory.weights, "    ", true);
     append_arena_json(out, "sequence", env.memory.sequence, "    ", true);
     append_arena_json(out, "workspace", env.memory.workspace, "    ", true);

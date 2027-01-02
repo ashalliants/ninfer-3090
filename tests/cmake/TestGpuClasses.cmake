@@ -140,6 +140,7 @@ set(NINFER_CPU_ONLY_TESTS
   ninfer_qwen3_5_lora_loader_test
   ninfer_qwen3_5_control_vector_test
   ninfer_qwen3_5_value_centring_test
+  ninfer_qwen3_5_kv_transform_test
   ninfer_qwen3_5_draft_window_policy_test
   ninfer_qwen3_5_loading_test
   ninfer_qwen3_5_lossy_exact_end_test

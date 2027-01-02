@@ -121,10 +121,12 @@ private:
     std::vector<std::uint16_t> staging_;
 };
 
+class KvTransform; // execution/kv_transform.h
+
 // What the Engine asked for (EngineOptions::kv_value_means and kv_value_means_capture) and what
 // the cache stores.
 struct ValueCentringRequest {
-    // "auto", "off" or a means file.
+    // "auto", "off", a means file or a KV transform file (kv_transform.h).
     std::string means = "off";
     // A capture file, or empty.
     std::string capture;
@@ -137,6 +139,7 @@ struct ValueCentringRequest {
 
 struct ValueCentringSetup {
     std::shared_ptr<const ValueCentring> centring;
+    std::shared_ptr<const KvTransform> transform; // instead of centring
     std::shared_ptr<ValueMeanCapture> capture;
 };
 

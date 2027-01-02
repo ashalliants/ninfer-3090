@@ -19,6 +19,7 @@
 
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/kv_transform.h"
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
@@ -355,7 +356,10 @@ CheckpointHandle ProgramImpl::install_external_checkpoint(const PromptGraft& gra
                                                cudaMemcpyHostToDevice, device.stream));
                     CUDA_CHECK(cudaMemcpyAsync(v.data, tensors.v_data() + offset, count * row,
                                                cudaMemcpyHostToDevice, device.stream));
-                    // The graft's values are raw: a centred layer stores them as attention would.
+                    // The graft's rows are raw: they are stored as attention would store them.
+                    if (parameters.kv_transform != nullptr) {
+                        parameters.kv_transform->prepare(layer, nullptr, k, v, device.stream);
+                    }
                     const execution::ValueCentring* centring = parameters.value_centring.get();
                     if (centring != nullptr && centring->centres(layer)) {
                         execution::centre_values(*centring, layer, v, device.stream);
