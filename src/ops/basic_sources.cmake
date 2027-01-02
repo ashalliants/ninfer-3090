@@ -33,6 +33,8 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/target_logprobs.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/top_logprobs.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/value_rotation.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/kv_codec_sim.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/head_basis.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/vision_pos_embed.cu"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/add_bias.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/argmax.cpp"

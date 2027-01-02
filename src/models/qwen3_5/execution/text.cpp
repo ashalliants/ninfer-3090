@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/text.h"
+#include "models/qwen3_5/execution/kv_codec_sim.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
 #include "models/qwen3_5/execution/linear.h"
@@ -999,6 +1000,8 @@ bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
         throw std::logic_error("Text GQA execution envelope is not set");
     }
     const auto layer = static_cast<std::uint32_t>(fidx);
+    kv_codec_experiment(fidx, qn, kn, v, gate, ctx_.stream);
+    const bool basis = kv_basis_inputs(fidx, qn, kn, v, ctx_.stream);
     if (parameters_.value_mean_capture != nullptr) {
         parameters_.value_mean_capture->add(layer, v, ctx_.stream);
     }
@@ -1006,10 +1009,11 @@ bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     // output is mapped back by H and + mu. Every attention route reads the new tokens' values from
     // what it stored, so its output is the attention of the stored values.
     const ValueCentring* centring = parameters_.value_centring.get();
-    const bool centred            = centring != nullptr && centring->centres(layer);
+    const bool centred            = !basis && centring != nullptr && centring->centres(layer);
     if (centred) { centre_values(*centring, layer, v, ctx_.stream); }
     // Centring must be undone before gating.
-    const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, centred ? nullptr : gate);
+    const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, centred || basis ? nullptr : gate);
+    if (basis) { kv_basis_output(fidx, a, ctx_.stream); }
     if (centred) { restore_output(*centring, layer, a, ctx_.stream); }
     return gated;
 }
