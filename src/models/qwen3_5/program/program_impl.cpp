@@ -2,6 +2,7 @@
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/kv_transform.h"
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "core/startup.h"
@@ -864,6 +865,8 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     if (parameters.value_centring != nullptr) {
         out.kv_value_means          = parameters.value_centring->source;
         out.kv_value_centred_layers = parameters.value_centring->centred_layers;
+    } else if (parameters.kv_transform != nullptr) {
+        out.kv_value_means = parameters.kv_transform->source();
     }
     const auto& weights = parameters.model.storage_stats();
     out.weights = ArenaMemorySummary{weights.device_capacity_bytes, weights.device_capacity_bytes,

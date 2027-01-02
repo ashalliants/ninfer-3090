@@ -3,6 +3,7 @@
 #include "artifact/formats.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
+#include "models/qwen3_5/execution/kv_transform.h"
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/frontend/control_vector.h"
 #include "models/qwen3_5/frontend/graft.h"
@@ -810,6 +811,13 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device) 
         summary.kv_value_means_digest = std::string(digest) + "-h256";
         summary.notes.push_back("KV value centring: " + std::to_string(centring->centred_layers) +
                                 " attention layers, means " + centring->source);
+    }
+    if (const auto& transform = instance->parameters.kv_transform) {
+        char digest[17];
+        std::snprintf(digest, sizeof(digest), "%016llx", static_cast<unsigned long long>(transform->digest()));
+        summary.kv_value_means_digest = std::string(digest) + "-basis";
+        summary.notes.push_back("KV transform: " + std::to_string(transform->layers()) + " attention layers, " +
+                                transform->source());
     }
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {

@@ -561,6 +561,10 @@ their KLD against FP16 rings) and does nothing for other models, other formats o
 values as they are; a path loads a means file written by `ninfer-perplexity --write-kv-value-means`.
 See [KV value centring](maintainer/kv-value-centring.md).
 
+The path may also be a **KV transform** file, for a cache that is `rk4v4` in every layer. It keeps the model closer to
+an uncompressed cache at the same size (16% less KL divergence on Qwen3.8-27B) for up to 1% of decode speed;
+perplexity does not clearly change. No file ships with the model yet. See [KV transform](maintainer/kv-transform.md).
+
 ### Capacity
 
 The prepared prompt must fit `--max-context`; generation stops at the remaining context capacity

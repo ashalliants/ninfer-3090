@@ -1,5 +1,7 @@
 #include "models/qwen3_5/execution/value_centring.h"
 
+#include "models/qwen3_5/execution/kv_transform.h"
+
 #include "core/device.h"
 #include "ninfer/ops/value_rotation.h"
 
@@ -263,6 +265,12 @@ ValueCentringSetup setup_value_centring(const ValueCentringRequest& request,
         if (automatic) { return out; }
         throw std::invalid_argument(
             "KV value centring runs on one GPU: drop the pipeline device list or the means file");
+    }
+    if (!automatic && is_kv_transform_file(request.means)) {
+        out.transform = std::make_shared<KvTransform>(
+            read_kv_transform(request.means), text.full_attention_layers, attention.num_attention_heads,
+            attention.num_key_value_heads, attention.head_dim, request.layer_storage);
+        return out;
     }
     std::optional<ValueMeans> means;
     if (automatic) {

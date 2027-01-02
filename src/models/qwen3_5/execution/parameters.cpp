@@ -522,6 +522,7 @@ Parameters::Parameters(const Model& source, const std::vector<LoraSource>& loras
     ValueCentringSetup centring = setup_value_centring(
         value_centring_request, source.info().name, source.config().text);
     value_centring     = std::move(centring.centring);
+    kv_transform       = std::move(centring.transform);
     value_mean_capture = std::move(centring.capture);
     if (control_vectors.empty()) { return; }
     const TextConfig& config = source.config().text;

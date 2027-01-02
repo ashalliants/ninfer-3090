@@ -980,7 +980,8 @@ struct EngineOptions {
     // added back to the attention output. Exact in real arithmetic; it shrinks the int4 rounding
     // (docs/maintainer/kv-value-centring.md). "auto" uses the means shipped for the artifact's
     // model and does nothing for a model without them; "off" disables it; anything else is the
-    // path of a means file (ninfer-perplexity --write-kv-value-means), which must match the model.
+    // path of a means file (ninfer-perplexity --write-kv-value-means), which must match the model, or of a
+    // KV transform file for an rk4v4 cache (docs/maintainer/kv-transform.md).
     std::string kv_value_means = "auto";
     // CausalScoring only: averages every full-attention layer's values over all scored tokens and
     // writes the means file here after each scored window. Centring is off while capturing.
@@ -2525,7 +2526,7 @@ struct LoadSummary {
     std::string prefill_signature;
     // KV value centring in effect (EngineOptions::kv_value_means): the means' digest as 16 hex
     // digits, then "-h256" where the cache stores the centred values Hadamard-rotated (Qwen; Inkling-2
-    // stores them as they are). Empty when off. An opaque identity: part of the context-store binding.
+    // stores them as they are), or a KV transform file's digest and "-basis". Empty when off. An opaque identity: part of the context-store binding.
     std::string kv_value_means_digest;
     // Conditions of this load the operator should know about (a model running with reduced quality,
     // say). The application's startup renderer logs each one as a warning once the engine is ready.

@@ -6,6 +6,7 @@
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/lora.h"
 #include "models/qwen3_5/execution/steering.h"
+#include "models/qwen3_5/execution/kv_transform.h"
 #include "models/qwen3_5/execution/value_centring.h"
 #include "models/qwen3_5/execution/mtp.h"
 #include "models/qwen3_5/execution/numeric_tripwire.h"
@@ -1001,6 +1002,13 @@ bool TextContext::attention_core(int fidx, Tensor qn, Tensor kn, Tensor v, Tenso
     const auto layer = static_cast<std::uint32_t>(fidx);
     if (parameters_.value_mean_capture != nullptr) {
         parameters_.value_mean_capture->add(layer, v, ctx_.stream);
+    }
+    // A learned KV basis (execution/kv_transform.h) maps all of q, k and v, and the output back before gating.
+    if (const KvTransform* transform = parameters_.kv_transform.get()) {
+        transform->prepare(layer, &qn, kn, v, ctx_.stream);
+        const bool gated = attention_core_cached(fidx, qn, kn, v, a, T, nullptr);
+        transform->restore_output(layer, a, ctx_.stream);
+        return gated;
     }
     // KV value centring (execution/value_centring.h): the cache stores H (v - mu), and the
     // output is mapped back by H and + mu. Every attention route reads the new tokens' values from

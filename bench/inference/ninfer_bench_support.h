@@ -75,6 +75,7 @@ struct BenchOptions {
     std::optional<std::uint32_t> max_context;
     std::uint32_t prefill_chunk = kDefaultPrefillChunk;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
+    std::string kv_value_means = "auto";
     SpeculativeOptions speculative;
     int device            = 0;
     bool use_cuda_graph   = true;
