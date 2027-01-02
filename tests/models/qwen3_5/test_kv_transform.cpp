@@ -72,6 +72,7 @@ int files() {
     refused("trailing bytes", [](auto& b) { b.push_back(0); });
     refused("a header alone", [](auto& b) { b.resize(16); });
     refused("zero layers", [](auto& b) { b[8] = 0; });
+    refused("more layers than the file holds", [](auto& b) { b[9] = 2; });
     refused("another head width", [](auto& b) { b[16] = 128; });
     refused("unknown flags", [](auto& b) { b[20] = 1; });
     refused("an infinite matrix value", [](auto& b) { b[32] = 0x80, b[33] = 0x7f; });

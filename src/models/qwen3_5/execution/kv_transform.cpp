@@ -59,11 +59,12 @@ KvTransformFile parse_kv_transform(std::span<const unsigned char> bytes, std::st
         fail("has an unsupported shape");
     }
     const std::size_t heads = std::size_t{out.layers} * kKinds * out.kv_heads;
+    const std::size_t matrix_bytes = heads * kMatrix * sizeof(std::uint16_t);
+    const std::size_t offset_bytes = heads * kKvTransformDim * sizeof(float);
+    // Before allocating: a damaged header can ask for far more than the file holds.
+    if (bytes.size() != kHeaderBytes + matrix_bytes + offset_bytes) { fail("is truncated or has trailing bytes"); }
     out.matrices.resize(heads * kMatrix);
     out.offsets.resize(heads * kKvTransformDim);
-    const std::size_t matrix_bytes = out.matrices.size() * sizeof(std::uint16_t);
-    const std::size_t offset_bytes = out.offsets.size() * sizeof(float);
-    if (bytes.size() != kHeaderBytes + matrix_bytes + offset_bytes) { fail("is truncated or has trailing bytes"); }
     std::memcpy(out.matrices.data(), bytes.data() + kHeaderBytes, matrix_bytes);
     std::memcpy(out.offsets.data(), bytes.data() + kHeaderBytes + matrix_bytes, offset_bytes);
     for (const std::uint16_t value : out.matrices) {
