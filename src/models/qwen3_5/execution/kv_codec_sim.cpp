@@ -53,14 +53,18 @@ struct Experiment {
         ops::kv_codec_sim(levels, codec + (2 * layer + (value ? 1 : 0)) * heads, x, stream);
     }
 
-    void write(int layer, const char* name, const Tensor& x, cudaStream_t stream) const {
+    void write(int layer, const char* name, const Tensor& x, cudaStream_t stream, int every = 1) const {
         std::vector<std::uint16_t> host(static_cast<std::size_t>(x.numel()));
         CUDA_CHECK(cudaMemcpyAsync(host.data(), x.data, host.size() * 2, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::ofstream out(dump + "/" + name + std::to_string(layer) + ".bf16",
                           std::ios::binary | std::ios::app);
-        out.write(reinterpret_cast<const char*>(host.data()),
-                  static_cast<std::streamsize>(host.size() * 2));
+        const std::size_t row = host.size() / x.ne[2];
+        for (int t = 0; t < x.ne[2]; t += every) {
+            if (every == 1) { t = x.ne[2]; }
+            out.write(reinterpret_cast<const char*>(host.data() + (every == 1 ? 0 : t * row)),
+                      static_cast<std::streamsize>((every == 1 ? host.size() : row) * 2));
+        }
         if (!out) { throw std::runtime_error("NINFER_KV_DUMP: write failed"); }
     }
 };
@@ -126,8 +130,8 @@ void kv_codec_experiment(int layer, const Tensor& q, Tensor& k, Tensor& v, const
                          cudaStream_t stream) {
     static const Experiment experiment;
     if (!experiment.dump.empty()) {
-        if (gate != nullptr) { experiment.write(layer, "g", *gate, stream); }
-        experiment.write(layer, "q", q, stream);
+        if (gate != nullptr) { experiment.write(layer, "g", *gate, stream, 16); }
+        experiment.write(layer, "q", q, stream, 16);
         experiment.write(layer, "k", k, stream);
         experiment.write(layer, "v", v, stream);
     }

@@ -31,3 +31,18 @@ The transform that worked is half-whitening in front of an existing format: `z =
 - `NINFER_KV_DUMP=DIR` saves raw vectors, `NINFER_KV_SIM=FILE` simulates a format, `NINFER_KV_BASIS=FILE` runs the real
   transform. Use `--kv-value-means off`; `--kv-dtype bf16` for the first two and `rk4v4` for the last.
 - The scripts expect to run from `tmp/kvx`, with this machine's paths.
+
+## Round 3: 32K windows and coding sessions
+
+Keys are rotated by position, and the first calibration only saw positions below 4K. `stats3.py` reads 32K windows of
+the held-out corpus and `arms.py` averages the key and query moments over positions up to 131K. Scored on four 32K
+agent sessions, counting only assistant tokens: a chat-tuned model cannot predict user and tool text (reference
+perplexity in the thousands), so those rows say nothing.
+
+| Against today's default | KLD ratio (95% range) |
+|---|--:|
+| 27B rk4v4, first calibration | 0.92 (0.88-0.97) |
+| 27B rk4v4, 32K windows and averaged positions | 0.81 (0.76-0.86) |
+| the same, with agent sessions in the calibration | 0.83 (0.78-0.88) |
+| Glimmer k8i4, simulated | 0.89 (0.84-0.93) |
+| Glimmer k8i4 size with Lloyd-Max values, simulated | 0.86 (0.82-0.91) |
